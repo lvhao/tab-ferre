@@ -1,0 +1,5 @@
+name: tab-ferre
+version: 1.0.0
+description: 读取当前页面的无障碍结构，不更改页面。
+steps:
+  - snapshot: {}

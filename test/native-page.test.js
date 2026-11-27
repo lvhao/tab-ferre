@@ -1,0 +1,426 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { JSDOM } from 'jsdom';
+import { NativePage } from '../extension/native-page.js';
+import { cdpFixture } from './cdp-fixture.js';
+
+function fixture(context, html = '<button>Read</button><label>Query<input></label>') {
+  const dom = new JSDOM(`<title>Fixture</title><main>${html}</main>`, { url:'https://fixture.test', runScripts:'outside-only' });
+  context.after(() => dom.window.close());
+  const cdp = cdpFixture(dom.window), state = { document:'document-1' };
+  const verify = async identity => {
+    if (identity.document !== state.document) throw new Error('Document changed; take a fresh snapshot');
+  };
+  return {
+    win:dom.window, cdp, state, verify,
+    page:new NativePage(cdp.send, verify, dom.window.location.origin),
+    identity:() => ({ document:state.document })
+  };
+}
+const ax = (nodeId, kind, label, extra = {}) => ({
+  nodeId:String(nodeId), role:{ value:kind }, name:{ value:label }, ignored:false, ...extra
+});
+const find = (snapshot, kind) => snapshot.nodes.find(node => node.role === kind);
+
+test('snapshot uses native AX roles, names and states, omits values and unlinked child AX nodes, and compresses duplicate text', async context => {
+  const f = fixture(context), backend = f.cdp.backend(f.win.document.querySelector('button'));
+  f.cdp.tree = [
+    ax('root','RootWebArea','Browser title',{ frameId:'frame-1', childIds:['ignored','frame','secret'] }),
+    ax('ignored','generic','',{ ignored:true, childIds:['button'] }),
+    ax('button','button','Native computed name',{ backendDOMNodeId:backend, childIds:['text'],
+      value:{ value:'private-field-value' }, properties:[{ name:'expanded', value:{ value:false } }, { name:'pressed', value:{ value:'mixed' } }] }),
+    ax('text','StaticText','Native computed name'),
+    ax('frame','Iframe','Other frame',{ childIds:['child-root'] }),
+    ax('child-root','RootWebArea','Child title',{ frameId:'frame-2', childIds:['child-text'] }),
+    ax('child-text','StaticText','cross-origin-secret'),
+    ax('secret','textbox','Hidden',{ ignored:true, backendDOMNodeId:999 })
+  ];
+  const snap = await f.page.snapshot(f.identity());
+  assert.equal(snap.title,'Browser title');
+  assert.deepEqual(snap.nodes.map(node => node.name),['Native computed name','Other frame']);
+  assert.equal(find(snap,'button').expanded,false);
+  assert.equal(find(snap,'button').pressed,'mixed');
+  assert.equal(find(snap,'button').depth,0);
+  assert.equal(snap.truncated,false);
+  assert.doesNotMatch(JSON.stringify(snap),/private-field-value|cross-origin-secret|backendDOMNodeId/);
+  assert.ok(f.cdp.calls.some(call => call.method === 'Accessibility.getFullAXTree' && call.args.frameId === 'frame-1'));
+});
+
+test('refs stay stable across snapshots, previews do not authorize new elements, and names invalidate old refs', async context => {
+  const f = fixture(context);
+  const first = await f.page.snapshot(f.identity());
+  assert.deepEqual(await f.page.snapshot(f.identity()),first);
+  const button = f.win.document.createElement('button');
+  button.textContent = 'New'; f.win.document.body.append(button);
+  const preview = await f.page.snapshot(f.identity(),false);
+  const unissued = preview.nodes.find(node => node.name === 'New').ref;
+  await assert.rejects(f.page.act(f.identity(),'click',{ ref:unissued }),/Stale/);
+  let clicks = 0;
+  f.win.document.querySelector('button').onclick = () => clicks++;
+  await f.page.act(f.identity(),'click',{ ref:find(first,'button').ref });
+  assert.equal(clicks,1);
+  f.win.document.querySelector('button').textContent = 'Changed';
+  await assert.rejects(f.page.act(f.identity(),'click',{ ref:find(first,'button').ref }),/Stale/);
+  assert.notEqual(find(await f.page.snapshot(f.identity()),'button').ref,find(first,'button').ref);
+});
+
+test('full semantic names invalidate refs even when displayed names have the same truncated prefix', async context => {
+  const f = fixture(context), button = f.win.document.querySelector('button');
+  button.setAttribute('aria-label',`${'a'.repeat(240)}first`);
+  const old = find(await f.page.snapshot(f.identity()),'button');
+  button.setAttribute('aria-label',`${'a'.repeat(240)}second`);
+  await assert.rejects(f.page.act(f.identity(),'click',{ ref:old.ref }),/Stale/);
+  const fresh = find(await f.page.snapshot(f.identity()),'button');
+  assert.equal(fresh.name,old.name);
+  assert.notEqual(fresh.ref,old.ref);
+});
+
+test('document changes, removed elements, disabled elements and new controllers reject previously issued refs', async context => {
+  const f = fixture(context);
+  const original = find(await f.page.snapshot(f.identity()),'button');
+  f.win.document.querySelector('button').disabled = true;
+  await assert.rejects(f.page.act(f.identity(),'click',{ ref:original.ref }),/Stale/);
+  f.win.document.querySelector('button').disabled = false;
+  const nextController = new NativePage(f.cdp.send,f.verify,f.win.location.origin);
+  const resumed = find(await nextController.snapshot(f.identity()),'button');
+  assert.notEqual(resumed.ref,original.ref);
+  await assert.rejects(nextController.act(f.identity(),'click',{ ref:original.ref }),/Stale/);
+  f.win.document.querySelector('button').remove();
+  await assert.rejects(f.page.act(f.identity(),'click',{ ref:original.ref }),/Stale/);
+  f.state.document = 'document-2';
+  await assert.rejects(f.page.act(f.identity(),'click',{ ref:original.ref }),/Stale/);
+});
+
+test('navigation during a snapshot rejects the mixed document', async context => {
+  const f = fixture(context), send = f.cdp.send;
+  const page = new NativePage(async (method,args) => {
+    const result = await send(method,args);
+    if (method === 'Accessibility.getFullAXTree') f.state.document = 'document-2';
+    return result;
+  },f.verify,f.win.location.origin);
+  await assert.rejects(page.snapshot(f.identity()),/Document changed/);
+});
+
+test('snapshot output stays bounded and cyclic trees cannot authorize removed elements', async context => {
+  const f = fixture(context);
+  f.cdp.tree = [ax('root','RootWebArea','Fixture',{ frameId:'frame-1', childIds:Array.from({ length:700 },(_,i) => String(i)) }),
+    ...Array.from({ length:700 },(_,i) => ax(i,'button',`Button ${i}`,{ backendDOMNodeId:i + 1 }))];
+  const snap = await f.page.snapshot(f.identity());
+  assert.equal(snap.nodes.length,600);
+  assert.equal(snap.truncated,true);
+  f.cdp.tree = [ax('root','RootWebArea','Fixture',{ frameId:'frame-1', childIds:['loop'] }),ax('loop','generic','',{ childIds:['root'] })];
+  assert.equal((await f.page.snapshot(f.identity())).nodes.length,0);
+  await assert.rejects(f.page.act(f.identity(),'click',{ ref:snap.nodes[0].ref }),/Stale/);
+});
+
+test('click checks occlusion and form boundaries, and releases remote handles after failures', async context => {
+  const f = fixture(context,'<button>Read</button><div id="cover"></div><a href="https://other.test">Other</a><form action="https://other.test"><button>Submit</button></form><input type="file">');
+  const snap = await f.page.snapshot(f.identity());
+  let clicks = 0;
+  f.win.document.querySelector('button').onclick = () => clicks++;
+  f.cdp.hit = f.win.document.querySelector('#cover');
+  await assert.rejects(f.page.act(f.identity(),'click',{ ref:find(snap,'button').ref }),/covered/);
+  assert.equal(clicks,0);
+  assert.equal(f.cdp.calls.at(-1).method,'Runtime.releaseObject');
+  f.cdp.hit = undefined;
+  await f.page.act(f.identity(),'click',{ ref:find(snap,'button').ref });
+  assert.equal(clicks,1);
+  await assert.rejects(f.page.act(f.identity(),'click',{ ref:snap.nodes.find(node => node.name === 'Submit').ref }),/External form/);
+  f.cdp.nativeInput = true;
+  await assert.rejects(f.page.act(f.identity(),'click',{
+    ref:snap.nodes.find(node => node.role === 'link' && node.name === 'Other').ref,button:'right'
+  }),/External navigation/);
+  await assert.rejects(f.page.act(f.identity(),'click',{ ref:find(snap,'textbox').ref }),/File inputs/);
+});
+
+test('same-origin new-window links dispatch once in the current tab and restore their targets', async context => {
+  const f = fixture(context,'<base target="_blank"><a href="/chat" target="_blank">Explicit</a><a href="/chat">Inherited</a><a href="/chat" target="chat-window">Named</a>');
+  const snap = await f.page.snapshot(f.identity()), clicks = [];
+  for (const link of f.win.document.querySelectorAll('a')) {
+    const target = link.getAttribute('target');
+    link.addEventListener('click', event => { event.preventDefault(); clicks.push([link.textContent,link.target]); });
+    await f.page.act(f.identity(),'click',{ ref:snap.nodes.find(node => node.name === link.textContent).ref });
+    assert.equal(link.getAttribute('target'),target);
+  }
+  assert.deepEqual(clicks,[['Explicit','_self'],['Inherited','_self'],['Named','_self']]);
+});
+
+test('empty JavaScript links trigger chat handlers without authorizing executable or external URLs', async context => {
+  const f = fixture(context,`<a href="javascript:;" target="_blank">立即沟通</a>
+    <a href="javascript:void(0)">Noop</a><a href="javascript:alert(1)">Script</a>
+    <a href="https://other.test/chat" target="_blank">External</a><a href="/resume" download>Download</a>`);
+  const snap = await f.page.snapshot(f.identity());
+  let chats = 0;
+  for (const link of f.win.document.querySelectorAll('a')) link.addEventListener('click',event => {
+    event.preventDefault(); chats++;
+  });
+  for (const name of ['立即沟通','Noop'])
+    await f.page.act(f.identity(),'click',{ ref:snap.nodes.find(node => node.name === name).ref });
+  assert.equal(chats,2);
+  for (const name of ['Script','External','Download'])
+    await assert.rejects(f.page.act(f.identity(),'click',{ ref:snap.nodes.find(node => node.name === name).ref }),/External navigation or download/);
+  assert.equal(chats,2);
+});
+
+test('same-origin new-window form submissions stay in the current tab and restore submitter attributes', async context => {
+  const f = fixture(context,'<base target="_blank"><form action="/chat" target="chat-window"><button>Form target</button><button formtarget="_blank">Submitter target</button></form>');
+  const snap = await f.page.snapshot(f.identity()), clicks = [];
+  for (const button of f.win.document.querySelectorAll('button')) {
+    const target = button.getAttribute('formtarget');
+    button.addEventListener('click',event => { event.preventDefault(); clicks.push(button.formTarget); });
+    await f.page.act(f.identity(),'click',{ ref:snap.nodes.find(node => node.name === button.textContent).ref });
+    assert.equal(button.getAttribute('formtarget'),target);
+    assert.equal(button.form.target,'chat-window');
+  }
+  assert.deepEqual(clicks,['_self','_self']);
+});
+
+test('click target overrides are restored on failure and preserve changes made by site handlers', async context => {
+  const f = fixture(context,'<a href="/chat" target="_blank">Open</a>');
+  const link = f.win.document.querySelector('a');
+  const ref = find(await f.page.snapshot(f.identity()),'link').ref;
+  const click = link.click;
+  link.click = () => { throw new Error('Activation failed'); };
+  await assert.rejects(f.page.act(f.identity(),'click',{ ref }),/Activation failed/);
+  assert.equal(link.target,'_blank');
+  link.click = click;
+  link.addEventListener('click',event => { event.preventDefault(); link.target = 'site-chosen'; });
+  await f.page.act(f.identity(),'click',{ ref });
+  assert.equal(link.target,'site-chosen');
+});
+
+test('fill uses an isolated world, preserves background focus, dispatches events and reports rejected values', async context => {
+  const f = fixture(context);
+  const ref = find(await f.page.snapshot(f.identity()),'textbox').ref;
+  const input = f.win.document.querySelector('input'), events = [];
+  input.addEventListener('input',event => events.push([event.type,event.composed]));
+  input.addEventListener('change',event => events.push([event.type,event.composed]));
+  await f.page.act(f.identity(),'fill',{ ref,text:'中文 query' });
+  assert.equal(input.value,'中文 query');
+  assert.equal(f.win.document.activeElement,f.win.document.body);
+  assert.deepEqual(events,[['input',true],['change',false]]);
+  const resolve = f.cdp.calls.find(call => call.method === 'DOM.resolveNode');
+  assert.equal(resolve.args.executionContextId,7);
+  assert.ok(f.cdp.calls.some(call => call.method === 'Page.createIsolatedWorld' && !call.args.grantUniveralAccess));
+  input.oninput = () => { input.value = 'Rejected'; };
+  await assert.rejects(f.page.act(f.identity(),'fill',{ ref,text:'Desired' }),/did not persist/);
+  assert.equal(f.cdp.calls.at(-1).method,'Runtime.releaseObject');
+});
+
+test('sensitive inputs and readonly fields are refused, while disabled selects can still be inspected', async context => {
+  const f = fixture(context,'<input type="password"><input autocomplete="one-time-code"><input readonly><select disabled><optgroup disabled><option value="bad">Bad</option></optgroup><option value="good">Good</option></select>');
+  const snap = await f.page.snapshot(f.identity());
+  const fields = snap.nodes.filter(node => node.role === 'textbox');
+  for (const field of fields.slice(0,2)) await assert.rejects(f.page.act(f.identity(),'fill',{ ref:field.ref,text:'secret' }),/Sensitive/);
+  await assert.rejects(f.page.act(f.identity(),'fill',{ ref:fields[2].ref,text:'secret' }),/not an editable/);
+  const select = find(snap,'combobox');
+  assert.equal(select.disabled,true);
+  assert.equal(select.options[0].disabled,true);
+  f.win.document.querySelector('select').disabled = false;
+  await assert.rejects(f.page.act(f.identity(),'select',{ ref:select.ref,value:'bad' }),/Invalid option/);
+  await f.page.act(f.identity(),'select',{ ref:select.ref,value:'good' });
+  assert.equal(f.win.document.querySelector('select').value,'good');
+});
+
+test('snapshot includes URL, frame depth/options, and actions resolve refs in same-origin and cross-origin frames', async context => {
+  const f = fixture(context,'<iframe title="Same"></iframe><iframe title="Cross"></iframe>');
+  const same = new JSDOM('<title>Same child</title><button>Same action</button>', {
+    url:'https://fixture.test/child', runScripts:'outside-only'
+  });
+  const cross = new JSDOM('<title>Cross child</title><button>Cross action</button><form action="https://elsewhere.test"><button>Blocked</button></form>', {
+    url:'https://cross.test/child', runScripts:'outside-only'
+  });
+  context.after(() => { same.window.close(); cross.window.close(); });
+  const [sameOwner,crossOwner] = f.win.document.querySelectorAll('iframe');
+  f.cdp.addFrame({ id:'frame-2',url:'https://fixture.test/child',document:same.window.document,owner:sameOwner });
+  f.cdp.addFrame({ id:'frame-3',url:'https://cross.test/child',document:cross.window.document,owner:crossOwner });
+  const snap = await f.page.snapshot(f.identity());
+  assert.equal(snap.url,'https://fixture.test/');
+  const sameButton = snap.nodes.find(node => node.name === 'Same action');
+  const crossButton = snap.nodes.find(node => node.name === 'Cross action');
+  assert.equal(sameButton.frame,'frame-2');
+  assert.equal(crossButton.frame,'frame-3');
+  assert.equal(sameButton.depth,2);
+  assert.equal(crossButton.depth,2);
+  assert.ok(f.cdp.calls.some(call => call.method === 'Accessibility.getFullAXTree' && call.args.frameId === 'frame-3'));
+  let sameClicks = 0, crossClicks = 0;
+  same.window.document.querySelector('button').onclick = () => sameClicks++;
+  cross.window.document.querySelector('button').onclick = () => crossClicks++;
+  await f.page.act(f.identity(),'click',{ ref:sameButton.ref });
+  await f.page.act(f.identity(),'click',{ ref:crossButton.ref });
+  assert.equal(sameClicks,1);
+  assert.equal(crossClicks,1);
+  const resolves = f.cdp.calls.filter(call => call.method === 'DOM.resolveNode');
+  assert.ok(resolves.some(call => call.args.executionContextId === 8));
+  assert.ok(resolves.some(call => call.args.executionContextId === 9));
+  const blocked = snap.nodes.find(node => node.name === 'Blocked');
+  await assert.rejects(f.page.act(f.identity(),'click',{ ref:blocked.ref }),/External form/);
+  const compact = await f.page.snapshot(f.identity(),{ interactive:true,compact:true,depth:0 },false);
+  assert.deepEqual(compact.nodes.map(node => node.name),['Same','Cross']);
+  assert.equal(compact.nodes.some(node => node.name === 'Same action'),false);
+  const sameFrame = snap.nodes.find(node => node.role === 'Iframe' && node.name === 'Same');
+  assert.equal((await f.page.frame(f.identity(),{ ref:sameFrame.ref })).frame.id,'frame-2');
+  const scoped = await f.page.snapshot(f.identity());
+  assert.ok(scoped.nodes.some(node => node.name === 'Same action'));
+  assert.ok(!scoped.nodes.some(node => node.name === 'Cross action'));
+  assert.equal((await f.page.get(f.identity(),{ kind:'title' })).value,'Same child');
+  assert.equal((await f.page.get(f.identity(),{ kind:'url' })).value,'https://fixture.test/child');
+  assert.equal((await f.page.get(f.identity(),{ kind:'count',selector:'button' })).value,1);
+  assert.equal((await f.page.is(f.identity(),{ state:'visible',ref:sameButton.ref })).value,true);
+  assert.equal((await f.page.frame(f.identity(),{ main:true })).main,true);
+  assert.ok((await f.page.snapshot(f.identity())).nodes.some(node => node.name === 'Cross action'));
+});
+
+test('pageInfo and fixed inspection return rendered text and non-secret element metadata', async context => {
+  const f = fixture(context,`<p>Visible text</p><p style="display:none">Hidden text</p>
+    <button aria-label="Public action">Public</button>
+    <input aria-label="Public field" value="public value">
+    <input aria-label="Secret field" type="password" value="top-secret">
+    <input aria-label="File field" type="file">
+    <input aria-label="Agree" type="checkbox" checked>
+    <a href="https://user:pass@fixture.test/next">Next</a>`);
+  const snap = await f.page.snapshot(f.identity());
+  const scoped = await f.page.snapshot(f.identity(),{ selector:'button' },false);
+  assert.ok(scoped.nodes.some(node => node.name === 'Public action'));
+  assert.ok(!scoped.nodes.some(node => node.role === 'textbox'));
+  const info = await f.page.pageInfo(f.identity());
+  assert.equal(info.title,'Fixture');
+  assert.equal(info.url,'https://fixture.test/');
+  assert.match(info.text,/Visible text/);
+  assert.doesNotMatch(info.text,/Hidden text/);
+  const button = snap.nodes.find(node => node.name === 'Public action');
+  const publicField = snap.nodes.find(node => node.name === 'Public field');
+  const secretField = snap.nodes.find(node => node.name === 'Secret field');
+  const fileField = snap.nodes.find(node => node.name === 'File field');
+  const checkbox = snap.nodes.find(node => node.name === 'Agree');
+  const link = find(snap,'link');
+  assert.equal((await f.page.inspect(f.identity(),{ ref:button.ref,kind:'text' })).value,'Public');
+  assert.match((await f.page.get(f.identity(),{ ref:button.ref,kind:'html' })).value,/aria-label="Public action"/);
+  assert.equal((await f.page.inspect(f.identity(),{ ref:publicField.ref,kind:'value' })).value,'public value');
+  assert.equal((await f.page.inspect(f.identity(),{ ref:checkbox.ref,kind:'checked' })).value,true);
+  assert.equal((await f.page.inspect(f.identity(),{ ref:button.ref,kind:'enabled' })).value,true);
+  assert.equal((await f.page.inspect(f.identity(),{ ref:button.ref,kind:'attr',attribute:'aria-label' })).value,'Public action');
+  assert.equal((await f.page.inspect(f.identity(),{ ref:link.ref,kind:'attr',attribute:'href' })).value,'https://fixture.test/next');
+  assert.equal((await f.page.inspect(f.identity(),{ ref:button.ref,kind:'styles',styles:['display','color'] })).value.display,'inline-block');
+  assert.equal((await f.page.inspect(f.identity(),{ ref:button.ref,kind:'box' })).value.width,100);
+  assert.equal((await f.page.get(f.identity(),{ selector:'button',kind:'text' })).value,'Public');
+  assert.equal((await f.page.get(f.identity(),{ selector:'button',kind:'attr',attribute:'aria-label' })).value,'Public action');
+  await assert.rejects(f.page.inspect(f.identity(),{ ref:secretField.ref,kind:'value' }),/Sensitive/);
+  await assert.rejects(f.page.inspect(f.identity(),{ ref:secretField.ref,kind:'html' }),/Sensitive/);
+  await assert.rejects(f.page.inspect(f.identity(),{ ref:fileField.ref,kind:'value' }),/Sensitive/);
+  const main = find(snap,'main');
+  const html = await f.page.inspect(f.identity(),{ ref:main.ref,kind:'html',maxLength:20000 });
+  assert.doesNotMatch(html.value,/top-secret/);
+  f.win.document.querySelector('button').style.display = 'none';
+  assert.equal((await f.page.inspect(f.identity(),{ ref:button.ref,kind:'visibility' })).value.visible,false);
+  f.win.document.querySelector('button').disabled = true;
+  assert.equal((await f.page.inspect(f.identity(),{ ref:button.ref,kind:'enabled' })).value,false);
+});
+
+test('find and count resolve fixed semantic locators against current refs', async context => {
+  const f = fixture(context,`<button aria-label="Save record">Save</button>
+    <label>Email<input placeholder="you@example.test"></label>
+    <img alt="Company logo"><div title="Help text" data-testid="status">Ready</div>`);
+  await f.page.snapshot(f.identity());
+  assert.equal((await f.page.find(f.identity(),{ role:'button',name:'Save record',exact:true })).count,1);
+  assert.equal((await f.page.locator(f.identity(),{ role:'textbox',label:'Email' })).count,1);
+  assert.equal((await f.page.find(f.identity(),{ placeholder:'you@example.test' })).count,1);
+  assert.equal((await f.page.find(f.identity(),{ alt:'Company logo' })).count,1);
+  assert.equal((await f.page.find(f.identity(),{ title:'Help text' })).count,1);
+  assert.equal((await f.page.count(f.identity(),{ testid:'status' })),1);
+  assert.equal((await f.page.find(f.identity(),{ text:'Ready',exact:true })).count,1);
+  assert.equal((await f.page.find(f.identity(),{ role:'button',name:'save' })).count,1);
+  assert.equal((await f.page.find(f.identity(),{ role:'button',name:'save',exact:true })).count,0);
+});
+
+test('fixed actions support type, double click, hover, focus, check, multi-select, scroll and drag', async context => {
+  const f = fixture(context,`<input aria-label="Query" value="Hello"><input aria-label="Agree" type="checkbox">
+    <select aria-label="Choices" multiple><option value="a">A</option><option value="b">B</option></select>
+    <div role="button" aria-label="Double">Double</div><div role="button" aria-label="Hover">Hover</div>
+    <div role="button" aria-label="Scroll">Scroll</div><div role="button" aria-label="Source" draggable="true">Source</div>
+    <div role="button" aria-label="Target">Target</div>`);
+  const snap = await f.page.snapshot(f.identity());
+  const byName = label => snap.nodes.find(node => node.name === label);
+  const input = f.win.document.querySelector('input'), events = [];
+  input.addEventListener('input',() => events.push('input'));
+  input.addEventListener('change',() => events.push('change'));
+  input.setSelectionRange(input.value.length,input.value.length);
+  await f.page.act(f.identity(),'type',{ ref:byName('Query').ref,text:' world' });
+  assert.equal(input.value,'Hello world');
+  assert.deepEqual(events,['input','change']);
+  await f.page.act(f.identity(),'focus',{ ref:byName('Query').ref });
+  assert.equal(f.win.document.activeElement,input);
+  const checkbox = f.win.document.querySelector('input[type=checkbox]');
+  await f.page.act(f.identity(),'check',{ ref:byName('Agree').ref });
+  assert.equal(checkbox.checked,true);
+  assert.equal((await f.page.inspect(f.identity(),{ ref:byName('Agree').ref,kind:'checked' })).value,true);
+  await f.page.act(f.identity(),'uncheck',{ ref:byName('Agree').ref });
+  assert.equal(checkbox.checked,false);
+  await f.page.act(f.identity(),'multi-select',{ ref:byName('Choices').ref,values:['a','b'] });
+  assert.deepEqual(Array.from(f.win.document.querySelector('select').selectedOptions,option => option.value),['a','b']);
+  const double = f.win.document.querySelector('[aria-label=Double]');
+  let clicks = 0, doubles = 0;
+  double.addEventListener('click',() => clicks++);
+  double.addEventListener('dblclick',() => doubles++);
+  await f.page.act(f.identity(),'dblclick',{ ref:byName('Double').ref });
+  assert.equal(clicks,2);
+  assert.equal(doubles,1);
+  const hover = f.win.document.querySelector('[aria-label=Hover]');
+  let hovered = 0;
+  hover.addEventListener('mouseover',() => hovered++);
+  await f.page.act(f.identity(),'hover',{ ref:byName('Hover').ref });
+  assert.equal(hovered,1);
+  const scroll = f.win.document.querySelector('[aria-label=Scroll]');
+  let scrolled = 0;
+  scroll.scrollIntoView = () => scrolled++;
+  await f.page.act(f.identity(),'scrollintoview',{ ref:byName('Scroll').ref });
+  assert.equal(scrolled,1);
+  const source = f.win.document.querySelector('[aria-label=Source]'), target = f.win.document.querySelector('[aria-label=Target]');
+  const dragEvents = [];
+  source.addEventListener('dragstart',() => dragEvents.push('start'));
+  target.addEventListener('dragover',() => dragEvents.push('over'));
+  target.addEventListener('drop',() => dragEvents.push('drop'));
+  source.addEventListener('dragend',() => dragEvents.push('end'));
+  await f.page.act(f.identity(),'drag',{ ref:byName('Source').ref,targetRef:byName('Target').ref });
+  assert.deepEqual(dragEvents,['start','over','drop','end']);
+  f.cdp.nativeInput = true;
+  assert.equal((await f.page.act(f.identity(),'hover',{ ref:byName('Hover').ref })).native,true);
+  assert.equal((await f.page.act(f.identity(),'dblclick',{ ref:byName('Double').ref })).native,true);
+  assert.equal((await f.page.act(f.identity(),'click',{ ref:byName('Double').ref,button:'right',modifiers:'Shift' })).native,true);
+  assert.equal((await f.page.act(f.identity(),'drag',{ ref:byName('Source').ref,targetRef:byName('Target').ref })).native,true);
+  assert.equal(hovered,1);
+  assert.equal(clicks,2);
+  assert.ok(f.cdp.mouseEvents.some(event => event.type === 'mousePressed' && event.clickCount === 2));
+  assert.ok(f.cdp.mouseEvents.some(event => event.type === 'mouseReleased' && event.buttons === 0));
+  assert.ok(f.cdp.mouseEvents.some(event => event.type === 'mousePressed' && event.button === 'right' && event.modifiers === 8));
+});
+
+test('bounded waits cover ref state, text, URL, readiness and locator presence', async context => {
+  const f = fixture(context,'<button>Read</button><input aria-label="Agree" type="checkbox">');
+  let readyState = 'loading';
+  Object.defineProperty(f.win.document,'readyState',{ configurable:true,get:() => readyState });
+  const snap = await f.page.snapshot(f.identity());
+  const checkbox = snap.nodes.find(node => node.name === 'Agree');
+  f.win.document.querySelector('input').disabled = true;
+  await f.page.waitForRef(f.identity(),{ ref:checkbox.ref,state:'disabled',timeoutMs:100,pollMs:10 });
+  f.win.document.querySelector('input').disabled = false;
+  await f.page.waitForRefState(f.identity(),checkbox.ref,'enabled',{ timeoutMs:100,pollMs:10 });
+  setTimeout(() => {
+    const added = f.win.document.createElement('span');
+    added.textContent = 'Loaded';
+    f.win.document.body.append(added);
+  },10);
+  await f.page.waitForText(f.identity(),{ text:'Loaded',timeoutMs:200,pollMs:10 });
+  await f.page.waitForLocator(f.identity(),{ text:'Loaded',exact:true },{ timeoutMs:200,pollMs:10 });
+  await f.page.waitFor(f.identity(),{ timeoutMs:5 });
+  await assert.rejects(
+    f.page.waitForText(f.identity(),{ text:'Never appears',timeoutMs:20,pollMs:10 }),
+    /Timed out waiting/
+  );
+  f.cdp.frames.get('frame-1').url = 'https://fixture.test/done';
+  f.state.document = 'document-2';
+  await f.page.waitForUrl(f.identity(),{ url:'https://fixture.test/*',glob:true,timeoutMs:100,pollMs:10 });
+  readyState = 'complete';
+  await f.page.waitForLoad(f.identity(),{ state:'load',timeoutMs:100,pollMs:10 });
+  await assert.rejects(f.page.waitForLoad(f.identity(),{ state:'networkidle' }),/Unknown load state/);
+});

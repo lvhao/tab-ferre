@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>TabFerre · 会话观察台</title><link rel="stylesheet" href="/style.css"></head>
+<body><header><span class="mark" aria-hidden="true">▱</span><strong>TabFerre</strong><span class="subtitle">会话观察台</span><span id="connection" role="status">正在连接</span></header>
+<main>
+  <aside><h2>沙箱标签 <span id="count">0</span></h2><nav id="tabs" aria-label="会话列表"></nav></aside>
+  <section id="workspace">
+    <div id="welcome"><div class="tab-shape" aria-hidden="true"></div><h1>等待沙箱标签</h1><p id="guidance">连接本机 daemon 后，这里会显示各会话的画面和操作记录。</p><code id="hint">tab-ferre open https://example.org</code></div>
+    <article id="detail" hidden>
+      <div class="heading"><div><p id="origin"></p><h1 id="name"></h1></div></div>
+      <section id="control-bar" class="control-bar" aria-label="页面控制权">
+        <div class="control-symbol" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><g class="agent-symbol"><rect x="4" y="7" width="16" height="13" rx="4"/><path d="M12 3v4M2 12v4m20-4v4M8 16h8M8 11v1m8-1v1"/></g><g class="human-symbol"><path d="M8 13V6a2 2 0 0 1 4 0v6-8a2 2 0 0 1 4 0v8-5a2 2 0 0 1 4 0v8a7 7 0 0 1-12.5 4.3L3 14.5a2 2 0 0 1 2.8-2.8L8 14"/></g></svg></div>
+        <div class="control-copy" role="status" aria-live="polite"><strong id="controller"></strong><p id="control-hint"></p></div>
+        <div class="actions"><button id="reveal" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 4h6v6m0-6-9 9"/><path d="M10 4H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4"/></svg><span id="reveal-label">查看标签</span></button><button id="control" aria-describedby="control-hint"><span class="button-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><g class="take-symbol"><path d="M8 13V6a2 2 0 0 1 4 0v6-8a2 2 0 0 1 4 0v8-5a2 2 0 0 1 4 0v8a7 7 0 0 1-12.5 4.3L3 14.5a2 2 0 0 1 2.8-2.8L8 14"/></g><g class="return-symbol"><rect x="4" y="7" width="16" height="13" rx="4"/><path d="M12 3v4M2 12v4m20-4v4M8 16h8M8 11v1m8-1v1"/></g></svg></span><span id="control-label"></span></button></div>
+      </section>
+      <p id="notice" role="status"></p>
+      <figure><figcaption><span id="mode"></span><span id="timestamp"></span></figcaption><div class="stage"><img id="picture" alt="选定会话的页面画面" hidden><p id="curtain">等待首帧</p></div></figure>
+      <div class="transport"><button id="play">回放</button><input type="range" id="scrub" min="0" max="0" value="0" aria-label="录制帧"><button id="live">回到实时</button></div>
+      <div class="records"><section><h2>动作记录</h2><ol id="logs"></ol></section><section><h2>AX 树 <small>最近快照</small></h2><pre id="tree"></pre></section></div>
+    </article>
+  </section>
+</main><script type="module" src="/app.js"></script></body></html>

@@ -1,0 +1,1192 @@
+const trim = value => String(value ?? '').replace(/\s+/g, ' ').trim().slice(0, 240);
+const fullName = node => String(node.name?.value ?? '');
+const role = node => node.role?.value === 'StaticText' ? 'text' : node.role?.value || '';
+const name = node => trim(fullName(node));
+const properties = node => Object.fromEntries((node.properties || []).map(item => [item.name, item.value?.value]));
+const stale = () => new Error('Stale or disabled ref; take a fresh snapshot');
+const interactiveRoles = new Set([
+  'button', 'checkbox', 'combobox', 'gridcell', 'link', 'listbox', 'menuitem', 'menuitemcheckbox',
+  'menuitemradio', 'option', 'radio', 'searchbox', 'slider', 'spinbutton', 'switch', 'tab',
+  'textbox', 'treeitem'
+]);
+const frameRoles = new Set(['Iframe', 'iframe', 'IframePresentational']);
+
+function normalizeSnapshotArgs(publish, options) {
+  if (publish && typeof publish === 'object')
+    return { publish: publish.publish !== false && options !== false, options: publish };
+  if (options && typeof options === 'object') return { publish: publish !== false, options };
+  return { publish: publish !== false, options: {} };
+}
+
+function safeUrl(value) {
+  try {
+    const url = new URL(String(value));
+    url.username = '';
+    url.password = '';
+    return url.href;
+  } catch {
+    return String(value ?? '').slice(0, 4096);
+  }
+}
+
+function frameOrigin(frame, inherited) {
+  try {
+    const origin = new URL(frame.url).origin;
+    if (origin !== 'null') return origin;
+  } catch {}
+  const declared = String(frame.securityOrigin || '');
+  if (declared && declared !== 'null') return declared;
+  return inherited;
+}
+
+function globMatches(value, pattern) {
+  const expression = String(pattern).replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.');
+  return new RegExp(`^${expression}$`).test(String(value));
+}
+
+function compareText(actual, expected, exact = false) {
+  const left = String(actual ?? '').replace(/\s+/g, ' ').trim();
+  const right = String(expected ?? '').replace(/\s+/g, ' ').trim();
+  return exact ? left === right : left.toLocaleLowerCase().includes(right.toLocaleLowerCase());
+}
+
+function bounded(value, fallback, minimum, maximum) {
+  const number = Number(value);
+  return Number.isFinite(number) ? Math.min(maximum, Math.max(minimum, Math.floor(number))) : fallback;
+}
+
+// Runs in a dedicated isolated world. Only this fixed function and validated
+// arguments cross the CDP boundary; callers cannot supply JavaScript.
+async function elementAction(action, args, origin) {
+  const node = this;
+  if (location.origin !== origin || node.ownerDocument !== document || !node.isConnected || node.nodeType !== 1)
+    throw new Error('Stale or disabled ref; take a fresh snapshot');
+
+  const win = node.ownerDocument.defaultView;
+  const attr = (name, limit = 240) => {
+    const value = node.getAttribute(name);
+    return value === null ? '' : String(value).slice(0, limit);
+  };
+  const textOf = (limit = 240) => String(node.innerText ?? node.textContent ?? '').replace(/\s+/g, ' ').trim().slice(0, limit);
+  const sensitive = () => {
+    if (!node.matches('input,textarea')) return false;
+    const type = node.matches('input') ? attr('type').toLowerCase() : '';
+    const autocomplete = attr('autocomplete').toLowerCase().split(/\s+/);
+    return type === 'password' || autocomplete.some(value =>
+      value === 'one-time-code' || value === 'current-password' || value === 'new-password' ||
+      value.startsWith('cc-'));
+  };
+  const protectedContent = () => sensitive() || node.matches('input[type=file]');
+  const isDisabled = () => {
+    for (let parent = node; parent; parent = parent.parentElement || parent.getRootNode().host) {
+      if (parent.matches?.(':disabled,[aria-disabled="true"]')) return true;
+    }
+    return false;
+  };
+  const isChecked = () => typeof node.checked === 'boolean' ? node.checked :
+    node.hasAttribute('aria-checked') ? node.getAttribute('aria-checked') === 'true' : null;
+  const visibleState = () => {
+    let display = win.getComputedStyle(node).display || 'inline', visibility = 'visible', opacity = '1';
+    let hidden = false, hiddenByDisplay = false, inViewport = false;
+    for (let parent = node; parent; parent = parent.parentElement || parent.getRootNode().host) {
+      if (parent.hidden || parent.inert || parent.getAttribute?.('aria-hidden') === 'true') hidden = true;
+      if (parent.nodeType === 1) {
+        const style = win.getComputedStyle(parent);
+        if (style.display === 'none') hiddenByDisplay = true;
+        if (style.visibility !== 'visible') visibility = style.visibility;
+        const nextOpacity = style.opacity === '' ? 1 : Number(style.opacity);
+        opacity = String(Math.min(Number(opacity), Number.isFinite(nextOpacity) ? nextOpacity : 1));
+      }
+    }
+    for (const rect of node.getClientRects()) {
+      if (rect.right > 0 && rect.bottom > 0 && rect.left < win.innerWidth && rect.top < win.innerHeight) inViewport = true;
+    }
+    return {
+      visible: !hidden && !hiddenByDisplay && visibility === 'visible' && Number(opacity) > 0 && node.getClientRects().length > 0,
+      display: hiddenByDisplay ? 'none' : display, visibility, opacity, inViewport
+    };
+  };
+  const ensureVisible = () => {
+    if (!visibleState().visible) throw new Error('Element is not rendered; take a fresh snapshot');
+  };
+  const ensureEnabled = () => {
+    if (isDisabled()) throw new Error('Stale or disabled ref; take a fresh snapshot');
+  };
+  const safeNavigation = () => {
+    if (node.matches('input[type=file]')) throw new Error('File inputs require human control');
+    const link = node.closest('a[href]');
+    if (link) {
+      const url = new URL(link.href, location.href);
+      // Some sites use an empty JavaScript URL on anchors with click handlers.
+      const noop = /^javascript:\s*(?:;\s*|void\s*\(\s*0\s*\)\s*;?\s*)$/i.test(url.href);
+      if (link.hasAttribute('download') || (!noop && (!['http:', 'https:'].includes(url.protocol) || url.origin !== origin)))
+        throw new Error('External navigation or download requires human control');
+    }
+    if (node.form) {
+      if (new URL(node.formAction || node.form.action, location.href).origin !== origin)
+        throw new Error('External form submission requires human control');
+    }
+  };
+  const contains = target => {
+    for (let parent = target; parent; parent = parent.parentElement || parent.getRootNode().host)
+      if (parent === node) return true;
+    return false;
+  };
+  const hit = () => {
+    node.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+    let point;
+    for (const rect of node.getClientRects()) {
+      const left = Math.max(0, rect.left), top = Math.max(0, rect.top);
+      const right = Math.min(win.innerWidth, rect.right), bottom = Math.min(win.innerHeight, rect.bottom);
+      if (right <= left || bottom <= top) continue;
+      for (const [x, y] of [[(left + right) / 2, (top + bottom) / 2], [left + 1, top + 1], [right - 1, bottom - 1]]) {
+        let found = document.elementFromPoint(x, y);
+        while (found?.shadowRoot) {
+          const inner = found.shadowRoot.elementFromPoint(x, y);
+          if (!inner || inner === found) break;
+          found = inner;
+        }
+        if (contains(found)) { point = { x, y }; break; }
+      }
+      if (point) break;
+    }
+    if (!point) throw new Error('Element is covered or outside the viewport; observe before retrying');
+    return point;
+  };
+  const editable = () => node.matches(
+    'textarea,input:not([type]),input:is([type=text],[type=search],[type=email],[type=url],[type=tel],[type=number])'
+  ) && !node.readOnly;
+  const dispatchInput = () => {
+    node.dispatchEvent(new win.Event('input', { bubbles: true, composed: true }));
+    node.dispatchEvent(new win.Event('change', { bubbles: true }));
+  };
+
+  if (action === 'options') {
+    if (node.tagName !== 'SELECT') return {};
+    return {
+      options: Array.from(node.options).slice(0, 24).map(option => ({
+        name: String(option.label).slice(0, 240), value: option.value.slice(0, 240), selected: option.selected,
+        disabled: option.disabled || option.parentElement.matches('optgroup:disabled')
+      })),
+      ...(node.options.length > 24 && { moreOptions: true })
+    };
+  }
+
+  if (action === 'match') {
+    const locator = args.locator || {};
+    const values = {
+      text: textOf(4096),
+      label: Array.from(node.labels || [], label => String(label.innerText ?? label.textContent ?? '')).join(' ').replace(/\s+/g, ' ').trim().slice(0, 4096),
+      placeholder: attr('placeholder', 4096),
+      alt: attr('alt', 4096),
+      title: attr('title', 4096),
+      testid: attr('data-testid', 4096) || attr('data-test', 4096) || attr('testid', 4096),
+      role: attr('role', 240)
+    };
+    const exact = locator.exact === true;
+    const equal = (left, right) => {
+      const a = String(left ?? '').replace(/\s+/g, ' ').trim();
+      const b = String(right ?? '').replace(/\s+/g, ' ').trim();
+      return exact ? a === b : a.toLocaleLowerCase().includes(b.toLocaleLowerCase());
+    };
+    const matches = {};
+    for (const key of ['text', 'label', 'placeholder', 'alt', 'title', 'testid']) {
+      if (typeof locator[key] === 'string') matches[key] = equal(values[key], locator[key]);
+    }
+    return { matches, values };
+  }
+
+  if (action === 'state') {
+    return { attached: true, ...visibleState(), enabled: !isDisabled(), checked: isChecked() };
+  }
+
+  if (action === 'inspect') {
+    const kind = String(args.kind || 'text');
+    const limit = Math.min(50000, Math.max(1, Number(args.maxLength) || 20000));
+    if (kind === 'box') {
+      const rect = node.getBoundingClientRect();
+      return {
+        kind, value: {
+          x: rect.x, y: rect.y, left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom,
+          width: rect.width, height: rect.height
+        }, ...visibleState()
+      };
+    }
+    if (kind === 'styles') {
+      const allowed = [
+        'display', 'visibility', 'opacity', 'position', 'color', 'background-color', 'font-family', 'font-size',
+        'font-weight', 'line-height', 'text-align', 'overflow', 'cursor', 'pointer-events', 'z-index'
+      ];
+      const requested = Array.isArray(args.styles) ? args.styles.filter(item => allowed.includes(item)).slice(0, allowed.length) : allowed;
+      const computed = win.getComputedStyle(node), value = {};
+      for (const property of requested) value[property] = computed.getPropertyValue(property).slice(0, 512);
+      return { kind, value };
+    }
+    if (kind === 'visibility') return { kind, value: visibleState() };
+    if (kind === 'enabled') return { kind, value: !isDisabled() };
+    if (kind === 'checked') return { kind, value: isChecked() };
+    if (kind === 'count') return { kind, value: 1 + node.querySelectorAll('*').length };
+    if (protectedContent() && ['text', 'html', 'value'].includes(kind))
+      throw new Error('Sensitive input content requires human control');
+    if (kind === 'text') {
+      const value = textOf(limit);
+      return { kind, value, truncated: value.length >= limit };
+    }
+    if (kind === 'html') {
+      const clone = node.cloneNode(true);
+      for (const field of clone.matches?.('input,textarea') ? [clone] : Array.from(clone.querySelectorAll?.('input,textarea') || [])) {
+        const type = String(field.getAttribute('type') || '').toLowerCase();
+        const autocomplete = String(field.getAttribute('autocomplete') || '').toLowerCase().split(/\s+/);
+        if (type === 'file' || type === 'password' || autocomplete.some(value =>
+          value === 'one-time-code' || value === 'current-password' || value === 'new-password' ||
+          value.startsWith('cc-'))) {
+          field.setAttribute('value', '[redacted]');
+          if (field.tagName === 'TEXTAREA') field.textContent = '[redacted]';
+        }
+      }
+      const value = String(clone.outerHTML || '').slice(0, limit);
+      return { kind, value, truncated: String(clone.outerHTML || '').length > limit };
+    }
+    if (kind === 'value') {
+      let value = node.value;
+      if (node.tagName === 'SELECT' && node.multiple) value = Array.from(node.selectedOptions, option => option.value);
+      value = typeof value === 'string' ? value.slice(0, limit) : value;
+      return { kind, value, truncated: typeof value === 'string' && value.length >= limit };
+    }
+    if (kind === 'attr') {
+      const attribute = String(args.attribute || '');
+      if (!/^[a-zA-Z_:][a-zA-Z0-9_.:-]{0,100}$/.test(attribute)) throw new Error('Invalid attribute name');
+      if (protectedContent() && !['id', 'name', 'type', 'role', 'aria-label', 'placeholder'].includes(attribute))
+        throw new Error('Sensitive input attributes require human control');
+      let value = node.getAttribute(attribute);
+      if (value !== null && ['href', 'src', 'action', 'formaction'].includes(attribute.toLowerCase())) {
+        try {
+          const url = new URL(value, location.href);
+          url.username = '';
+          url.password = '';
+          value = url.href;
+        } catch {}
+      }
+      return { kind, value: value === null ? null : String(value).slice(0, limit) };
+    }
+    throw new Error('Unknown inspection');
+  }
+
+  ensureVisible();
+  if (action === 'point') {
+    ensureEnabled();
+    return hit();
+  }
+  if (action === 'safe') {
+    ensureEnabled();
+    safeNavigation();
+    return { ok:true };
+  }
+  if (action === 'scrollintoview') {
+    node.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+    return { ok: true };
+  }
+  if (action === 'hover') {
+    ensureEnabled();
+    hit();
+    for (const type of ['pointerover', 'pointerenter', 'mouseover', 'mouseenter', 'mousemove']) {
+      const EventType = type.startsWith('pointer') && win.PointerEvent ? win.PointerEvent : win.MouseEvent;
+      node.dispatchEvent(new EventType(type, { bubbles: type !== 'pointerenter' && type !== 'mouseenter', composed: true }));
+    }
+    return { ok: true };
+  }
+  if (action === 'focus') {
+    ensureEnabled();
+    node.focus({ preventScroll: true });
+    await Promise.resolve();
+    if (document.activeElement !== node) throw new Error('Element could not receive focus');
+    return { ok: true };
+  }
+  if (action === 'click' || action === 'dblclick') {
+    ensureEnabled();
+    safeNavigation();
+    hit();
+    if (typeof node.click !== 'function') throw new Error('Element requires human control');
+    const link = node.closest('a[href]');
+    const targets = [];
+    for (const [element, attribute] of [[link, 'target'], [node.form && node, 'formtarget']]) {
+      if (!element) continue;
+      targets.push([element, attribute, element.getAttribute(attribute)]);
+      element.setAttribute(attribute, '_self');
+    }
+    try {
+      if (action === 'click') node.click();
+      else {
+        for (let count = 1; count <= 2; count++) {
+          node.dispatchEvent(new win.MouseEvent('mousedown', { bubbles: true, composed: true, detail: count }));
+          node.dispatchEvent(new win.MouseEvent('mouseup', { bubbles: true, composed: true, detail: count }));
+          node.dispatchEvent(new win.MouseEvent('click', { bubbles: true, composed: true, detail: count }));
+        }
+        node.dispatchEvent(new win.MouseEvent('dblclick', { bubbles: true, composed: true, detail: 2 }));
+      }
+    } finally {
+      for (const [element, attribute, value] of targets) {
+        // Preserve a target deliberately changed by a site's click handler.
+        if (element.getAttribute(attribute) !== '_self') continue;
+        if (value === null) element.removeAttribute(attribute);
+        else element.setAttribute(attribute, value);
+      }
+    }
+  } else if (action === 'fill' || action === 'type') {
+    ensureEnabled();
+    if (sensitive()) throw new Error('Sensitive input requires human control');
+    if (!editable()) throw new Error('Ref is not an editable text field');
+    if (action === 'fill') {
+      const proto = node.tagName === 'TEXTAREA' ? win.HTMLTextAreaElement.prototype : win.HTMLInputElement.prototype;
+      Object.getOwnPropertyDescriptor(proto, 'value').set.call(node, args.text);
+    } else if (typeof node.setRangeText === 'function' && node.selectionStart !== null) {
+      node.setRangeText(args.text, node.selectionStart ?? node.value.length, node.selectionEnd ?? node.value.length, 'end');
+    } else {
+      const proto = node.tagName === 'TEXTAREA' ? win.HTMLTextAreaElement.prototype : win.HTMLInputElement.prototype;
+      Object.getOwnPropertyDescriptor(proto, 'value').set.call(node, node.value + args.text);
+    }
+    dispatchInput();
+    await Promise.resolve();
+    const expected = action === 'fill' ? args.text : undefined;
+    if (!node.isConnected || (expected !== undefined && node.value !== expected))
+      throw new Error('Fill value did not persist; observe before retrying');
+  } else if (action === 'select' || action === 'multi-select') {
+    ensureEnabled();
+    if (node.tagName !== 'SELECT') throw new Error('Ref is not a select');
+    const values = Array.isArray(args.values) ? args.values : [args.value];
+    if (action === 'multi-select' && !node.multiple) throw new Error('Select does not allow multiple values');
+    if (values.some(value => !Array.from(node.options).some(option =>
+      option.value === value && !option.disabled && !option.parentElement.matches('optgroup:disabled'))))
+      throw new Error('Invalid option');
+    for (const option of node.options)
+      option.selected = values.includes(option.value) || (!node.multiple && option.value === values[0]);
+    dispatchInput();
+    await Promise.resolve();
+    const selected = Array.from(node.selectedOptions, option => option.value);
+    if (!node.isConnected || values.some(value => !selected.includes(value)))
+      throw new Error('Selected value did not persist; observe before retrying');
+  } else if (action === 'check' || action === 'uncheck') {
+    ensureEnabled();
+    const want = action === 'check';
+    if (node.matches('input[type=checkbox],input[type=radio]')) {
+      Object.getOwnPropertyDescriptor(win.HTMLInputElement.prototype, 'checked').set.call(node, want);
+    } else if (['checkbox', 'radio', 'switch'].includes(attr('role').toLowerCase()) || node.hasAttribute('aria-checked')) {
+      node.setAttribute('aria-checked', String(want));
+    } else throw new Error('Ref is not checkable');
+    dispatchInput();
+    await Promise.resolve();
+    if (!node.isConnected || isChecked() !== want) throw new Error('Checked state did not persist');
+  } else {
+    throw new Error('Unknown element action');
+  }
+  return { ok: true };
+}
+
+async function dragBetween(target, origin) {
+  const source = this;
+  if (location.origin !== origin || source.ownerDocument !== document || target.ownerDocument !== document ||
+      !source.isConnected || !target.isConnected || source.nodeType !== 1 || target.nodeType !== 1)
+    throw new Error('Stale or disabled ref; take a fresh snapshot');
+  if (source.matches('input[type=file]') || target.matches('input[type=file]'))
+    throw new Error('File inputs require human control');
+  const win = source.ownerDocument.defaultView;
+  const check = node => {
+    for (let parent = node; parent; parent = parent.parentElement || parent.getRootNode().host) {
+      const style = win.getComputedStyle(parent);
+      if (parent.hidden || parent.inert || parent.getAttribute?.('aria-hidden') === 'true' ||
+          parent.matches?.(':disabled,[aria-disabled="true"]') || style.display === 'none' || style.visibility !== 'visible')
+        throw new Error('Stale or disabled ref; take a fresh snapshot');
+    }
+    if (!node.getClientRects().length) throw new Error('Element is not rendered; take a fresh snapshot');
+  };
+  check(source);
+  check(target);
+  const DataTransferType = win.DataTransfer;
+  const dataTransfer = DataTransferType ? new DataTransferType() : null;
+  const event = (type, cancelable = true) => {
+    try {
+      if (win.DragEvent) return new win.DragEvent(type, { bubbles: true, cancelable, composed: true, dataTransfer });
+    } catch {}
+    const result = new win.MouseEvent(type, { bubbles: true, cancelable, composed: true });
+    if (dataTransfer) Object.defineProperty(result, 'dataTransfer', { value: dataTransfer });
+    return result;
+  };
+  if (!source.dispatchEvent(event('dragstart'))) return { ok: false, cancelled: true };
+  target.dispatchEvent(event('dragenter'));
+  target.dispatchEvent(event('dragover'));
+  const dropped = target.dispatchEvent(event('drop'));
+  source.dispatchEvent(event('dragend', false));
+  return { ok: dropped, ...(!dropped && { cancelled: true }) };
+}
+
+function pageInfo(limit) {
+  const maximum = Math.min(100000, Math.max(1, Number(limit) || 20000));
+  const blocked = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE']);
+  const parts = [];
+  let length = 0, truncated = false;
+  const walker = document.createTreeWalker(document.body || document.documentElement, NodeFilter.SHOW_TEXT);
+  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+    const parent = node.parentElement;
+    if (!parent || blocked.has(parent.tagName)) continue;
+    let hidden = false;
+    for (let ancestor = parent; ancestor; ancestor = ancestor.parentElement) {
+      const style = getComputedStyle(ancestor);
+      if (ancestor.hidden || style.display === 'none' || style.visibility === 'hidden') {
+        hidden = true;
+        break;
+      }
+    }
+    if (hidden) continue;
+    const text = String(node.nodeValue || '').replace(/\s+/g, ' ').trim();
+    if (!text) continue;
+    const addition = `${parts.length ? ' ' : ''}${text}`;
+    if (length + addition.length > maximum) {
+      parts.push(addition.slice(0, maximum - length));
+      truncated = true;
+      break;
+    }
+    parts.push(addition);
+    length += addition.length;
+  }
+  let url = location.href;
+  try {
+    const parsed = new URL(url);
+    parsed.username = '';
+    parsed.password = '';
+    url = parsed.href;
+  } catch {}
+  return {
+    title: String(document.title || '').slice(0, 1024), url, text: parts.join(''), truncated,
+    readyState: document.readyState
+  };
+}
+
+function pageStatus() {
+  return { readyState: document.readyState, title: document.title, url: location.href };
+}
+
+function selectorCount(selector) {
+  return document.querySelectorAll(String(selector)).length;
+}
+
+function selectorInfo(selector, kind, attribute, styles, maxLength) {
+  const node = document.querySelector(String(selector));
+  if (!node) return { kind, value:null, missing:true };
+  const limit = Math.min(50000, Math.max(1, Number(maxLength) || 20000));
+  const textOf = () => String(node.innerText ?? node.textContent ?? '').replace(/\s+/g, ' ').trim().slice(0, limit);
+  const sensitive = () => {
+    if (!node.matches('input,textarea')) return false;
+    const type = String(node.getAttribute('type') || '').toLowerCase();
+    const autocomplete = String(node.getAttribute('autocomplete') || '').toLowerCase().split(/\s+/);
+    return type === 'password' || type === 'file' || autocomplete.some(value =>
+      value === 'one-time-code' || value === 'current-password' || value === 'new-password' ||
+      value.startsWith('cc-'));
+  };
+  if (kind === 'box') {
+    const rect = node.getBoundingClientRect();
+    return {
+      kind, value:{
+        x:rect.x, y:rect.y, left:rect.left, top:rect.top, right:rect.right, bottom:rect.bottom,
+        width:rect.width, height:rect.height
+      }
+    };
+  }
+  if (kind === 'styles') {
+    const allowed = [
+      'display', 'visibility', 'opacity', 'position', 'color', 'background-color', 'font-family', 'font-size',
+      'font-weight', 'line-height', 'text-align', 'overflow', 'cursor', 'pointer-events', 'z-index'
+    ];
+    const requested = Array.isArray(styles) ? styles.filter(item => allowed.includes(item)).slice(0, allowed.length) : allowed;
+    const computed = getComputedStyle(node), value = {};
+    for (const property of requested) value[property] = computed.getPropertyValue(property).slice(0, 512);
+    return { kind, value };
+  }
+  if (sensitive() && ['text', 'html', 'value'].includes(kind))
+    throw new Error('Sensitive input content requires human control');
+  if (kind === 'text') {
+    const value = textOf();
+    return { kind, value, truncated:value.length >= limit };
+  }
+  if (kind === 'html') {
+    const clone = node.cloneNode(true);
+    for (const field of clone.matches?.('input,textarea') ? [clone] : Array.from(clone.querySelectorAll?.('input,textarea') || [])) {
+      const type = String(field.getAttribute('type') || '').toLowerCase();
+      const autocomplete = String(field.getAttribute('autocomplete') || '').toLowerCase().split(/\s+/);
+      if (type === 'file' || type === 'password' || autocomplete.some(value =>
+        value === 'one-time-code' || value === 'current-password' || value === 'new-password' ||
+        value.startsWith('cc-'))) {
+        field.setAttribute('value', '[redacted]');
+        if (field.tagName === 'TEXTAREA') field.textContent = '[redacted]';
+      }
+    }
+    const value = String(clone.outerHTML || '').slice(0, limit);
+    return { kind, value, truncated:String(clone.outerHTML || '').length > limit };
+  }
+  if (kind === 'value') {
+    let value = node.value;
+    if (node.tagName === 'SELECT' && node.multiple) value = Array.from(node.selectedOptions, option => option.value);
+    value = typeof value === 'string' ? value.slice(0, limit) : value;
+    return { kind, value, truncated:typeof value === 'string' && value.length >= limit };
+  }
+  if (kind === 'attr') {
+    const name = String(attribute || '');
+    if (!/^[a-zA-Z_:][a-zA-Z0-9_.:-]{0,100}$/.test(name)) throw new Error('Invalid attribute name');
+    if (sensitive() && !['id', 'name', 'type', 'role', 'aria-label', 'placeholder'].includes(name))
+      throw new Error('Sensitive input attributes require human control');
+    let value = node.getAttribute(name);
+    if (value !== null && ['href', 'src', 'action', 'formaction'].includes(name.toLowerCase())) {
+      try {
+        const url = new URL(value, location.href);
+        url.username = '';
+        url.password = '';
+        value = url.href;
+      } catch {}
+    }
+    return { kind, value:value === null ? null : String(value).slice(0, limit) };
+  }
+  throw new Error('Unknown inspection');
+}
+
+export class NativePage {
+  #send;
+  #verify;
+  #origin;
+  #prefix;
+  #sequence;
+  #refs;
+  #document;
+  #frames;
+  #topFrame;
+  #selectedFrame;
+  #topContext;
+  #topUrl;
+  constructor(send, verify, origin) {
+    this.#send = send;
+    this.#verify = verify;
+    this.#origin = origin;
+    this.#prefix = crypto.randomUUID();
+    this.#sequence = 0;
+    this.#refs = new Map();
+    this.#frames = new Map();
+  }
+  async #discoverFrames(identity) {
+    const { frameTree } = await this.#send('Page.getFrameTree');
+    if (!frameTree?.frame?.id) throw new Error('Document loading; frame tree unavailable');
+    const flattened = [];
+    const visit = (entry, parent) => {
+      if (!entry?.frame?.id) return;
+      flattened.push({ frame: entry.frame, parent });
+      for (const child of entry.childFrames || []) visit(child, entry.frame.id);
+    };
+    visit(frameTree, undefined);
+    const previous = this.#frames;
+    const frames = new Map();
+    await this.#send('Accessibility.enable');
+    for (const item of flattened) {
+      const frame = item.frame;
+      const inherited = item.parent ? frames.get(item.parent)?.origin : this.#origin;
+      const url = safeUrl(frame.url || inherited || '');
+      let ownerBackend;
+      if (item.parent) {
+        try {
+          const owner = await this.#send('DOM.getFrameOwner', { frameId: frame.id });
+          ownerBackend = owner?.backendNodeId;
+        } catch {}
+      }
+      const old = previous.get(frame.id);
+      const sameLoader = !frame.loaderId || old?.loaderId === frame.loaderId;
+      let context = old?.url === url && sameLoader ? old.context : undefined;
+      let error;
+      if (!context) {
+        try {
+          const result = await this.#send('Page.createIsolatedWorld', {
+            frameId: frame.id,
+            worldName: `tab-ferre-actions-${frame.id}`
+          });
+          context = result.executionContextId;
+        } catch (cause) {
+          error = String(cause?.message || cause || 'Frame is unavailable');
+        }
+      }
+      frames.set(frame.id, {
+        id: frame.id, parent: item.parent, url, origin: frameOrigin(frame, inherited),
+        ownerBackend, context, error, loaderId: frame.loaderId
+      });
+    }
+    const top = frames.get(frameTree.frame.id);
+    if (!top?.context) throw new Error(top?.error || 'Document loading; isolated world unavailable');
+    await this.#verify(identity);
+    this.#frames = frames;
+    this.#topFrame = top.id;
+    if (!this.#selectedFrame || !frames.has(this.#selectedFrame)) this.#selectedFrame = top.id;
+    this.#topContext = top.context;
+    this.#topUrl = top.url;
+  }
+  async #prepare(identity, refreshFrames = false) {
+    const changed = this.#document !== identity.document;
+    if (!changed && !refreshFrames) return;
+    if (changed) {
+      this.#refs.clear();
+      this.#document = undefined;
+      this.#selectedFrame = undefined;
+    }
+    await this.#discoverFrames(identity);
+    this.#document = identity.document;
+  }
+  async #callElement(entry, action, args = {}) {
+    if (!entry.context) throw new Error('Frame is unavailable for fixed actions');
+    const { object } = await this.#send('DOM.resolveNode', {
+      backendNodeId: entry.backend, executionContextId: entry.context
+    });
+    if (!object?.objectId) throw stale();
+    try {
+      const result = await this.#send('Runtime.callFunctionOn', {
+        objectId: object.objectId, functionDeclaration: elementAction.toString(),
+        arguments: [action, args, entry.origin].map(value => ({ value })), returnByValue: true, awaitPromise: true
+      });
+      if (result.exceptionDetails) {
+        const description = result.exceptionDetails.exception?.description || result.exceptionDetails.text || 'Element action failed';
+        throw new Error(description.split('\n')[0].replace(/^(?:\w*Error):\s*/, ''));
+      }
+      return result.result.value;
+    } finally {
+      await this.#send('Runtime.releaseObject', { objectId: object.objectId }).catch(() => {});
+    }
+  }
+  async #callDrag(source, target) {
+    if (!source.context || source.context !== target.context || source.frame !== target.frame || source.origin !== target.origin)
+      throw new Error('Drag requires source and target in the same frame');
+    const sourceObject = await this.#send('DOM.resolveNode', {
+      backendNodeId: source.backend, executionContextId: source.context
+    });
+    const targetObject = await this.#send('DOM.resolveNode', {
+      backendNodeId: target.backend, executionContextId: target.context
+    });
+    if (!sourceObject.object?.objectId || !targetObject.object?.objectId) throw stale();
+    try {
+      const result = await this.#send('Runtime.callFunctionOn', {
+        objectId: sourceObject.object.objectId, functionDeclaration: dragBetween.toString(),
+        arguments: [{ objectId: targetObject.object.objectId }, { value: source.origin }],
+        returnByValue: true, awaitPromise: true
+      });
+      if (result.exceptionDetails) {
+        const description = result.exceptionDetails.exception?.description || result.exceptionDetails.text || 'Drag failed';
+        throw new Error(description.split('\n')[0].replace(/^(?:\w*Error):\s*/, ''));
+      }
+      return result.result.value;
+    } finally {
+      await Promise.all([
+        this.#send('Runtime.releaseObject', { objectId: sourceObject.object.objectId }).catch(() => {}),
+        this.#send('Runtime.releaseObject', { objectId: targetObject.object.objectId }).catch(() => {})
+      ]);
+    }
+  }
+  async #framePoint(entry) {
+    const point = await this.#callElement(entry, 'point');
+    let frame = this.#frames.get(entry.frame);
+    while (frame?.parent) {
+      const parent = this.#frames.get(frame.parent);
+      if (!parent?.context || !frame.ownerBackend)
+        throw new Error('Frame is unavailable for native pointer input');
+      const owner = await this.#callElement({
+        backend: frame.ownerBackend, context: parent.context, origin: parent.origin, frame: parent.id
+      }, 'point');
+      point.x += owner.x;
+      point.y += owner.y;
+      frame = parent;
+    }
+    return point;
+  }
+  async #dispatchPointer(entry, action, target, args = {}) {
+    const point = await this.#framePoint(entry);
+    const button = args.button || 'left';
+    const modifierBits = { Alt:1, Control:2, Meta:4, Shift:8 };
+    const modifiers = String(args.modifiers || '').split(/[,+]/).filter(Boolean)
+      .reduce((value, item) => value | (modifierBits[item] || 0), 0);
+    const send = (type, x, y, extra = {}) => this.#send('Input.dispatchMouseEvent', {
+      type, x, y, button: 'none', clickCount: 0, modifiers, ...extra
+    });
+    try {
+      if (action === 'hover') {
+        await send('mouseMoved', point.x, point.y);
+      } else if (action === 'click' || action === 'dblclick') {
+        await send('mouseMoved', point.x, point.y);
+        const clicks = action === 'dblclick' ? 2 : 1;
+        const buttons = { left:1, right:2, middle:4 }[button];
+        for (let count = 1; count <= clicks; count++) {
+          await send('mousePressed', point.x, point.y, { button, buttons, clickCount:count });
+          await send('mouseReleased', point.x, point.y, { button, buttons:0, clickCount:count });
+        }
+      } else if (action === 'drag') {
+        const destination = await this.#framePoint(target);
+        await send('mouseMoved', point.x, point.y);
+        await send('mousePressed', point.x, point.y, { button:'left', buttons:1, clickCount:1 });
+        for (let step = 1; step <= 4; step++) {
+          await send('mouseMoved',
+            point.x + (destination.x - point.x) * step / 4,
+            point.y + (destination.y - point.y) * step / 4,
+            { button:'left', buttons:1 });
+        }
+        await send('mouseReleased', destination.x, destination.y, { button:'left', buttons:0, clickCount:1 });
+      } else return false;
+      return { ok:true, native:true };
+    } catch {
+      return false;
+    }
+  }
+  async #callGlobal(fn, args = [], context = this.#topContext) {
+    const global = await this.#send('Runtime.evaluate', {
+      expression: 'globalThis', ...(context !== undefined && { contextId: context })
+    });
+    const objectId = global.result?.objectId;
+    if (!objectId) throw new Error('Page context is unavailable');
+    try {
+      const result = await this.#send('Runtime.callFunctionOn', {
+        objectId, functionDeclaration: fn.toString(),
+        arguments: args.map(value => ({ value })), returnByValue: true, awaitPromise: true
+      });
+      if (result.exceptionDetails) {
+        const description = result.exceptionDetails.exception?.description || result.exceptionDetails.text || 'Page inspection failed';
+        throw new Error(description.split('\n')[0].replace(/^(?:\w*Error):\s*/, ''));
+      }
+      return result.result.value;
+    } finally {
+      await this.#send('Runtime.releaseObject', { objectId }).catch(() => {});
+    }
+  }
+  async #entry(identity, ref, { allowDisabled = false, allowIgnored = false } = {}) {
+    const entry = this.#refs.get(ref);
+    if (!entry || this.#document !== identity.document) throw stale();
+    const { nodes } = await this.#send('Accessibility.getPartialAXTree', {
+      backendNodeId: entry.backend, fetchRelatives: false
+    });
+    const current = nodes.find(node => node.backendDOMNodeId === entry.backend);
+    if (!current || (!allowIgnored && current.ignored) || role(current) !== entry.role ||
+        fullName(current) !== entry.signature || (!allowDisabled && properties(current).disabled === true))
+      throw stale();
+    return entry;
+  }
+  async #probe(identity, ref) {
+    if (this.#document !== identity.document) return { attached: false, stale: true };
+    const entry = this.#refs.get(ref);
+    if (!entry) return { attached: false, stale: true };
+    const { nodes } = await this.#send('Accessibility.getPartialAXTree', {
+      backendNodeId: entry.backend, fetchRelatives: false
+    });
+    const current = nodes.find(node => node.backendDOMNodeId === entry.backend);
+    if (!current || role(current) !== entry.role || fullName(current) !== entry.signature)
+      return { attached: false, stale: true };
+    try {
+      return { ...(await this.#callElement(entry, 'state')), attached: true };
+    } catch {
+      return { attached: false };
+    }
+  }
+  async snapshot(identity, publish = true, options) {
+    const normalized = normalizeSnapshotArgs(publish, options);
+    await this.#prepare(identity, true);
+    const { publish: shouldPublish, options: snapshotOptions } = normalized;
+    const maxDepth = snapshotOptions.depth === undefined ? Infinity :
+      bounded(snapshotOptions.depth, Infinity, 0, 64);
+    const interactive = snapshotOptions.interactive === true;
+    const compact = snapshotOptions.compact === true;
+    const includeAll = snapshotOptions.includeAll === true;
+    const trees = new Map(), errors = new Map();
+    for (const frame of this.#frames.values()) {
+      try {
+        const { nodes } = await this.#send('Accessibility.getFullAXTree', { frameId: frame.id });
+        trees.set(frame.id, nodes);
+      } catch (error) {
+        errors.set(frame.id, String(error?.message || error || 'Frame is unavailable'));
+      }
+      if (!frame.context) errors.set(frame.id, frame.error || 'Frame actions are unavailable');
+    }
+    const topTree = trees.get(this.#topFrame);
+    if (!topTree) throw new Error(errors.get(this.#topFrame) || 'Document loading; request a fresh snapshot');
+    const topRoot = topTree.find(node => node.frameId === this.#topFrame && role(node) === 'RootWebArea') ||
+      topTree.find(node => role(node) === 'RootWebArea');
+    if (!topRoot) throw new Error(errors.get(this.#topFrame) || 'Document loading; request a fresh snapshot');
+    if (snapshotOptions.selector) {
+      this.#selectedFrame = this.#topFrame;
+      const { root } = await this.#send('DOM.getDocument', { depth:-1 });
+      const { nodeId } = await this.#send('DOM.querySelector', {
+        nodeId:root?.nodeId, selector:String(snapshotOptions.selector)
+      });
+      if (!nodeId) throw new Error('No element matches selector');
+      const { node: selectedNode } = await this.#send('DOM.describeNode', { nodeId });
+      const start = topTree.find(item => item.backendDOMNodeId === selectedNode?.backendNodeId);
+      if (!start) throw new Error('Selected element is not exposed in the accessibility tree');
+      const included = new Set(), stack = [start.nodeId];
+      while (stack.length) {
+        const id = stack.pop();
+        if (included.has(id)) continue;
+        included.add(id);
+        const current = topTree.find(item => item.nodeId === id);
+        for (const child of current?.childIds || []) stack.push(child);
+      }
+      const scopedRoot = {
+        nodeId:`selector-${start.nodeId}`, role:{ value:'RootWebArea' }, name:start.name,
+        frameId:this.#topFrame, childIds:[start.nodeId], ignored:false
+      };
+      trees.set(this.#topFrame, [scopedRoot, ...topTree.filter(item => included.has(item.nodeId))]);
+    }
+
+    const prior = new Map([...this.#refs.values()].map(entry => [`${entry.frame}:${entry.backend}`, entry]));
+    const refs = new Map(), nodes = [], frameBases = new Map([[this.#topFrame, 0]]), flattened = new Map();
+    let truncated = false, optionsLeft = 96, visitedTotal = 0;
+
+    const flatten = async frame => {
+      if (flattened.has(frame.id)) return flattened.get(frame.id);
+      const tree = trees.get(frame.id);
+      if (!tree) {
+        const result = { items: [], root: undefined };
+        flattened.set(frame.id, result);
+        return result;
+      }
+      const byId = new Map(tree.map(node => [node.nodeId, node]));
+      const root = tree.find(node => node.frameId === frame.id && role(node) === 'RootWebArea') ||
+        tree.find(node => role(node) === 'RootWebArea');
+      if (!root) {
+        const result = { items: [], root: undefined };
+        flattened.set(frame.id, result);
+        return result;
+      }
+      const result = [], visited = new Set();
+      const stack = [{ node: root, depth: frameBases.get(frame.id) || 0, parentName: '', parentRole: '' }];
+      while (stack.length) {
+        if (nodes.length + result.length >= 600 || visitedTotal + visited.size >= 12000) {
+          truncated = true;
+          break;
+        }
+        const { node, depth, parentName, parentRole } = stack.pop();
+        if (!node || visited.has(node.nodeId)) continue;
+        visited.add(node.nodeId);
+        if (node.frameId && node.frameId !== frame.id) continue;
+        const kind = role(node), label = name(node), state = properties(node);
+        const isFrame = frameRoles.has(kind);
+        const includedRole = Boolean(kind) && !node.ignored &&
+          !['RootWebArea', 'InlineTextBox', 'LineBreak', 'none'].includes(kind) &&
+          (kind !== 'generic' || (includeAll && node.backendDOMNodeId)) &&
+          !(kind === 'text' && (!label || label === parentName)) &&
+          (!interactive || interactiveRoles.has(kind) || isFrame) &&
+          !(compact && kind === 'text') &&
+          depth <= maxDepth;
+        if (includedRole) {
+          const item = {
+            depth, role: kind, name: label, disabled: state.disabled === true, frame: frame.id,
+            ...(!frame.context && { frameUnavailable:true })
+          };
+          for (const key of ['checked', 'expanded', 'selected', 'pressed', 'required', 'readonly', 'level']) {
+            if (state[key] !== undefined) item[key] = state[key] === 'true' ? true : state[key] === 'false' ? false : state[key];
+          }
+          if (isFrame) {
+            const child = [...this.#frames.values()].find(candidate =>
+              candidate.parent === frame.id && candidate.ownerBackend === node.backendDOMNodeId);
+            if (child) {
+              item.childFrame = child.id;
+              if (errors.has(child.id)) item.frameUnavailable = true;
+            }
+          }
+          if (kind !== 'text' && node.backendDOMNodeId && frame.context) {
+            const key = `${frame.id}:${node.backendDOMNodeId}`;
+            const old = prior.get(key);
+            const signature = fullName(node);
+            const ref = old?.role === kind && old.signature === signature && old.context === frame.context ? old.ref :
+              `${identity.document}:${this.#prefix}:${++this.#sequence}`;
+            item.ref = ref;
+            const entry = {
+              ref, backend: node.backendDOMNodeId, role: kind, signature, frame: frame.id,
+              context: frame.context, origin: frame.origin
+            };
+            refs.set(ref, entry);
+            if (['combobox', 'listbox'].includes(kind) && optionsLeft > 0 && frame.context) {
+              try {
+                const choices = await this.#callElement(entry, 'options');
+                if (choices.options) {
+                  item.options = choices.options.slice(0, optionsLeft);
+                  optionsLeft -= item.options.length;
+                  if (choices.moreOptions || item.options.length < choices.options.length) item.moreOptions = true;
+                }
+              } catch {}
+            }
+          }
+          result.push(item);
+        }
+        for (const id of [...(node.childIds || [])].reverse()) {
+          const child = byId.get(id);
+          if (child) stack.push({
+            node: child, depth: depth + (includedRole ? 1 : 0),
+            parentName: includedRole ? label : parentName, parentRole: includedRole ? kind : parentRole
+          });
+          else truncated = true;
+        }
+      }
+      visitedTotal += visited.size;
+      const value = { items: result, root };
+      flattened.set(frame.id, value);
+      return value;
+    };
+
+    const appendFrame = async frame => {
+      const { items } = await flatten(frame);
+      nodes.push(...items);
+      for (const child of this.#frames.values()) {
+        if (child.parent !== frame.id) continue;
+        const ownerItem = items.find(item => item.childFrame === child.id);
+        if (snapshotOptions.selector && !ownerItem) continue;
+        const base = ownerItem ? ownerItem.depth + 1 : (frameBases.get(frame.parent) || 0) + 1;
+        frameBases.set(child.id, base);
+        await appendFrame(child);
+      }
+    };
+    const selected = this.#selectedFrame === this.#topFrame ? this.#frames.get(this.#topFrame) : this.#frames.get(this.#selectedFrame);
+    if (!selected) throw new Error('Selected frame is unavailable');
+    await appendFrame(selected);
+    await this.#verify(identity);
+    if (shouldPublish) this.#refs = refs;
+    return {
+      document: identity.document,
+      title: name(topRoot),
+      url: safeUrl(this.#topUrl),
+      frame: this.#selectedFrame,
+      selectedFrame: this.#selectedFrame,
+      nodes,
+      truncated
+    };
+  }
+  async pageInfo(identity, options = {}) {
+    await this.#prepare(identity);
+    const maximum = bounded(options.maxChars, 20000, 1, 100000);
+    const frame = this.#frames.get(this.#selectedFrame);
+    const value = await this.#callGlobal(pageInfo, [maximum], frame?.context);
+    await this.#verify(identity);
+    return value;
+  }
+  async read(identity, options = {}) {
+    return this.pageInfo(identity, options);
+  }
+  async inspect(identity, request, kind, options = {}) {
+    if (typeof request === 'string' && typeof kind === 'string') request = { ref: request, kind, ...options };
+    else if (typeof request === 'string') request = { ref: request };
+    if (!request || typeof request !== 'object') throw new Error('Inspection requires arguments');
+    await this.#prepare(identity);
+    if (request.kind === 'title' || request.kind === 'url') {
+      const info = await this.pageInfo(identity);
+      return { kind:request.kind, value:request.kind === 'title' ? info.title : info.url };
+    }
+    if (request.kind === 'count' && request.selector) {
+      const frame = this.#frames.get(this.#selectedFrame);
+      if (!frame?.context) throw new Error('Selected frame is unavailable');
+      const value = await this.#callGlobal(selectorCount, [request.selector], frame.context);
+      await this.#verify(identity);
+      return { kind:'count', selector:request.selector, value };
+    }
+    if (request.selector) {
+      const frame = this.#frames.get(this.#selectedFrame);
+      if (!frame?.context) throw new Error('Selected frame is unavailable');
+      const result = await this.#callGlobal(
+        selectorInfo,
+        [request.selector, request.kind, request.attribute || request.attr || null,
+          request.styles || null, request.maxLength ?? null],
+        frame.context
+      );
+      await this.#verify(identity);
+      return { selector:request.selector, ...result };
+    }
+    if (!request.ref) throw new Error('Inspection requires a ref');
+    const entry = await this.#entry(identity, request.ref, { allowDisabled: true, allowIgnored: true });
+    const result = await this.#callElement(entry, 'inspect', {
+      kind: request.kind || request.property || request.get || 'text',
+      attribute: request.attribute || request.attr,
+      styles: request.styles,
+      maxLength: request.maxLength
+    });
+    await this.#verify(identity);
+    return { ref: request.ref, ...result };
+  }
+  async get(identity, request, kind, options = {}) {
+    return this.inspect(identity, request, kind, options);
+  }
+  async is(identity, request = {}) {
+    await this.#prepare(identity);
+    const probe = await this.#probe(identity, request.ref);
+    const value = {
+      attached: probe.attached,
+      present: probe.attached,
+      visible: probe.attached && probe.visible === true,
+      hidden: !probe.attached || probe.visible !== true,
+      enabled: probe.attached && probe.enabled === true,
+      disabled: !probe.attached || probe.enabled !== true,
+      checked: probe.attached && probe.checked === true,
+      unchecked: !probe.attached || probe.checked !== true,
+      detached: !probe.attached,
+      absent: !probe.attached
+    }[request.state];
+    if (value === undefined) throw new Error('Unknown element state');
+    return { ref:request.ref, state:request.state, value };
+  }
+  async frame(identity, request = {}) {
+    await this.#prepare(identity);
+    if (request.main || !request.ref) {
+      this.#selectedFrame = this.#topFrame;
+      return { main:true, frame:{ id:this.#topFrame, url:safeUrl(this.#topUrl) } };
+    }
+    const entry = await this.#entry(identity, request.ref, { allowDisabled:true, allowIgnored:true });
+    if (!frameRoles.has(entry.role)) throw new Error('Ref is not an iframe');
+    const child = [...this.#frames.values()].find(frame =>
+      frame.parent === entry.frame && frame.ownerBackend === entry.backend);
+    if (!child) throw new Error('Iframe content is unavailable');
+    if (!child.context) throw new Error(child.error || 'Iframe actions are unavailable');
+    this.#selectedFrame = child.id;
+    return { main:false, frame:{ id:child.id, url:child.url, origin:child.origin } };
+  }
+  async find(identity, locator = {}, options = {}) {
+    if (!locator || typeof locator !== 'object' || Array.isArray(locator)) throw new Error('Locator object required');
+    await this.#prepare(identity);
+    const fields = ['text', 'label', 'placeholder', 'alt', 'title', 'testid'];
+    if (!this.#refs.size || fields.some(key => typeof locator[key] === 'string'))
+      await this.snapshot(identity, { includeAll: true });
+    const matches = [], limit = bounded(options.limit, 600, 1, 600), exact = locator.exact === true;
+    for (const entry of this.#refs.values()) {
+      if (matches.length >= limit) break;
+      await this.#entry(identity, entry.ref, { allowDisabled: true, allowIgnored: true });
+      if (locator.role && String(locator.role).toLocaleLowerCase() !== entry.role.toLocaleLowerCase()) continue;
+      if (locator.name && !compareText(entry.signature, locator.name, exact)) continue;
+      const requested = Object.fromEntries(fields.filter(key => typeof locator[key] === 'string').map(key => [key, locator[key]]));
+      if (Object.keys(requested).length) {
+        const result = await this.#callElement(entry, 'match', { locator: { ...requested, exact } });
+        if (!Object.values(result.matches).every(Boolean)) continue;
+      }
+      matches.push({ ref: entry.ref, role: entry.role, name: trim(entry.signature), frame: entry.frame });
+    }
+    await this.#verify(identity);
+    return { matches, count: matches.length, ...(matches.length >= limit && { truncated: true }) };
+  }
+  async locator(identity, locator = {}, options = {}) {
+    return this.find(identity, locator, options);
+  }
+  async count(identity, locator = {}, options = {}) {
+    return (await this.find(identity, locator, options)).count;
+  }
+  async act(identity, action, args = {}) {
+    await this.#prepare(identity);
+    const normalized = {
+      doubleclick: 'dblclick', scrollIntoView: 'scrollintoview', multiselect: 'multi-select', tap: 'click'
+    }[action] || action;
+    const allowDisabled = ['hover', 'scrollintoview'].includes(normalized);
+    const entry = await this.#entry(identity, args.ref, { allowDisabled });
+    if (normalized === 'drag') {
+      const target = await this.#entry(identity, args.targetRef || args.target);
+      if (target.context !== entry.context || target.frame !== entry.frame || target.origin !== entry.origin)
+        throw new Error('Drag requires source and target in the same frame');
+      await this.#verify(identity);
+      const result = await this.#dispatchPointer(entry, normalized, target) || await this.#callDrag(entry, target);
+      await this.#verify(identity);
+      return result;
+    }
+    if (['fill', 'type'].includes(normalized) && typeof args.text !== 'string') throw new Error('Text must be a string');
+    if (['select', 'multi-select'].includes(normalized) &&
+        typeof args.value !== 'string' && !(Array.isArray(args.values) && args.values.every(value => typeof value === 'string')))
+      throw new Error('Select requires a value or string values');
+    await this.#verify(identity);
+    const native = ['hover', 'dblclick'].includes(normalized) ||
+      (normalized === 'click' && (args.button || args.modifiers));
+    if (normalized === 'click' && native) await this.#callElement(entry, 'safe');
+    const result = native ?
+      (await this.#dispatchPointer(entry, normalized, undefined, args) || await this.#callElement(entry, normalized, args)) :
+      await this.#callElement(entry, normalized, args);
+    await this.#verify(identity);
+    return result;
+  }
+  async wait(identity, options = {}) {
+    const timeoutMs = bounded(options.timeoutMs, 5000, 0, 30000);
+    await new Promise(resolve => setTimeout(resolve, timeoutMs));
+    await this.#verify(identity);
+    return { ok: true, waitedMs: timeoutMs };
+  }
+  async #until(identity, description, check, options = {}, verifyIdentity = true) {
+    const timeoutMs = bounded(options.timeoutMs, 5000, 0, 30000);
+    const pollMs = bounded(options.pollMs, 100, 10, 1000);
+    const started = Date.now();
+    let last;
+    do {
+      last = await check();
+      if (last === true || last?.ok === true) {
+        if (verifyIdentity) await this.#verify(identity);
+        return last === true ? { ok: true, waitedMs: Date.now() - started } : { ...last, waitedMs: Date.now() - started };
+      }
+      if (Date.now() - started >= timeoutMs) break;
+      await new Promise(resolve => setTimeout(resolve, Math.min(pollMs, Math.max(0, timeoutMs - (Date.now() - started)))));
+    } while (true);
+    throw new Error(`Timed out waiting for ${description}`);
+  }
+  async waitForRef(identity, request, state = 'visible', options = {}) {
+    if (typeof request === 'string') request = { ref: request, state, ...options };
+    await this.#prepare(identity);
+    const wanted = request.state || 'visible';
+    return this.#until(identity, `ref ${wanted}`, async () => {
+      const current = await this.#probe(identity, request.ref);
+      if (!current.attached) {
+        if (['hidden', 'detached', 'absent'].includes(wanted)) return { ok: true };
+        if (current.stale) throw stale();
+        return false;
+      }
+      const passed = {
+        attached: true, present: true, visible: current.visible === true, hidden: current.visible !== true,
+        enabled: current.enabled === true, disabled: current.enabled !== true,
+        checked: current.checked === true, unchecked: current.checked !== true
+      }[wanted];
+      if (passed === undefined) throw new Error('Unknown ref state');
+      return passed;
+    }, request);
+  }
+  async waitForRefState(identity, request, state = 'visible', options = {}) {
+    return this.waitForRef(identity, request, state, options);
+  }
+  async waitForText(identity, request, options = {}) {
+    if (typeof request === 'string') request = { text: request, ...options };
+    await this.#prepare(identity);
+    return this.#until(identity, `text ${JSON.stringify(request.text)}`, async () => {
+      const info = await this.pageInfo(identity, { maxChars: 100000 });
+      return compareText(info.text, request.text, request.exact === true);
+    }, request);
+  }
+  async waitForLocator(identity, locator, options = {}) {
+    await this.#prepare(identity);
+    return this.#until(identity, `locator ${JSON.stringify(locator)}`, async () => {
+      const result = await this.find(identity, locator, { limit: 1 });
+      return result.count > 0;
+    }, options);
+  }
+  async waitForUrl(identity, request, options = {}) {
+    if (typeof request === 'string') request = { url: request, ...options };
+    await this.#prepare(identity);
+    return this.#until(identity, `URL ${JSON.stringify(request.url)}`, async () => {
+      const { frameTree } = await this.#send('Page.getFrameTree');
+      const current = safeUrl(frameTree?.frame?.url);
+      if (request.glob === true) return globMatches(current, request.url);
+      if (request.exact === true) return current === String(request.url);
+      return current.includes(String(request.url));
+    }, request, false);
+  }
+  async waitForLoad(identity, request = {}, options = {}) {
+    if (typeof request === 'string') request = { state: request, ...options };
+    await this.#prepare(identity);
+    const wanted = request.state || 'load';
+    if (!['load', 'domcontentloaded'].includes(wanted)) throw new Error('Unknown load state');
+    return this.#until(identity, `load state ${wanted}`, async () => {
+      const status = await this.#callGlobal(pageStatus, [], undefined);
+      return wanted === 'domcontentloaded' ? status.readyState !== 'loading' : status.readyState === 'complete';
+    }, request, false);
+  }
+  async waitFor(identity, condition = {}) {
+    if (condition.ref) return this.waitForRef(identity, condition);
+    if (condition.locator) return this.waitForLocator(identity, condition.locator, condition);
+    if (condition.text !== undefined) return this.waitForText(identity, condition);
+    if (condition.url !== undefined) return this.waitForUrl(identity, condition);
+    if (condition.loadState || condition.state === 'load' || condition.state === 'domcontentloaded')
+      return this.waitForLoad(identity, { ...condition, state: condition.loadState || condition.state });
+    if (condition.timeoutMs !== undefined) return this.wait(identity, condition);
+    throw new Error('Unknown wait condition');
+  }
+}

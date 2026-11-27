@@ -1,0 +1,298 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { ManagedTabs } from '../extension/managed-tabs.js';
+import { NativePage } from '../extension/native-page.js';
+import { chromeFixture } from './chrome-fixture.js';
+
+async function fixture(context, options = {}) {
+  const host = chromeFixture({ connect:false }), events = [], connection = { online:true };
+  await host.chrome.storage.local.set({ config:{ port:17373 } });
+  const tabs = new ManagedTabs(host.chrome,{ notify:event => events.push(event), connected:() => connection.online }, options);
+  context.after(async () => {
+    connection.online = false;
+    for (const tab of host.tabs.values()) tab.cdp?.resumeAction?.();
+    await tabs.handoffAll();
+    await host.close();
+  });
+  await tabs.execute('first','open',{ url:'https://fixture.test' });
+  return { host, events, connection, tabs, browserTab:[...host.tabs.values()][0] };
+}
+const field = snapshot => snapshot.nodes.find(node => node.role === 'textbox').ref;
+async function until(check) {
+  for (let i = 0; i < 100; i++) { if (await check()) return; await new Promise(resolve => setTimeout(resolve,5)); }
+  throw new Error('Managed tab did not settle');
+}
+
+test('tab interface owns attachment, clean observations, issued refs and close cleanup', async context => {
+  const { tabs,host,browserTab } = await fixture(context);
+  const snapshot = await tabs.execute('first','snapshot');
+  assert.equal(host.attached.size,1);
+  const button = browserTab.dom.window.document.createElement('button');
+  button.textContent = 'New action'; browserTab.dom.window.document.body.append(button);
+  const observed = await tabs.execute('first','observe');
+  const previewRef = observed.ax.nodes.find(node => node.name === 'New action').ref;
+  await assert.rejects(tabs.execute('first','click',{ ref:previewRef }),/Stale/);
+  await tabs.execute('first','fill',{ ref:field(snapshot),text:'Issued ref remains valid' });
+  assert.equal(browserTab.dom.window.document.querySelector('input').value,'Issued ref remains valid');
+  assert.equal(browserTab.dom.window.document.documentElement.lastElementChild.style.visibility,'');
+  assert.ok(!observed.ax.nodes.some(node => /TabFerre|人工接管/.test(node.name)));
+  assert.deepEqual(host.focus,[]);
+  assert.deepEqual(await tabs.execute('first','close'),{ mode:'closed' });
+  assert.deepEqual(await tabs.inventory(),[]);
+  assert.equal(host.attached.size,0);
+  await assert.rejects(tabs.execute('first','snapshot'),/No such managed tab/);
+});
+
+test('reported tasks title and share their Chrome tab group', async context => {
+  const { tabs,host } = await fixture(context);
+  await tabs.execute('second','open',{ url:'https://fixture.test/second', group:'修复登录', title:'🐛 修复登录' });
+  await tabs.execute('third','open',{ url:'https://fixture.test/third', group:'修复登录', title:'🐛 修复登录' });
+  await tabs.execute('fourth','open',{ url:'https://fixture.test/fourth', group:'整理数据', title:'📊 整理数据' });
+  const tabFor = path => [...host.tabs.values()].find(tab => tab.url === `https://fixture.test${path}`);
+  assert.equal(tabFor('/second').groupId, tabFor('/third').groupId);
+  assert.notEqual(tabFor('/second').groupId, tabFor('/fourth').groupId);
+  assert.notEqual(tabFor('/second').groupId, tabFor('/').groupId);
+  assert.deepEqual(host.groups.filter(group => group.title).map(group => group.title),
+    ['TabFerre 👉', '🐛 修复登录', '📊 整理数据']);
+});
+
+test('human control takes effect at the action boundary and resuming invalidates old refs', async context => {
+  const { tabs,host,browserTab } = await fixture(context);
+  const ref = field(await tabs.execute('first','snapshot'));
+  const held = browserTab.cdp.pauseAction('fill');
+  context.after(held.release);
+  const filling = tabs.execute('first','fill',{ ref,text:'Before handoff' });
+  await held.entered;
+  const taking = tabs.execute('first','handoff');
+  assert.deepEqual(await tabs.inventory(),[{ id:'first',mode:'agent' }]);
+  held.release();
+  await filling;
+  assert.deepEqual(await taking,{ mode:'human' });
+  assert.equal(browserTab.dom.window.document.querySelector('input').value,'Before handoff');
+  assert.equal(host.attached.size,0);
+  assert.deepEqual(host.focus,[]);
+  await assert.rejects(tabs.execute('first','fill',{ ref,text:'After handoff' }),/Human has control/);
+  await tabs.execute('first','resume');
+  await assert.rejects(tabs.execute('first','fill',{ ref,text:'Old control period' }),/Stale/);
+  const fresh = field(await tabs.execute('first','snapshot'));
+  assert.notEqual(fresh,ref);
+  await tabs.execute('first','fill',{ ref:fresh,text:'New control period' });
+  assert.equal(browserTab.dom.window.document.querySelector('input').value,'New control period');
+});
+
+test('disconnect drains the in-flight action and refuses writes still waiting in the queue', async context => {
+  const { tabs,browserTab,connection,host } = await fixture(context);
+  const ref = field(await tabs.execute('first','snapshot'));
+  const held = browserTab.cdp.pauseAction('fill');
+  context.after(held.release);
+  const filling = tabs.execute('first','fill',{ ref,text:'Already executing' });
+  await held.entered;
+  const rejected = assert.rejects(tabs.execute('first','fill',{ ref,text:'Queued write' }),/offline/);
+  connection.online = false;
+  const disconnecting = tabs.handoffAll();
+  held.release();
+  await Promise.all([filling,rejected,disconnecting]);
+  assert.equal(browserTab.dom.window.document.querySelector('input').value,'Already executing');
+  assert.deepEqual(await tabs.inventory(),[{ id:'first',mode:'human' }]);
+  assert.equal(host.attached.size,0);
+  await assert.rejects(tabs.execute('first','resume'),/offline/);
+});
+
+test('debugger detachment rejects queued navigation and invalidates the previous control period', async context => {
+  const { tabs,browserTab,host,events } = await fixture(context);
+  const old = field(await tabs.execute('first','snapshot'));
+  const held = browserTab.cdp.pauseAction('fill');
+  const filling = tabs.execute('first','fill',{ ref:old,text:'In flight' });
+  await held.entered;
+  const rejected = assert.rejects(tabs.execute('first','navigate',{ url:'https://fixture.test/queued' }),/Human has control/);
+  await host.chrome.debugger.detach({ tabId:browserTab.id });
+  held.release();
+  await Promise.all([filling,rejected]);
+  await until(() => events.some(event => event.session === 'first' && event.mode === 'human'));
+  assert.equal(browserTab.url,'https://fixture.test/');
+  assert.deepEqual(await tabs.inventory(),[{ id:'first',mode:'human' }]);
+  await assert.rejects(tabs.execute('first','snapshot'),/Human has control/);
+  await tabs.execute('first','resume');
+  await assert.rejects(tabs.execute('first','fill',{ ref:old,text:'Old' }),/Stale/);
+  assert.notEqual(field(await tabs.execute('first','snapshot')),old);
+});
+
+test('navigation, external redirects and forged page switches go through the same tab rules', async context => {
+  const { tabs,host,browserTab } = await fixture(context);
+  const original = await tabs.execute('first','snapshot');
+  const sender = { id:host.chrome.runtime.id,tab:browserTab,url:'https://fixture.test',frameId:0 };
+  for (const bad of [{ ...sender,frameId:1 },{ ...sender,url:'https://other.test' },{ ...sender,id:'another-extension' }])
+    await assert.rejects(tabs.switchControl({ type:'switch',session:'first',expected:'agent' },bad),/Not a managed tab/);
+  await assert.rejects(tabs.execute('first','navigate',{ url:'https://other.test' }),/Origin mismatch/);
+  await tabs.execute('first','navigate',{ url:'https://fixture.test/next' });
+  await assert.rejects(tabs.execute('first','fill',{ ref:field(original),text:'Stale navigation' }),/Stale/);
+  assert.notEqual((await tabs.execute('first','snapshot')).document,original.document);
+  await host.chrome.tabs.update(browserTab.id,{ url:'https://other.test/callback' });
+  await until(async () => (await tabs.inventory())[0].mode === 'human');
+  await assert.rejects(tabs.execute('first','resume'),/left its session origin/);
+});
+
+test('failed observations restore page controls and permission loss revokes this tab', async context => {
+  const { tabs,host,browserTab } = await fixture(context);
+  const send = host.chrome.debugger.sendCommand;
+  host.chrome.debugger.sendCommand = async (target,method,args) => {
+    if (method === 'Accessibility.getFullAXTree') throw new Error('AX failed');
+    return send(target,method,args);
+  };
+  await assert.rejects(tabs.execute('first','snapshot'),/AX failed/);
+  assert.equal(browserTab.dom.window.document.documentElement.lastElementChild.style.visibility,'');
+  host.chrome.debugger.sendCommand = send;
+  assert.ok((await tabs.execute('first','snapshot')).nodes.length);
+  host.chrome.permissions.contains = async () => false;
+  host.chrome.permissions.onRemoved.fire();
+  await until(async () => (await tabs.inventory())[0].mode === 'human');
+  assert.equal(host.attached.size,0);
+  await assert.rejects(tabs.execute('first','snapshot'),/Human has control/);
+});
+
+test('a page switch queued behind close cannot publish control for the closed session', async context => {
+  const { tabs,host,browserTab,events } = await fixture(context);
+  const remove = host.chrome.tabs.remove;
+  let release, announce;
+  const entered = new Promise(resolve => { announce = resolve; });
+  const held = new Promise(resolve => { release = resolve; });
+  host.chrome.tabs.remove = async id => { announce(); await held; return remove(id); };
+  const closing = tabs.execute('first','close');
+  try {
+    await entered;
+    const rejected = assert.rejects(tabs.switchControl({ type:'switch',session:'first',expected:'agent' },{
+      id:host.chrome.runtime.id,tab:browserTab,url:'https://fixture.test',frameId:0
+    }),/Not a managed tab/);
+    release();
+    await Promise.all([closing,rejected]);
+    assert.deepEqual(await tabs.inventory(),[]);
+    assert.ok(!events.some(event => event.session === 'first' && event.mode === 'human'));
+  } finally { release(); host.chrome.tabs.remove = remove; await closing.catch(() => {}); }
+});
+
+test('navigation history, reload and keep-live stay background-safe', async context => {
+  const { tabs,host,browserTab } = await fixture(context);
+  const original = await tabs.execute('first','snapshot');
+  await tabs.execute('first','navigate',{ url:'https://fixture.test/next' });
+  assert.equal(browserTab.url,'https://fixture.test/next');
+  await assert.rejects(tabs.execute('first','fill',{ ref:field(original),text:'stale' }),/Stale/);
+  assert.deepEqual(await tabs.execute('first','keep_live',{ enabled:true }),{ keepLive:true });
+  assert.ok(host.emulation.some(call => call.method === 'Emulation.setFocusEmulationEnabled' && call.args.enabled));
+  assert.ok(host.emulation.some(call => call.method === 'Page.setWebLifecycleState' && call.args.state === 'active'));
+  assert.equal((await tabs.execute('first','reload')).ok,true);
+  assert.equal((await tabs.execute('first','back')).url,'https://fixture.test/');
+  assert.deepEqual(await tabs.execute('first','keep_live',{ enabled:false }),{ keepLive:false });
+  assert.deepEqual(host.focus,[]);
+});
+
+test('input, locator, inspection and wait actions route through the native page boundary', async context => {
+  const { tabs,host,browserTab } = await fixture(context);
+  const originalAct = NativePage.prototype.act, originalGet = NativePage.prototype.get;
+  const originalRead = NativePage.prototype.read, originalIs = NativePage.prototype.is;
+  const actions = [];
+  NativePage.prototype.act = async function(identity, action, args) { actions.push({ action,args }); return { ok:true }; };
+  NativePage.prototype.get = async function(identity, args) {
+    return args.kind === 'box' ? { x:10, y:20, width:30, height:40 } : { kind:args.kind, value:'Read' };
+  };
+  NativePage.prototype.read = async function() {
+    return { title:'Fixture', url:browserTab.url, text:'Research desk Read', readyState:'complete' };
+  };
+  NativePage.prototype.is = async function(identity, args) { return { value:args.state === 'attached' || args.state === 'visible' }; };
+  context.after(() => {
+    NativePage.prototype.act = originalAct; NativePage.prototype.get = originalGet;
+    NativePage.prototype.read = originalRead; NativePage.prototype.is = originalIs;
+  });
+  const snapshot = await tabs.execute('first','snapshot');
+  const button = snapshot.nodes.find(node => node.role === 'button').ref, input = field(snapshot);
+  for (const [action,args] of [
+    ['dblclick',{ ref:button }], ['type',{ ref:input,text:' more' }], ['hover',{ ref:button }],
+    ['focus',{ ref:input }], ['check',{ ref:button }], ['uncheck',{ ref:button }],
+    ['scrollintoview',{ ref:button }], ['drag',{ source:button,target:button }], ['select',{ ref:button,value:['a','b'] }]
+  ]) await tabs.execute('first',action,args);
+  assert.deepEqual(actions.map(item => item.action),['dblclick','type','hover','focus','check','uncheck','scrollintoview','drag','select']);
+  await tabs.execute('first','press',{ key:'Control+a' });
+  await tabs.execute('first','keyboard',{ mode:'inserttext',text:'typed' });
+  await tabs.execute('first','mouse',{ action:'move',x:20,y:30 });
+  await tabs.execute('first','mouse',{ action:'wheel',x:20,y:30,dx:2,dy:4 });
+  assert.ok(host.inputs.some(call => call.method === 'Input.dispatchKeyEvent' && call.args.modifiers === 2));
+  assert.ok(host.inputs.some(call => call.method === 'Input.insertText' && call.args.text === 'typed'));
+  assert.ok(host.inputs.some(call => call.method === 'Input.dispatchMouseEvent' && call.args.type === 'mouseWheel'));
+  assert.deepEqual(await tabs.execute('first','get',{ kind:'text',ref:button }),{ kind:'text',value:'Read' });
+  assert.equal((await tabs.execute('first','read')).text,'Research desk Read');
+  assert.deepEqual(await tabs.execute('first','is',{ state:'visible',ref:button }),{ value:true });
+  assert.equal((await tabs.execute('first','wait',{ condition:'ref',value:button,state:'visible',timeout:500 })).ok,true);
+  assert.equal((await tabs.execute('first','wait',{ condition:'text',value:'Read',timeout:500 })).ok,true);
+  assert.equal((await tabs.execute('first','find',{ by:'role',value:'button',name:'Read',action:'click' })).ok,true);
+});
+
+test('capture, PDF, emulation, dialogs and diagnostics use bounded browser APIs', async context => {
+  const { tabs,host,browserTab } = await fixture(context);
+  const originalGet = NativePage.prototype.get;
+  NativePage.prototype.get = async function(identity, args) {
+    return args.kind === 'box' ? { x:10, y:20, width:30, height:40 } : { kind:args.kind, value:null };
+  };
+  context.after(() => { NativePage.prototype.get = originalGet; });
+  const sent = [], send = host.chrome.tabs.sendMessage;
+  host.chrome.tabs.sendMessage = async (...args) => { sent.push(args[1]); return send(...args); };
+  context.after(() => { host.chrome.tabs.sendMessage = send; });
+  const shot = await tabs.execute('first','screenshot',{ full:true,format:'png',quality:80,annotated:true });
+  assert.equal(shot.format,'png');
+  assert.equal(shot.full,true);
+  assert.ok(sent.some(message => message.action === 'annotations-start'));
+  assert.ok(sent.some(message => message.action === 'annotations-end'));
+  const capture = host.commands.find(call => call.method === 'Page.captureScreenshot');
+  assert.equal(capture.args.format,'png');
+  assert.equal(capture.args.captureBeyondViewport,true);
+  assert.deepEqual(capture.args.clip,{ x:0,y:0,width:1024,height:2048,scale:1 });
+  assert.equal((await tabs.execute('first','pdf')).format,'pdf');
+  assert.equal(host.pdfs.length,1);
+  await tabs.execute('first','set',{ setting:'viewport',value:'800 600',scale:2 });
+  await tabs.execute('first','set',{ setting:'media',value:'dark reduced-motion' });
+  await tabs.execute('first','set',{ setting:'offline',value:'on' });
+  await tabs.execute('first','set',{ setting:'headers',value:{ 'X-Test':'yes' } });
+  await tabs.execute('first','set',{ setting:'geo',value:'12.3 45.6' });
+  await tabs.execute('first','set',{ setting:'device',value:'iPhone 14' });
+  await tabs.execute('first','set',{ setting:'credentials',username:'user',pass:'pass' });
+  for (const method of ['Emulation.setDeviceMetricsOverride','Emulation.setEmulatedMedia','Network.emulateNetworkConditions',
+    'Network.setExtraHTTPHeaders','Emulation.setGeolocationOverride','Network.setUserAgentOverride','Emulation.setTouchEmulationEnabled'])
+    assert.ok(host.emulation.some(call => call.method === method),method);
+  host.chrome.debugger.onEvent.fire({ tabId:browserTab.id },'Page.javascriptDialogOpening',{ type:'confirm',message:'Continue?' });
+  assert.equal((await tabs.execute('first','dialog',{ action:'status' })).dialog.message,'Continue?');
+  assert.equal((await tabs.execute('first','dialog',{ action:'accept' })).accepted,true);
+  host.chrome.debugger.onEvent.fire({ tabId:browserTab.id },'Runtime.consoleAPICalled',{ type:'log',args:[{ value:'hello' }] });
+  host.chrome.debugger.onEvent.fire({ tabId:browserTab.id },'Runtime.exceptionThrown',{ exceptionDetails:{ text:'boom',url:browserTab.url,lineNumber:1,columnNumber:2 } });
+  assert.equal((await tabs.execute('first','console')).console[0].args[0],'hello');
+  assert.equal((await tabs.execute('first','errors')).errors[0].text,'boom');
+  const clearedConsole = await tabs.execute('first','console',{ clear:true });
+  assert.equal(clearedConsole.console.length,1);
+  assert.equal(clearedConsole.console[0].type,'log');
+  assert.equal((await tabs.execute('first','errors',{ clear:true })).errors.length,1);
+  assert.deepEqual(await tabs.execute('first','console'),{ console:[] });
+  assert.deepEqual(await tabs.execute('first','errors'),{ errors:[] });
+  const idle = tabs.execute('first','wait',{ condition:'load',value:'networkidle',timeout:1500 });
+  host.chrome.debugger.onEvent.fire({ tabId:browserTab.id },'Network.requestWillBeSent',{ requestId:'request-1' });
+  await new Promise(resolve => setTimeout(resolve,50));
+  host.chrome.debugger.onEvent.fire({ tabId:browserTab.id },'Network.loadingFinished',{ requestId:'request-1' });
+  assert.equal((await idle).state,'networkidle');
+  host.chrome.debugger.onEvent.fire({ tabId:browserTab.id },'Page.javascriptDialogOpening',{ type:'alert',message:'Notice' });
+  await until(() => host.commands.some(call =>
+    call.method === 'Page.handleJavaScriptDialog' && call.args.accept === true));
+});
+
+test('a hung Chrome command times out without wedging later actions', async context => {
+  const { tabs,host } = await fixture(context, { timeouts:{ normal:120, heavy:120, wait:120, observe:120 } });
+  const send = host.chrome.debugger.sendCommand;
+  let stuck = true;
+  host.chrome.debugger.sendCommand = async (target,method,args) => {
+    if (stuck && method === 'Input.dispatchKeyEvent') return new Promise(() => {});
+    return send(target,method,args);
+  };
+  try {
+    await assert.rejects(tabs.execute('first','press',{ key:'Tab' }),/timed out inside the extension/);
+  } finally {
+    stuck = false;
+    host.chrome.debugger.sendCommand = send;
+  }
+  assert.equal((await tabs.execute('first','press',{ key:'Tab' })).ok,true);
+  assert.ok((await tabs.execute('first','snapshot')).nodes.length);
+});
