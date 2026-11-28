@@ -24,6 +24,7 @@ test('statusFor maps extension codes onto the HTTP surface', () => {
   assert.equal(statusFor('EXTENSION_OFFLINE'), 503);
   assert.equal(statusFor('COMMAND_TIMEOUT'), 504);
   assert.equal(statusFor('PERMISSION_REQUIRED'), 403);
+  assert.equal(statusFor('CHALLENGE'), 409);
   assert.equal(statusFor('SOMETHING_NEW'), 409);
 });
 

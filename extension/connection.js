@@ -23,6 +23,7 @@ export function connectExtension(chrome, {
   WebSocket = globalThis.WebSocket, fetch = globalThis.fetch, timers = globalThis, commandTimeouts
 } = {}) {
   let socket, connecting = false, connected = false, rejectedKey, ping, closed = false, retryTimer, retryStep = 0;
+  const version = chrome.runtime.getManifest?.()?.version || '0.0.0';
   let hint = '首次使用请运行 npm start，加载终端显示的扩展目录。';
   const emit = value => { if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify(value)); };
   const tabs = new ManagedTabs(chrome, {
@@ -92,7 +93,8 @@ export function connectExtension(chrome, {
       }, 5000);
       peer.onopen = () => {
         timers.clearTimeout(opening);
-        if (socket === peer) peer.send(JSON.stringify({ type: 'hello', key: config.key, sessions: inventory }));
+        if (socket === peer)
+          peer.send(JSON.stringify({ type: 'hello', key: config.key, sessions: inventory, version }));
       };
       peer.onmessage = async event => {
         if (closed || socket !== peer) return;

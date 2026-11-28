@@ -16,7 +16,7 @@ export function client(owner) {
       // reachable (a daemon that just stopped can leave a stale keep-alive socket behind).
       if (action === 'status' || error.cause?.code === 'ECONNREFUSED')
         throw fail('Daemon offline', 503, 'DAEMON_OFFLINE');
-      throw fail(error.name === 'TimeoutError' ? 'Daemon timed out; observe before retrying' : 'Daemon connection failed; observe before retrying', 503, 'DAEMON_TIMEOUT');
+      throw fail(error.name === 'TimeoutError' ? 'Daemon timed out; inspect the page before retrying' : 'Daemon connection failed; inspect the page before retrying', 503, 'DAEMON_TIMEOUT');
     }
     const value = await response.json();
     if (!response.ok) throw fail(value.error, response.status, value.code);

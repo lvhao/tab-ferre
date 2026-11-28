@@ -1,14 +1,38 @@
 import { NativePage } from './native-page.js';
 import { codes, TabError, codeFor } from './errors.js';
+import { isHighRisk } from './policy.js';
 
 const sleep = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds));
+const timeout = (milliseconds, value) => new Promise(resolve => {
+  const timer = setTimeout(resolve, milliseconds, value);
+  timer?.unref?.();
+});
+// While a human drags a tab, Chrome rejects tab-strip edits with "Tabs cannot be edited
+// right now (user may be dragging a tab)" until the drag ends. The lock is momentary, so
+// ride it out with brief retries instead of failing the command and orphaning the session.
+const dragLock = /dragging a tab/i;
+async function editTabs(work, attempts = 20) {
+  for (let attempt = 1; attempt <= attempts; attempt++) {
+    try { return await work(); }
+    catch (error) {
+      if (attempt === attempts || !dragLock.test(error?.message ?? '')) throw error;
+      await sleep(100);
+    }
+  }
+}
 const text = value => String(value ?? '').replace(/\s+/g, ' ').trim().slice(0, 2_000);
 export const elementActions = new Set(['click','tap','dblclick','type','hover','focus','check','uncheck','drag','scrollintoview','fill','select']);
-const commandTimeouts = { normal:10_000, heavy:18_000, wait:14_000, observe:8_000 };
+const commandTimeouts = { normal:10_000, heavy:18_000, wait:14_000, input:2_500 };
 const heavyCommands = new Set(['open','snapshot','screenshot','pdf']);
-const limitFor = (action, timeouts) => action === 'wait' ? timeouts.wait
-  : action === 'observe' ? timeouts.observe
-  : heavyCommands.has(action) ? timeouts.heavy : timeouts.normal;
+const textCommands = new Set(['type','fill','keyboard']);
+const limitFor = (action, timeouts, args) => {
+  // Per-key typing spends real time between characters; size the deadline to the text so
+  // long inputs do not look like a wedged tab.
+  if (textCommands.has(action) && typeof args?.text === 'string')
+    return timeouts.normal + Math.min(20_000, [...args.text].length * 40);
+  return action === 'wait' ? timeouts.wait
+    : heavyCommands.has(action) ? timeouts.heavy : timeouts.normal;
+};
 const keyNames = {
   Enter:{ key:'Enter', code:'Enter', keyCode:13 }, Tab:{ key:'Tab', code:'Tab', keyCode:9 },
   Escape:{ key:'Escape', code:'Escape', keyCode:27 }, Backspace:{ key:'Backspace', code:'Backspace', keyCode:8 },
@@ -19,6 +43,18 @@ const keyNames = {
   ArrowDown:{ key:'ArrowDown', code:'ArrowDown', keyCode:40 }, Space:{ key:' ', code:'Space', keyCode:32, text:' ' }
 };
 const modifierBits = { Alt:1, Control:2, Meta:4, Shift:8 };
+// Punctuation carries the US-layout key code; charCodeAt would report the character code
+// instead and make a period look like Delete to page listeners.
+for (const [character, [code, keyCode, modifiers]] of Object.entries({
+  '.':['Period',190], ',':['Comma',188], '/':['Slash',191], ';':['Semicolon',186], "'":['Quote',222],
+  '[':['BracketLeft',219], ']':['BracketRight',221], '\\':['Backslash',220], '-':['Minus',189], '=':['Equal',187],
+  '`':['Backquote',192],
+  '!':['Digit1',49,8], '@':['Digit2',50,8], '#':['Digit3',51,8], '$':['Digit4',52,8], '%':['Digit5',53,8],
+  '^':['Digit6',54,8], '&':['Digit7',55,8], '*':['Digit8',56,8], '(':['Digit9',57,8], ')':['Digit0',48,8],
+  '_':['Minus',189,8], '+':['Equal',187,8], '{':['BracketLeft',219,8], '}':['BracketRight',221,8],
+  '|':['Backslash',220,8], ':':['Semicolon',186,8], '"':['Quote',222,8], '<':['Comma',188,8],
+  '>':['Period',190,8], '?':['Slash',191,8], '~':['Backquote',192,8]
+})) keyNames[character] = { key:character, code, keyCode, ...(modifiers && { modifiers }) };
 const devices = {
   'iPhone 14': { width:390, height:844, scale:3, mobile:true,
     userAgent:`${'Mozilla'}/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.0 Mobile/15E148 Safari/604.1` },
@@ -35,7 +71,7 @@ function keyData(input) {
     key:name, code:/[a-z]/i.test(name) ? `Key${name.toUpperCase()}` : `Digit${name}`, keyCode:name.toUpperCase().charCodeAt(0)
   } : null);
   if (!known) throw new TabError(codes.UNSUPPORTED_KEY, `Unsupported key: ${name}`);
-  return { ...known, modifiers };
+  return { ...known, modifiers: modifiers | (known.modifiers || 0) };
 }
 function mouseButton(button = 'left') {
   if (!['left','right','middle','back','forward'].includes(button)) throw new Error('Invalid mouse button');
@@ -153,15 +189,15 @@ export class ManagedTabs {
     await this.#ready;
     return this.#serial(id, async () => {
       if (!this.#connection.connected()) throw new TabError(codes.DAEMON_OFFLINE, 'Daemon is offline');
-      try { return await this.#deadline(this.#run(id, action, args), action); }
+      try { return await this.#deadline(this.#run(id, action, args), action, args); }
       catch (error) {
         if (typeof error?.code === 'string' && error.code) throw error;
         throw new TabError(codeFor(error), error?.message ?? String(error), error);
       }
     });
   }
-  #deadline(work, action) {
-    const milliseconds = limitFor(action, this.#timeouts);
+  #deadline(work, action, args) {
+    const milliseconds = limitFor(action, this.#timeouts, args);
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         reject(new TabError(codes.COMMAND_TIMEOUT, `${action} timed out inside the extension; the tab may be unresponsive`));
@@ -243,7 +279,7 @@ export class ManagedTabs {
   async #allowed(origin) {
     const { config } = await this.#chrome.storage.local.get('config');
     const url = new URL(origin);
-    if (origin === `http://127.0.0.1:${config?.port}`) throw new TabError(codes.INVALID_REQUEST, 'The Viewer cannot be a sandbox tab');
+    if (origin === `http://127.0.0.1:${config?.port}`) throw new TabError(codes.INVALID_REQUEST, 'The TabFerre service URL cannot be a sandbox tab');
     if (!await this.#chrome.permissions.contains({ origins: [`${url.protocol}//${url.hostname}/*`] }))
       throw new TabError(codes.PERMISSION_REQUIRED, '请在 Chrome 的扩展详情中将「网站访问权限」设为「在所有网站上」，然后重试。');
   }
@@ -272,9 +308,22 @@ export class ManagedTabs {
   }
   async #detach(entry) {
     entry.page = undefined;
+    entry.diagnostics = false;
     if (!entry.attached) return;
     entry.attached = false;
     try { await this.#chrome.debugger.detach({ tabId: entry.tab }); } catch {}
+  }
+  // Runtime.enable is an observable side channel: console serialization can be detected from
+  // the page. Keep it off during ordinary browsing and turn it on only when diagnostics are
+  // requested; messages logged before that point are not replayed.
+  async #diagnostics(entry) {
+    if (!entry.attached) await this.#page(entry);
+    if (entry.diagnostics) return;
+    entry.diagnostics = true;
+    await Promise.allSettled([
+      this.#send(entry, 'Runtime.enable'),
+      this.#send(entry, 'Log.enable')
+    ]);
   }
   async #page(entry) {
     const target = { tabId: entry.tab };
@@ -283,8 +332,6 @@ export class ManagedTabs {
       entry.attached = true;
       await Promise.allSettled([
         this.#chrome.debugger.sendCommand(target, 'Page.enable'),
-        this.#chrome.debugger.sendCommand(target, 'Runtime.enable'),
-        this.#chrome.debugger.sendCommand(target, 'Log.enable'),
         this.#chrome.debugger.sendCommand(target, 'Network.enable')
       ]);
       await this.#applyKeepLive(entry);
@@ -293,17 +340,45 @@ export class ManagedTabs {
     entry.page ||= new NativePage(
       (method, args = {}) => this.#chrome.debugger.sendCommand(target, method, args),
       identity => this.#verify(entry, identity),
-      entry.origin
+      entry.origin,
+      { inputMs: this.#timeouts.input }
     );
     return entry.page;
   }
   async #send(entry, method, args = {}) {
     return this.#chrome.debugger.sendCommand({ tabId:entry.tab }, method, args);
   }
+  // A native input dispatch can wait on a renderer that never acknowledges it. Bound each
+  // event so one stalled pointer or key does not consume the whole command deadline.
+  #input(entry, method, args, timeoutMs = this.#timeouts.input) {
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new TabError(codes.COMMAND_TIMEOUT,
+        `${method.replace(/^Input\./, '')} stalled; the tab is not processing input`)), timeoutMs);
+      timer?.unref?.();
+      this.#send(entry, method, args).then(
+        value => { clearTimeout(timer); resolve(value); },
+        error => { clearTimeout(timer); reject(error); }
+      );
+    });
+  }
+  // page.js cancels trusted input while the agent owns the page so a human cannot interfere.
+  // Commands that inject native input open a short window so their own events get through.
+  async #withInput(entry, work) {
+    await this.#message(entry, 'input-start', { ms: 60_000 }).catch(() => {});
+    try { return await work(); }
+    finally { await this.#message(entry, 'input-end').catch(() => {}); }
+  }
+  // Managed tabs are background tabs. Chrome holds native input for seconds, and can hold a
+  // wheel until the command deadline, when the renderer is not treated as focused. Focus
+  // emulation makes input flow at foreground speed without stealing the user's focus.
   async #applyKeepLive(entry) {
     if (!entry.attached) return;
-    await this.#send(entry, 'Emulation.setFocusEmulationEnabled', { enabled:Boolean(entry.keepLive) }).catch(() => {});
+    await this.#send(entry, 'Emulation.setFocusEmulationEnabled', { enabled:true }).catch(() => {});
     if (entry.keepLive) await this.#send(entry, 'Page.setWebLifecycleState', { state:'active' }).catch(() => {});
+  }
+  async #releaseFocus(entry) {
+    if (!entry.attached) return;
+    await this.#send(entry, 'Emulation.setFocusEmulationEnabled', { enabled:false }).catch(() => {});
   }
   async #applySettings(entry) {
     if (!entry.attached) return;
@@ -344,7 +419,7 @@ export class ManagedTabs {
       await this.#message(entry, 'capture-end', { capture: hidden.capture }).catch(() => {});
     }
   }
-  async #setMode(entry, next, activate = false) {
+  async #setMode(entry, next) {
     if (next === 'agent') {
       await this.#scope(entry);
       if (!this.#connection.connected()) throw new Error('Daemon is offline');
@@ -353,7 +428,7 @@ export class ManagedTabs {
     entry.mode = next;
     try {
       if (next === 'human') {
-        await this.#applyKeepLive({ ...entry, keepLive:false }).catch(() => {});
+        await this.#releaseFocus(entry);
         await this.#detach(entry);
         try { await this.#message(entry, 'control', { mode: 'human', announce:changed }); } catch { await this.#install(entry, changed); }
       } else await this.#install(entry);
@@ -363,14 +438,7 @@ export class ManagedTabs {
     }
     await this.#save();
     this.#notify(entry);
-    if (activate) await this.#reveal(entry);
     return { mode: entry.mode };
-  }
-  async #reveal(entry) {
-    const tab = await this.#chrome.tabs.get(entry.tab);
-    if (tab.groupId >= 0) await this.#chrome.tabGroups.update(tab.groupId, { collapsed: false });
-    await this.#chrome.tabs.update(entry.tab, { active: true });
-    await this.#chrome.windows.update(tab.windowId, { focused: true });
   }
   async #open(id, args) {
     const chrome = this.#chrome, target = new URL(args.url);
@@ -391,7 +459,7 @@ export class ManagedTabs {
       window = await chrome.windows.get(args.window, { windowTypes: ['normal'] }).catch(() => null);
     if (!window) window = await chrome.windows.getLastFocused({ windowTypes: ['normal'] });
     if (window.incognito) throw new TabError(codes.INVALID_REQUEST, 'Use a regular Chrome window');
-    const tab = await chrome.tabs.create({ windowId: window.id, url: 'about:blank', active: false });
+    const tab = await editTabs(() => chrome.tabs.create({ windowId: window.id, url: 'about:blank', active: false }));
     const entry = { id, tab: tab.id, origin: target.origin, mode: 'agent', groupKey, keepLive, dialog:null,
       console:[], errors:[], settings:{} };
     try {
@@ -405,11 +473,11 @@ export class ManagedTabs {
         // Adding a tab can expand a collapsed group. Remember the user's state and restore it,
         // while leaving an intentionally expanded group expanded.
         const peerGroup = peer ? await chrome.tabGroups.get(peer.groupId).catch(() => null) : null;
-        entry.group = await chrome.tabs.group(peer ? { tabIds: [tab.id], groupId: peer.groupId } : { tabIds: [tab.id], createProperties: { windowId: window.id } });
+        entry.group = await editTabs(() => chrome.tabs.group(peer ? { tabIds: [tab.id], groupId: peer.groupId } : { tabIds: [tab.id], createProperties: { windowId: window.id } }));
         // New rounds start collapsed: opening a tab must not push the user's tab strip open.
-        // Expanding is reserved for an explicit reveal or human takeover.
-        if (!peer) await chrome.tabGroups.update(entry.group, { title: groupTitle, color: 'green', collapsed: true });
-        else if (peerGroup?.collapsed) await chrome.tabGroups.update(entry.group, { collapsed: true }).catch(() => {});
+        // Expanding is reserved for a human takeover.
+        if (!peer) await editTabs(() => chrome.tabGroups.update(entry.group, { title: groupTitle, color: 'green', collapsed: true }));
+        else if (peerGroup?.collapsed) await editTabs(() => chrome.tabGroups.update(entry.group, { collapsed: true })).catch(() => {});
         this.#sessions.set(id, entry);
       });
       await this.#save();
@@ -425,13 +493,13 @@ export class ManagedTabs {
           } catch {}
         }
       }
-      if (!navigated) await chrome.tabs.update(tab.id, { url: target.href, active: false });
+      if (!navigated) await editTabs(() => chrome.tabs.update(tab.id, { url: target.href, active: false }));
       return { mode: 'agent', windowId: window.id, groupId: entry.group,
         keepLive: Boolean(entry.keepLive && entry.attached) };
     } catch (error) {
       this.#forget(entry);
       await this.#save();
-      await chrome.tabs.remove(tab.id).catch(() => {});
+      await editTabs(() => chrome.tabs.remove(tab.id)).catch(() => {});
       throw error;
     }
   }
@@ -481,24 +549,24 @@ export class ManagedTabs {
           const result = await page.read(identity);
           if (String(result?.text || '').includes(args.value)) return { ok:true, condition, value:args.value };
         } else if (condition === 'url') {
-          const result = await page.read(identity);
+          const result = await page.status(identity);
           if (pattern(result?.url)) return { ok:true, condition, value:args.value, url:result.url };
         } else if (condition === 'load') {
           if (args.value === 'networkidle') {
             entry.inflight ||= new Map();
-            const info = await page.read(identity);
+            const info = await page.status(identity);
             if (info.readyState === 'complete' && entry.inflight.size === 0 &&
                 Date.now() - (entry.lastNetworkAt || 0) >= 500)
               return { ok:true, condition, state:'networkidle' };
           } else {
-          const result = await page.read(identity);
-          const ready = result?.readyState || 'complete';
-          if (ready === 'complete' || (args.value === 'domcontentloaded' && ready === 'interactive'))
-            return { ok:true, condition, state:ready };
+            const result = await page.status(identity);
+            const ready = result?.readyState || 'complete';
+            if (ready === 'complete' || (args.value === 'domcontentloaded' && ready === 'interactive'))
+              return { ok:true, condition, state:ready };
           }
         } else throw new Error(`Unsupported wait condition: ${condition}`);
       } catch (error) { lastError = error; }
-      await sleep(100);
+      await sleep(250);
     }
     throw new TabError(codes.WAIT_TIMEOUT, `Wait for ${condition} timed out${lastError ? `: ${lastError.message}` : ''}`);
   }
@@ -525,41 +593,97 @@ export class ManagedTabs {
       key:data.key, code:data.code, windowsVirtualKeyCode:data.keyCode, nativeVirtualKeyCode:data.keyCode,
       modifiers:data.modifiers, ...(data.text && { text:data.text })
     };
-    await this.#send(entry, 'Input.dispatchKeyEvent', { type:'keyDown', ...base });
-    await this.#send(entry, 'Input.dispatchKeyEvent', { type:'keyUp', ...base, text:undefined });
+    await this.#input(entry, 'Input.dispatchKeyEvent', { type:'keyDown', ...base });
+    await this.#input(entry, 'Input.dispatchKeyEvent', { type:'keyUp', ...base, text:undefined });
     return { ok:true, key:args.key };
   }
   async #keyboard(entry, args) {
+    const characters = [...args.text];
+    const humanize = args.humanize !== false;
+    const human = humanize && isHighRisk(entry.origin);
     if (args.mode === 'inserttext') {
-      await this.#send(entry, 'Input.insertText', { text:args.text });
+      await this.#input(entry, 'Input.insertText', { text:args.text });
     } else {
-      for (const character of [...args.text]) {
-        const key = character === '\n' ? 'Enter' : character;
-        const data = keyNames[key] || { key:character, code:'', keyCode:character.codePointAt(0), text:character };
-        await this.#send(entry, 'Input.dispatchKeyEvent', {
-          type:'keyDown', key:data.key, code:data.code, windowsVirtualKeyCode:data.keyCode,
-          nativeVirtualKeyCode:data.keyCode, text:data.text ?? character
-        });
-        await this.#send(entry, 'Input.dispatchKeyEvent', {
-          type:'keyUp', key:data.key, code:data.code, windowsVirtualKeyCode:data.keyCode, nativeVirtualKeyCode:data.keyCode
-        });
+      for (let index = 0; index < characters.length; index++) {
+        const character = characters[index];
+        if (character !== '\n' && /[^\x20-\x7e]/.test(character)) {
+          // A committed IME character reaches the field as text, not as a virtual key code.
+          await this.#input(entry, 'Input.insertText', { text:character });
+        } else {
+          const key = character === '\n' ? 'Enter' : character === ' ' ? 'Space' : character;
+          let data;
+          try { data = keyData(key); } catch { data = { key:character, code:'', keyCode:character.codePointAt(0), text:character }; }
+          await this.#input(entry, 'Input.dispatchKeyEvent', {
+            type:'keyDown', key:data.key, code:data.code, windowsVirtualKeyCode:data.keyCode,
+            nativeVirtualKeyCode:data.keyCode, text:data.text ?? character
+          });
+          await this.#input(entry, 'Input.dispatchKeyEvent', {
+            type:'keyUp', key:data.key, code:data.code, windowsVirtualKeyCode:data.keyCode, nativeVirtualKeyCode:data.keyCode
+          });
+        }
+        if (humanize && index < characters.length - 1)
+          await sleep(human
+            ? (Math.random() < 0.07 ? 140 + Math.random() * 240 : 4 + Math.random() * 12)
+            : 20 + Math.random() * 50);
       }
     }
-    return { ok:true, mode:args.mode, length:[...args.text].length };
+    return { ok:true, mode:args.mode, length:characters.length, humanized:args.mode !== 'inserttext' && humanize };
+  }
+  async #wheel(entry, dx, dy) {
+    const metrics = await this.#send(entry, 'Page.getLayoutMetrics');
+    const viewport = metrics.cssLayoutViewport || metrics.cssVisualViewport || {};
+    const x = Math.round((viewport.clientWidth || 800) / 2);
+    const y = Math.round((viewport.clientHeight || 600) / 2);
+    const size = Math.max(Math.abs(dx), Math.abs(dy));
+    // A wheel flick covers more ground per notch than the old micro-steps and
+    // finishes in 100-300ms, inside the human band.
+    const steps = Math.max(2, Math.min(5, Math.ceil(size / 300)));
+    const budget = Date.now() + 4_000;
+    for (let step = 0; step < steps; step++) {
+      const remaining = budget - Date.now();
+      if (remaining < 200) throw new Error('Wheel input stalled');
+      await this.#input(entry, 'Input.dispatchMouseEvent', {
+        type:'mouseWheel', x, y, deltaX:dx / steps, deltaY:dy / steps
+      }, Math.min(this.#timeouts.input, remaining));
+      if (step < steps - 1) await sleep(25 + Math.random() * 65);
+    }
+    return { ok:true, dx, dy, steps, humanized:true };
+  }
+  async #scroll(entry, args) {
+    const dx = Number(args.dx) || 0, dy = Number(args.dy) || 0;
+    if (!dx && !dy) return { ok:true, dx:0, dy:0, steps:0 };
+    const human = args.humanize === true || (args.humanize !== false && isHighRisk(entry.origin));
+    // Wheel dispatch waits for the renderer to acknowledge a frame. On a background tab that
+    // acknowledgement can never arrive (infinite feeds make it worse), which used to wedge the
+    // whole command. Human-like sites keep the paced wheel; everything else scrolls in the page.
+    if (human) {
+      const wheel = await Promise.race([
+        this.#wheel(entry, dx, dy).catch(() => null),
+        timeout(4_000, null)
+      ]);
+      if (wheel) return wheel;
+    }
+    return this.#message(entry, 'scroll', { dx, dy });
   }
   async #mouse(entry, args) {
     const pointer = entry.pointer || { x:0, y:0 };
     const x = finite(Number(args.x ?? pointer.x), 'x'), y = finite(Number(args.y ?? pointer.y), 'y');
     if (args.action === 'wheel') {
-      await this.#send(entry, 'Input.dispatchMouseEvent', {
-        type:'mouseWheel', x, y, deltaX:Number(args.dx) || 0, deltaY:Number(args.dy) || 0
-      });
+      const dx = Number(args.dx) || 0, dy = Number(args.dy) || 0;
+      try {
+        await this.#input(entry, 'Input.dispatchMouseEvent', {
+          type:'mouseWheel', x, y, deltaX:dx, deltaY:dy
+        }, 2_000);
+      } catch {
+        // The wheel never got acknowledged; scrolling in the page is the caller's intent.
+        return { ...(await this.#message(entry, 'scroll', { dx, dy })), action:'wheel', x, y };
+      }
     } else {
       const button = mouseButton(args.button);
       const type = { move:'mouseMoved', down:'mousePressed', up:'mouseReleased' }[args.action];
       if (!type) throw new Error('Invalid mouse action');
       const buttons = { left:1, right:2, middle:4, back:8, forward:16 }[button];
-      await this.#send(entry, 'Input.dispatchMouseEvent', {
+      await this.#input(entry, 'Input.dispatchMouseEvent', {
         type, x, y, button, buttons:type === 'mousePressed' ? buttons : 0, clickCount:type === 'mouseMoved' ? 0 : 1
       });
     }
@@ -585,12 +709,12 @@ export class ManagedTabs {
     } else if (setting === 'geo') {
       const [longitude, latitude] = typeof args.value === 'string'
         ? args.value.split(/\s+/).map(Number)
-        : [args.x ?? args.longitude, args.y ?? args.latitude];
+        : [args.x, args.y];
       if (!Number.isFinite(latitude) || !Number.isFinite(longitude)) throw new Error('Invalid geolocation');
       entry.settings.geolocation = { latitude, longitude };
       await this.#send(entry, 'Emulation.setGeolocationOverride', entry.settings.geolocation);
     } else if (setting === 'offline') {
-      const offline = args.value === true || args.value === 'on' || args.enabled === true;
+      const offline = args.value === 'on';
       entry.settings.network = { offline, latency:0, downloadThroughput:-1, uploadThroughput:-1 };
       await this.#send(entry, 'Network.emulateNetworkConditions', entry.settings.network);
     } else if (setting === 'headers') {
@@ -604,7 +728,7 @@ export class ManagedTabs {
       if (typeof args.value === 'string' && split < 1) throw new Error('Invalid credentials');
       const [username, pass] = typeof args.value === 'string'
         ? [args.value.slice(0, split), args.value.slice(split + 1)] :
-        [args.username, args.password ?? args.pass];
+        [args.username, args.password];
       if (!username || pass === undefined) throw new Error('Invalid credentials');
       const token = btoa(`${username}:${pass}`);
       entry.settings.headers = { ...(entry.settings.headers || {}), Authorization:`Basic ${token}` };
@@ -612,8 +736,8 @@ export class ManagedTabs {
     } else if (setting === 'media') {
       const values = typeof (args.value ?? args.media) === 'string'
         ? String(args.value ?? args.media).split(/\s+/) : [];
-      const color = args.colorScheme || values.find(value => ['dark','light'].includes(value)) || 'no-preference';
-      const motion = args.reduced_motion || args.reducedMotion || values.includes('reduced-motion') ? 'reduce' : 'no-preference';
+      const color = values.find(value => ['dark','light'].includes(value)) || 'no-preference';
+      const motion = args.reduced_motion || values.includes('reduced-motion') ? 'reduce' : 'no-preference';
       entry.settings.media = { features:[
         { name:'prefers-color-scheme', value:color }, { name:'prefers-reduced-motion', value:motion }
       ] };
@@ -623,11 +747,11 @@ export class ManagedTabs {
     return { ok:true, setting, settings:publicSettings(entry.settings) };
   }
   async #annotate(entry, page, identity) {
-    const { nodes } = await page.snapshot(identity, true, { interactive:true });
+    const { nodes } = await page.snapshot(identity, false, { interactive:true });
     const items = [];
     for (const node of nodes.filter(item => item.ref).slice(0, 100)) {
       const box = await page.get(identity, { kind:'box', ref:node.ref }).catch(() => null);
-      const geometry = box?.value || box;
+      const geometry = box?.value;
       if (geometry && Number.isFinite(geometry.x) && Number.isFinite(geometry.y))
         items.push({ n:items.length + 1, ref:node.ref, x:geometry.x, y:geometry.y, width:geometry.width, height:geometry.height });
     }
@@ -683,21 +807,19 @@ export class ManagedTabs {
     if (action === 'open') return this.#open(id, args);
     const entry = this.#sessions.get(id);
     if (!entry) throw new TabError(codes.NO_SUCH_TAB, 'No such managed tab');
-    if (action === 'take' || action === 'handoff') return this.#setMode(entry, 'human', action === 'take');
-    if (action === 'resume') return this.#setMode(entry, 'agent');
+    if (action === 'handoff') return this.#setMode(entry, 'human');
     if (action === 'ungroup') {
       // Ending a round removes its Chrome group without closing pages the human has taken over.
       const tab = await this.#chrome.tabs.get(entry.tab).catch(() => null);
-      if (tab && tab.groupId >= 0) await this.#chrome.tabs.ungroup([entry.tab]);
+      if (tab && tab.groupId >= 0) await editTabs(() => this.#chrome.tabs.ungroup([entry.tab]));
       entry.group = -1;
       entry.groupKey = '';
       await this.#save();
       return { mode: entry.mode, ungrouped: true };
     }
-    if (action === 'reveal' && entry.mode === 'human') { await this.#reveal(entry); return { mode: 'human' }; }
     if (entry.mode !== 'agent') throw new TabError(codes.HUMAN_CONTROL, 'Human has control');
     if (action === 'close') {
-      await this.#chrome.tabs.remove(entry.tab);
+      await editTabs(() => this.#chrome.tabs.remove(entry.tab));
       this.#forget(entry);
       await this.#save();
       return { mode: 'closed' };
@@ -715,12 +837,12 @@ export class ManagedTabs {
       if (args.action !== 'status') await this.#page(entry);
       return this.#dialog(entry, args);
     }
-    if (action === 'console') return this.#events(entry, 'console', Boolean(args.clear));
-    if (action === 'errors') return this.#events(entry, 'errors', Boolean(args.clear));
+    if (action === 'console') { await this.#diagnostics(entry); return this.#events(entry, 'console', Boolean(args.clear)); }
+    if (action === 'errors') { await this.#diagnostics(entry); return this.#events(entry, 'errors', Boolean(args.clear)); }
     if (action === 'navigate') {
       const url = new URL(args.url);
       if (url.origin !== entry.origin || url.username || url.password) throw new TabError(codes.ORIGIN_MISMATCH, 'Origin mismatch');
-      await this.#chrome.tabs.update(entry.tab, { url: url.href });
+      await editTabs(() => this.#chrome.tabs.update(entry.tab, { url: url.href }));
       return { ok: true };
     }
     const identity = await this.#identity(entry);
@@ -728,22 +850,16 @@ export class ManagedTabs {
     if (action === 'read') return (await this.#page(entry)).read(identity);
     if (action === 'get') return (await this.#page(entry)).get(identity, args);
     if (action === 'is') return (await this.#page(entry)).is(identity, args);
-    if (action === 'find') return this.#find(entry, identity, args);
-    if (action === 'press') { await this.#page(entry); return this.#press(entry, args); }
-    if (action === 'keyboard') { await this.#page(entry); return this.#keyboard(entry, args); }
-    if (action === 'mouse') { await this.#page(entry); return this.#mouse(entry, args); }
+    if (action === 'find') return this.#withInput(entry, () => this.#find(entry, identity, args));
+    if (action === 'press') { await this.#page(entry); return this.#withInput(entry, () => this.#press(entry, args)); }
+    if (action === 'keyboard') { await this.#page(entry); return this.#withInput(entry, () => this.#keyboard(entry, args)); }
+    if (action === 'mouse') { await this.#page(entry); return this.#withInput(entry, () => this.#mouse(entry, args)); }
     if (action === 'set') return this.#set(entry, args);
     if (action === 'pdf') return this.#pdf(entry, identity);
     if (action === 'screenshot') return this.#capture(entry, identity, args);
-    if (action === 'scroll') return this.#message(entry, action, args);
+    if (action === 'scroll') return this.#withInput(entry, () => this.#scroll(entry, args));
     const page = await this.#page(entry);
     if (action === 'snapshot') return this.#withoutControls(entry, identity, () => page.snapshot(identity, true, args));
-    if (action === 'observe') return this.#withoutControls(entry, identity, async () => {
-      const { data } = await this.#chrome.debugger.sendCommand({ tabId: entry.tab }, 'Page.captureScreenshot',
-        { format: 'jpeg', quality: 55, captureBeyondViewport: false });
-      await this.#verify(entry, identity);
-      return { data, ...(args.ax === false ? {} : { ax: await page.snapshot(identity, false) }) };
-    });
     if (action === 'frame_main' && typeof page.frame === 'function') return page.frame(identity, { main:true });
     if (action === 'frame' && typeof page.frame === 'function') return page.frame(identity, args);
     if (action === 'click' && args.new_tab) {
@@ -754,13 +870,14 @@ export class ManagedTabs {
       const download = await page.get(identity, { kind:'attr', ref:args.ref, attribute:'download' }).catch(() => null);
       if (download?.value !== null) throw new TabError(codes.HUMAN_CONTROL, 'Downloads require human control');
       const current = await page.get(identity, { kind:'url' }).catch(() => null);
-      let referrer = current?.value || `${entry.origin}/`;
+      let referrer = current?.value;
       try { if (new URL(referrer).origin !== entry.origin) referrer = `${entry.origin}/`; }
       catch { referrer = `${entry.origin}/`; }
       return { newTabUrl:target.href, referrer };
     }
     if (!elementActions.has(action)) throw new TabError(codes.UNKNOWN_ACTION, 'Unknown tab action');
-    if (action === 'click') return this.#withoutControls(entry, identity, () => page.act(identity, action, args));
-    return page.act(identity, action, args);
+    if (action === 'click')
+      return this.#withInput(entry, () => this.#withoutControls(entry, identity, () => page.act(identity, action, args)));
+    return this.#withInput(entry, () => page.act(identity, action, args));
   }
 }

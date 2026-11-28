@@ -5,7 +5,7 @@ import { equal, home, port, root, secret } from './config.js';
 
 export const installedDir = join(home, 'chrome-extension');
 const ticketPath = join(installedDir, 'setup.json');
-const extensionFiles = ['worker.js','connection.js','errors.js','managed-tabs.js','native-page.js','page.js','options.js','options.css','options.html',
+export const extensionFiles = ['worker.js','connection.js','errors.js','managed-tabs.js','native-page.js','policy.js','page.js','options.js','options.css','options.html',
   'icon-16.png','icon-32.png','icon-48.png','icon-128.png'];
 function writePrivate(path, bytes) {
   const temp = `${path}.${randomUUID()}.tmp`;
@@ -32,7 +32,12 @@ function readTicket() {
 }
 function clearTicket() {
   const data = readTicket();
-  if (data?.code) writePrivate(ticketPath, JSON.stringify({ port: data.port }));
+  // Keep the connection coordinates for reconnects; only the one-shot enrollment code and its
+  // deadline are consumed.
+  if (data?.code) {
+    const { code, until, ...rest } = data;
+    writePrivate(ticketPath, JSON.stringify(rest));
+  }
 }
 export function redeemTicket(origin, code) {
   const data = readTicket();

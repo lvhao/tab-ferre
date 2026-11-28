@@ -9,13 +9,17 @@ function page(context, sendMessage) {
     url:'https://fixture.test', runScripts:'outside-only'
   });
   context.after(() => dom.window.close());
-  const win = dom.window, clickHandlers = new WeakMap();
+  const win = dom.window, clickHandlers = new WeakMap(), windowListeners = new Map();
   let receive, shadow;
   const attach = win.Element.prototype.attachShadow;
   win.Element.prototype.attachShadow = function (options) { shadow = attach.call(this, options); return shadow; };
   const listen = win.EventTarget.prototype.addEventListener;
   win.EventTarget.prototype.addEventListener = function (type, handler, options) {
     if (type === 'click' && this.tagName === 'BUTTON') clickHandlers.set(this, handler);
+    if (this === win) {
+      if (!windowListeners.has(type)) windowListeners.set(type, []);
+      windowListeners.get(type).push(handler);
+    }
     return listen.call(this, type, handler, options);
   };
   win.HTMLElement.prototype.getClientRects = () => [{}];
@@ -31,6 +35,16 @@ function page(context, sendMessage) {
   return {
     win, command, shadow,
     commandAsync: (action, args = {}) => new Promise(resolve => receive({ type:'page', origin:win.location.origin, session:'session-1', action, args }, { id:'fixture' }, resolve)),
+    // jsdom events are never trusted; drive the page's own capture listeners directly.
+    trusted: type => {
+      const event = {
+        isTrusted:true, defaultPrevented:false, composedPath:() => [],
+        preventDefault() { this.defaultPrevented = true; },
+        stopImmediatePropagation() {}
+      };
+      for (const handler of windowListeners.get(type) || []) handler(event);
+      return event;
+    },
     button:shadow.querySelector('button'),
     dock:shadow.querySelector('.dock'),
     click:() => clickHandlers.get(shadow.querySelector('button'))({ isTrusted:true })
@@ -145,7 +159,7 @@ test('capture hides all page controls, preserves document identity and only its 
   const before = ui.dock.style.cssText;
   const pending = ui.commandAsync('capture-start');
   assert.equal(ui.shadow.host.style.visibility, 'hidden');
-  assert.equal(ui.shadow.host.style.pointerEvents, 'auto', 'capture must not grant human control');
+  assert.equal(ui.shadow.host.style.pointerEvents, 'none', 'the overlay must never intercept page pointer input');
   const { value: hidden } = await pending;
   assert.equal(hidden.document, original.document);
   assert.deepEqual(ui.command('document').value, original);
@@ -207,7 +221,49 @@ test('annotation overlays are non-interactive, bounded and removed by their own 
 test('scroll supports both axes while control remains agent-owned', context => {
   const ui = page(context, async () => {});
   const calls = [];
-  ui.win.scrollBy = options => calls.push(options);
-  ui.command('scroll', { dx:12, dy:-34 });
+  let x = 0, y = 0;
+  Object.defineProperty(ui.win, 'scrollX', { configurable:true, get:() => x });
+  Object.defineProperty(ui.win, 'scrollY', { configurable:true, get:() => y });
+  ui.win.scrollBy = options => { calls.push(options); x += options.left || 0; y += options.top || 0; };
+  const result = ui.command('scroll', { dx:12, dy:-34 }).value;
   assert.deepEqual(JSON.parse(JSON.stringify(calls)),[{ left:12, top:-34, behavior:'instant' }]);
+  assert.deepEqual(JSON.parse(JSON.stringify(result)), {
+    ok:true, dx:12, dy:-34, scrolled:{ x:12, y:-34 }, target:'window'
+  });
+});
+
+test('a page that scrolls inside a container still moves under an agent scroll', context => {
+  const ui = page(context, async () => {});
+  ui.win.scrollBy = () => {};
+  const container = ui.win.document.createElement('div');
+  container.style.overflowY = 'auto';
+  Object.defineProperty(container, 'scrollHeight', { value:2000 });
+  Object.defineProperty(container, 'clientHeight', { value:500 });
+  let top = 0;
+  Object.defineProperty(container, 'scrollTop', { configurable:true, get:() => top, set:value => { top = value; } });
+  container.scrollBy = options => { top += options.top || 0; };
+  ui.win.document.elementsFromPoint = () => [container];
+  const result = ui.command('scroll', { dy:300 }).value;
+  assert.equal(result.target, 'element');
+  assert.equal(result.scrolled.y, 300);
+  assert.equal(top, 300);
+});
+
+test('agent input windows let native input through, then close again', async context => {
+  const ui = page(context, async () => {});
+  const blocked = type => ui.trusted(type).defaultPrevented;
+  assert.equal(blocked('keydown'), true, 'a human cannot type while the agent owns the page');
+  assert.equal(blocked('wheel'), true, 'a human cannot scroll while the agent owns the page');
+  ui.command('input-start', { ms:1000 });
+  assert.equal(blocked('keydown'), false, 'the agent command may type');
+  assert.equal(blocked('wheel'), false, 'the agent command may scroll');
+  ui.command('input-end');
+  assert.equal(blocked('keydown'), true, 'the window closes when the command finishes');
+  ui.command('input-start', { ms:1 });
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(blocked('keydown'), true, 'an abandoned window expires on its own');
+  ui.command('input-start', { ms:60000 });
+  ui.command('control', { mode:'human' });
+  ui.command('control', { mode:'agent' });
+  assert.equal(blocked('keydown'), true, 'handing control back clears the window');
 });

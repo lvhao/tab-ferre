@@ -10,6 +10,8 @@ export class Bridge {
   constructor(server, onEvent, { timeoutMs = 20000, heartbeatMs = 20000 } = {}) {
     this.pending = new Map();
     this.ws = null;
+    this.info = null;
+    this.error = null;
     this.timeoutMs = timeoutMs;
     const path = join(home, 'extension.json');
     let paired;
@@ -45,11 +47,16 @@ export class Bridge {
               return ws.close();
             }
             if (!accepted) {
-              if (msg.type !== 'hello' || !paired || origin !== paired.origin || !equal(paired.key, msg.key)) return ws.close(1008, 'Bridge not authorized');
+              if (msg.type !== 'hello' || !paired || origin !== paired.origin || !equal(paired.key, msg.key)) {
+                if (!this.ws) this.error = { code: 'EXTENSION_UNAUTHORIZED', message: 'Bridge not authorized' };
+                return ws.close(1008, 'Bridge not authorized');
+              }
               if (this.ws) return ws.close(1013, 'Extension already connected');
               accepted = true;
               clearTimeout(deadline);
               this.ws = ws;
+              this.info = { version: typeof msg.version === 'string' ? msg.version.slice(0, 40) : '' };
+              this.error = null;
               onEvent({ type: 'inventory', sessions: msg.sessions });
               ws.send(JSON.stringify({ type: 'ready' }));
               return;
@@ -68,9 +75,11 @@ export class Bridge {
           clearTimeout(deadline);
           if (this.ws !== ws) return;
           this.ws = null;
+          this.info = null;
+          this.error ||= { code: 'EXTENSION_OFFLINE', message: 'Extension disconnected' };
           for (const { reject, timer } of this.pending.values()) {
             clearTimeout(timer);
-            reject(fail('Extension disconnected; outcome unknown, observe before retrying', 503, 'OUTCOME_UNKNOWN'));
+            reject(fail('Extension disconnected; outcome unknown, inspect the page before retrying', 503, 'OUTCOME_UNKNOWN'));
           }
           this.pending.clear();
         });

@@ -2,7 +2,7 @@
   if (globalThis.__tabFerrePage) return;
   globalThis.__tabFerrePage = true;
   const epoch = crypto.randomUUID?.() || Array.from(crypto.getRandomValues(new Uint32Array(4))).join('-');
-  let sequence = 0, mode = 'locked', session, host, button, buttonLabel, buttonIcon, panel, statusTitle, statusHint, feedback, modeIcon, switching = false, pendingMode, announceTimer, announcePending = false;
+  let sequence = 0, mode = 'locked', session, host, button, buttonLabel, buttonIcon, panel, statusTitle, statusHint, feedback, modeIcon, switching = false, pendingMode, announceTimer, announcePending = false, agentInputUntil = 0;
   let position, placedByUser = false, dragging, placementTimer, capture, captureTimer, annotation, annotationTimer;
   // Keep in sync with the drain animation on .copy in the dock stylesheet.
   const ANNOUNCE_MS = 6000;
@@ -15,6 +15,50 @@
     human: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 13V6a2 2 0 0 1 4 0v6-8a2 2 0 0 1 4 0v8-5a2 2 0 0 1 4 0v8a7 7 0 0 1-12.5 4.3L3 14.5a2 2 0 0 1 2.8-2.8L8 14"/><path d="M4 6h1M2 9h1"/></svg>'
   };
   const viewport = () => ({ width:document.documentElement.clientWidth || innerWidth, height:document.documentElement.clientHeight || innerHeight });
+  // Native input is trusted, so the dock cancels trusted input while the agent owns the page
+  // to keep a human from interfering. Commands that inject input open a short explicit window.
+  const agentInput = () => Date.now() < agentInputUntil;
+  function scrollableAt(x, y) {
+    const nodes = typeof document.elementsFromPoint === 'function' ? document.elementsFromPoint(x, y) : [];
+    for (const node of nodes) {
+      if (node === host || node === document.documentElement || node === document.body) continue;
+      const style = getComputedStyle(node);
+      const vertical = /(auto|scroll|overlay)/.test(style.overflowY || '') && node.scrollHeight > node.clientHeight + 1;
+      const horizontal = /(auto|scroll|overlay)/.test(style.overflowX || '') && node.scrollWidth > node.clientWidth + 1;
+      if (vertical || horizontal) return node;
+    }
+    return null;
+  }
+  // Background tabs can wait forever for a compositor frame, so scrolling happens in the page
+  // instead of through wheel input. A page whose timeline lives in a scroll container never
+  // moves the window; fall back to the scrollable element under the viewport center.
+  function scrollPage(dx, dy) {
+    const root = document.scrollingElement || document.documentElement;
+    const view = viewport();
+    const position = () => ({
+      x: Number(window.scrollX) || root.scrollLeft || 0,
+      y: Number(window.scrollY) || root.scrollTop || 0
+    });
+    const move = (node, left, top) => {
+      if (typeof node.scrollBy === 'function') node.scrollBy({ left, top, behavior:'instant' });
+      else { node.scrollLeft = (node.scrollLeft || 0) + left; node.scrollTop = (node.scrollTop || 0) + top; }
+    };
+    const before = position();
+    move(window, dx, dy);
+    const after = position();
+    let x = after.x - before.x, y = after.y - before.y, target = 'window';
+    if ((!x && dx) || (!y && dy)) {
+      const node = scrollableAt(view.width / 2, view.height / 2);
+      if (node) {
+        const start = { x: node.scrollLeft || 0, y: node.scrollTop || 0 };
+        move(node, dx - x, dy - y);
+        x += (node.scrollLeft || 0) - start.x;
+        y += (node.scrollTop || 0) - start.y;
+        target = 'element';
+      }
+    }
+    return { ok:true, dx, dy, scrolled:{ x, y }, target };
+  }
   function moveDock(x, y) {
     const { width, height } = panel.getBoundingClientRect(), gap = 12;
     const view = viewport();
@@ -201,7 +245,7 @@
       if (result.error) throw new Error(result.error);
       control(result.mode);
     } catch (error) {
-      feedback.textContent = `切换失败：${error.message}。请重试或在观察台切换。`;
+      feedback.textContent = `切换失败：${error.message}。请重试；若持续失败，刷新页面后再试。`;
       feedback.hidden = false;
     } finally { switching = false; renderControl(); schedulePlacement(); }
   }
@@ -209,7 +253,7 @@
     if (!['agent','human'].includes(next)) throw new Error('Invalid controller');
     const previous = mode;
     mode = next;
-    if (mode === 'human') hideAnnotations();
+    if (mode === 'human') { agentInputUntil = 0; hideAnnotations(); }
     if (!host?.isConnected) {
       host = document.createElement('div');
       host.style.cssText = 'all:initial!important;position:fixed!important;inset:0!important;z-index:2147483647!important';
@@ -309,7 +353,10 @@
       placeDock(true);
       new MutationObserver(schedulePlacement).observe(document.body || document.documentElement, { childList:true, subtree:true, characterData:true });
     }
-    host.style.setProperty('pointer-events', mode === 'agent' ? 'auto' : 'none', 'important');
+    // The host is a full-viewport overlay. If it accepted pointer events, Chrome would hit-test
+    // the agent's own CDP clicks onto it and the page would never receive them. Only the dock
+    // (pointer-events:auto) is interactive; the rest of the overlay stays transparent.
+    host.style.setProperty('pointer-events', 'none', 'important');
     if (mode === 'agent' && document.activeElement?.tagName === 'IFRAME') document.activeElement.blur();
     renderControl();
     if (previous !== mode) schedulePlacement();
@@ -323,7 +370,7 @@
   });
   for (const type of ['pointerdown','pointerup','mousedown','mouseup','click','dblclick','contextmenu','keydown','keyup','beforeinput','wheel','touchstart','touchmove','dragstart','drop']) {
     window.addEventListener(type, event => {
-      if (event.isTrusted && mode === 'agent' && (!event.composedPath().includes(host) || ['wheel','touchmove','drop'].includes(type))) {
+      if (event.isTrusted && mode === 'agent' && !agentInput() && (!event.composedPath().includes(host) || ['wheel','touchmove','drop'].includes(type))) {
         event.preventDefault();
         event.stopImmediatePropagation();
         if (type === 'keydown' && event.key === 'Tab') button?.focus();
@@ -345,6 +392,14 @@
         respond({ value: { document: epoch } }); return;
       }
       if (mode !== 'agent') throw new Error('Page not under agent control');
+      if (msg.action === 'input-start') {
+        agentInputUntil = Date.now() + Math.min(Math.max(Number(msg.args?.ms) || 60000, 1), 60000);
+        respond({ value:{ document:epoch } }); return;
+      }
+      if (msg.action === 'input-end') {
+        agentInputUntil = 0;
+        respond({ value:{ document:epoch } }); return;
+      }
       if (msg.action === 'capture-start') {
         hideControls().then(value => respond({ value }), error => respond({ error: error.message }));
         return true;
@@ -359,7 +414,7 @@
       const { action, args } = msg;
       let value = { ok: true };
       if (action === 'document') value = { document: epoch };
-      else if (action === 'scroll') window.scrollBy({ left:Number(args.dx) || 0, top:Number(args.dy) || 0, behavior:'instant' });
+      else if (action === 'scroll') value = scrollPage(Number(args.dx) || 0, Number(args.dy) || 0);
       else throw new Error('Unknown page action');
       respond({ value });
     } catch (error) { respond({ error: error.message }); }

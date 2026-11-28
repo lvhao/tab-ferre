@@ -1,3 +1,7 @@
+import { codes, TabError } from './errors.js';
+import { isHighRisk } from './policy.js';
+
+const sleep = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds));
 const trim = value => String(value ?? '').replace(/\s+/g, ' ').trim().slice(0, 240);
 const fullName = node => String(node.name?.value ?? '');
 const role = node => node.role?.value === 'StaticText' ? 'text' : node.role?.value || '';
@@ -10,6 +14,19 @@ const interactiveRoles = new Set([
   'textbox', 'treeitem'
 ]);
 const frameRoles = new Set(['Iframe', 'iframe', 'IframePresentational']);
+// Punctuation needs the key's US-layout code and virtual key code; charCodeAt returns a
+// different value and would make a period look like Delete to page listeners.
+const punctuationCodes = {
+  '.':['Period',190,false], ',':['Comma',188,false], '/':['Slash',191,false], ';':['Semicolon',186,false],
+  "'":['Quote',222,false], '[':['BracketLeft',219,false], ']':['BracketRight',221,false],
+  '\\':['Backslash',220,false], '-':['Minus',189,false], '=':['Equal',187,false], '`':['Backquote',192,false],
+  '!':['Digit1',49,true], '@':['Digit2',50,true], '#':['Digit3',51,true], '$':['Digit4',52,true],
+  '%':['Digit5',53,true], '^':['Digit6',54,true], '&':['Digit7',55,true], '*':['Digit8',56,true],
+  '(':['Digit9',57,true], ')':['Digit0',48,true], '_':['Minus',189,true], '+':['Equal',187,true],
+  '{':['BracketLeft',219,true], '}':['BracketRight',221,true], '|':['Backslash',220,true],
+  ':':['Semicolon',186,true], '"':['Quote',222,true], '<':['Comma',188,true], '>':['Period',190,true],
+  '?':['Slash',191,true], '~':['Backquote',192,true]
+};
 
 function normalizeSnapshotArgs(publish, options) {
   if (publish && typeof publish === 'object')
@@ -132,14 +149,26 @@ async function elementAction(action, args, origin) {
       if (parent === node) return true;
     return false;
   };
-  const hit = () => {
+  const hit = (random = false) => {
     node.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
     let point;
     for (const rect of node.getClientRects()) {
       const left = Math.max(0, rect.left), top = Math.max(0, rect.top);
       const right = Math.min(win.innerWidth, rect.right), bottom = Math.min(win.innerHeight, rect.bottom);
       if (right <= left || bottom <= top) continue;
-      for (const [x, y] of [[(left + right) / 2, (top + bottom) / 2], [left + 1, top + 1], [right - 1, bottom - 1]]) {
+      const candidates = [];
+      if (random) {
+        // A small jitter around the center: enough to avoid a fixed signature without
+        // drifting onto a nested control that sits near the element's edge.
+        const jitterX = Math.min(14, (right - left) * 0.3), jitterY = Math.min(8, (bottom - top) * 0.3);
+        for (let attempt = 0; attempt < 6; attempt++)
+          candidates.push([
+            (left + right) / 2 + (Math.random() * 2 - 1) * jitterX,
+            (top + bottom) / 2 + (Math.random() * 2 - 1) * jitterY
+          ]);
+      }
+      candidates.push([(left + right) / 2, (top + bottom) / 2], [left + 1, top + 1], [right - 1, bottom - 1]);
+      for (const [x, y] of candidates) {
         let found = document.elementFromPoint(x, y);
         while (found?.shadowRoot) {
           const inner = found.shadowRoot.elementFromPoint(x, y);
@@ -150,7 +179,7 @@ async function elementAction(action, args, origin) {
       }
       if (point) break;
     }
-    if (!point) throw new Error('Element is covered or outside the viewport; observe before retrying');
+    if (!point) throw new Error('Element is covered or outside the viewport; take a fresh snapshot before retrying');
     return point;
   };
   const editable = () => node.matches(
@@ -194,6 +223,13 @@ async function elementAction(action, args, origin) {
       if (typeof locator[key] === 'string') matches[key] = equal(values[key], locator[key]);
     }
     return { matches, values };
+  }
+
+  if (action === 'guard') {
+    ensureEnabled();
+    if (sensitive()) throw new Error('Sensitive input requires human control');
+    if (!editable()) throw new Error('Ref is not an editable text field');
+    return { ok: true };
   }
 
   if (action === 'state') {
@@ -275,7 +311,7 @@ async function elementAction(action, args, origin) {
   ensureVisible();
   if (action === 'point') {
     ensureEnabled();
-    return hit();
+    return hit(args.random === true);
   }
   if (action === 'safe') {
     ensureEnabled();
@@ -349,7 +385,7 @@ async function elementAction(action, args, origin) {
     await Promise.resolve();
     const expected = action === 'fill' ? args.text : undefined;
     if (!node.isConnected || (expected !== undefined && node.value !== expected))
-      throw new Error('Fill value did not persist; observe before retrying');
+      throw new Error('Fill value did not persist; take a fresh snapshot before retrying');
   } else if (action === 'select' || action === 'multi-select') {
     ensureEnabled();
     if (node.tagName !== 'SELECT') throw new Error('Ref is not a select');
@@ -364,7 +400,7 @@ async function elementAction(action, args, origin) {
     await Promise.resolve();
     const selected = Array.from(node.selectedOptions, option => option.value);
     if (!node.isConnected || values.some(value => !selected.includes(value)))
-      throw new Error('Selected value did not persist; observe before retrying');
+      throw new Error('Selected value did not persist; take a fresh snapshot before retrying');
   } else if (action === 'check' || action === 'uncheck') {
     ensureEnabled();
     const want = action === 'check';
@@ -419,35 +455,59 @@ async function dragBetween(target, origin) {
   return { ok: dropped, ...(!dropped && { cancelled: true }) };
 }
 
+// Serialized into the page, so it must stay self-contained. The signals are deliberately
+// narrow: a page that merely mentions verification should not trip the guard.
+function pageChallenge(includeText) {
+  const reasons = [];
+  if (/\/(?:captcha|challenge|antispider|_sec_check|punish|security[-_]?verify|verify[-_]?slider)(?:[/?#]|$)/i.test(location.href))
+    reasons.push('url');
+  if (/^(?:安全验证|人机验证|访问验证|Just a moment|Attention Required|Verify you are human)/i.test(String(document.title || '').trim()))
+    reasons.push('title');
+  try {
+    if (document.querySelector(
+      'iframe[src*="captcha" i],[id*="nc_1_wrapper" i],[class*="geetest" i],' +
+      '[class*="captcha" i],[class*="slider-verify" i],[class*="verify-slider" i]'
+    )) reasons.push('element');
+  } catch {}
+  if (includeText) {
+    const text = String((document.body && document.body.innerText) || '').slice(0, 4000);
+    if (/(?:请完成安全验证|请按住滑块|拖动滑块完成|人机验证|访问过于频繁|请求过于频繁|unusual traffic|Verify you are human|Press and hold)/i.test(text))
+      reasons.push('text');
+  }
+  return reasons;
+}
+
 function pageInfo(limit) {
   const maximum = Math.min(100000, Math.max(1, Number(limit) || 20000));
-  const blocked = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE']);
-  const parts = [];
-  let length = 0, truncated = false;
-  const walker = document.createTreeWalker(document.body || document.documentElement, NodeFilter.SHOW_TEXT);
-  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-    const parent = node.parentElement;
-    if (!parent || blocked.has(parent.tagName)) continue;
-    let hidden = false;
-    for (let ancestor = parent; ancestor; ancestor = ancestor.parentElement) {
-      const style = getComputedStyle(ancestor);
-      if (ancestor.hidden || style.display === 'none' || style.visibility === 'hidden') {
-        hidden = true;
-        break;
+  const body = document.body || document.documentElement;
+  // Chrome's innerText already skips non-rendered text; the tree walk is the fallback for DOM
+  // adapters (jsdom) that do not implement it. Everything must stay inside this function: it is
+  // serialized and evaluated in the page, not called from this module.
+  let text;
+  if (body && typeof body.innerText === 'string') {
+    text = body.innerText;
+  } else {
+    const blocked = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE']);
+    const parts = [];
+    const walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      const parent = node.parentElement;
+      if (!parent || blocked.has(parent.tagName)) continue;
+      let hidden = false;
+      for (let ancestor = parent; ancestor; ancestor = ancestor.parentElement) {
+        const style = getComputedStyle(ancestor);
+        if (ancestor.hidden || style.display === 'none' || style.visibility === 'hidden') {
+          hidden = true;
+          break;
+        }
       }
+      if (hidden) continue;
+      const value = String(node.nodeValue || '').replace(/\s+/g, ' ').trim();
+      if (value) parts.push(value);
     }
-    if (hidden) continue;
-    const text = String(node.nodeValue || '').replace(/\s+/g, ' ').trim();
-    if (!text) continue;
-    const addition = `${parts.length ? ' ' : ''}${text}`;
-    if (length + addition.length > maximum) {
-      parts.push(addition.slice(0, maximum - length));
-      truncated = true;
-      break;
-    }
-    parts.push(addition);
-    length += addition.length;
+    text = parts.join(' ');
   }
+  const joined = text.replace(/\s+/g, ' ').trim();
   let url = location.href;
   try {
     const parsed = new URL(url);
@@ -455,14 +515,45 @@ function pageInfo(limit) {
     parsed.password = '';
     url = parsed.href;
   } catch {}
+  const challenge = [];
+  if (/\/(?:captcha|challenge|antispider|_sec_check|punish|security[-_]?verify|verify[-_]?slider)(?:[/?#]|$)/i.test(location.href))
+    challenge.push('url');
+  if (/^(?:安全验证|人机验证|访问验证|Just a moment|Attention Required|Verify you are human)/i.test(String(document.title || '').trim()))
+    challenge.push('title');
+  try {
+    if (document.querySelector(
+      'iframe[src*="captcha" i],[id*="nc_1_wrapper" i],[class*="geetest" i],' +
+      '[class*="captcha" i],[class*="slider-verify" i],[class*="verify-slider" i]'
+    )) challenge.push('element');
+  } catch {}
+  if (/(?:请完成安全验证|请按住滑块|拖动滑块完成|人机验证|访问过于频繁|请求过于频繁|unusual traffic|Verify you are human|Press and hold)/i.test(joined.slice(0, 4000)))
+    challenge.push('text');
   return {
-    title: String(document.title || '').slice(0, 1024), url, text: parts.join(''), truncated,
-    readyState: document.readyState
+    title: String(document.title || '').slice(0, 1024), url, text: joined.slice(0, maximum),
+    truncated: joined.length > maximum, readyState: document.readyState, challenge
   };
 }
 
 function pageStatus() {
-  return { readyState: document.readyState, title: document.title, url: location.href };
+  let url = location.href;
+  try {
+    const parsed = new URL(url);
+    parsed.username = '';
+    parsed.password = '';
+    url = parsed.href;
+  } catch {}
+  const challenge = [];
+  if (/\/(?:captcha|challenge|antispider|_sec_check|punish|security[-_]?verify|verify[-_]?slider)(?:[/?#]|$)/i.test(url))
+    challenge.push('url');
+  if (/^(?:安全验证|人机验证|访问验证|Just a moment|Attention Required|Verify you are human)/i.test(String(document.title || '').trim()))
+    challenge.push('title');
+  try {
+    if (document.querySelector(
+      'iframe[src*="captcha" i],[id*="nc_1_wrapper" i],[class*="geetest" i],' +
+      '[class*="captcha" i],[class*="slider-verify" i],[class*="verify-slider" i]'
+    )) challenge.push('element');
+  } catch {}
+  return { readyState: document.readyState, title: String(document.title || '').slice(0, 1024), url, challenge };
 }
 
 function selectorCount(selector) {
@@ -560,14 +651,34 @@ export class NativePage {
   #selectedFrame;
   #topContext;
   #topUrl;
-  constructor(send, verify, origin) {
+  #humanize;
+  #pointer;
+  #viewport;
+  #inputMs;
+  constructor(send, verify, origin, { inputMs = 2_500 } = {}) {
     this.#send = send;
     this.#verify = verify;
     this.#origin = origin;
+    this.#inputMs = inputMs;
     this.#prefix = crypto.randomUUID();
     this.#sequence = 0;
     this.#refs = new Map();
     this.#frames = new Map();
+    // High-risk sites get the slower pointer and per-key fill defaults.
+    this.#humanize = isHighRisk(origin);
+    this.#pointer = null;
+  }
+  // A native input dispatch can wait on a renderer that never acknowledges it. Bound each
+  // event so a stalled pointer or key degrades to the synthetic action instead of wedging.
+  #input(method, args, timeoutMs = this.#inputMs) {
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`${method.replace(/^Input\./, '')} stalled`)), timeoutMs);
+      timer?.unref?.();
+      this.#send(method, args).then(
+        value => { clearTimeout(timer); resolve(value); },
+        error => { clearTimeout(timer); reject(error); }
+      );
+    });
   }
   async #discoverFrames(identity) {
     const { frameTree } = await this.#send('Page.getFrameTree');
@@ -681,8 +792,8 @@ export class NativePage {
       ]);
     }
   }
-  async #framePoint(entry) {
-    const point = await this.#callElement(entry, 'point');
+  async #framePoint(entry, random = false) {
+    const point = await this.#callElement(entry, 'point', { random });
     let frame = this.#frames.get(entry.frame);
     while (frame?.parent) {
       const parent = this.#frames.get(frame.parent);
@@ -697,42 +808,190 @@ export class NativePage {
     }
     return point;
   }
+  async #typeText(entry, value, { replace = false, expected } = {}) {
+    const characters = [...String(value)];
+    try {
+      await this.#callElement(entry, 'guard');
+      await this.#callElement(entry, 'focus');
+    } catch {
+      return false;
+    }
+    if (replace) await this.#callElement(entry, 'fill', { text: '' });
+    let typed = 0;
+    // People type in short bursts: a run of quick keystrokes, then a beat at a
+    // word or sentence boundary. CJK arrives as whole IME commits - one text
+    // event per 2-6 character segment, the way a pinyin input method commits a
+    // composition - never one insertText per character. Both the burst rhythm
+    // and the segment commits are faster than uniform per-character pacing and
+    // closer to real input traces.
+    let run = 0;
+    let runLength = 3 + Math.floor(Math.random() * 6);
+    const pace = async (character, isLast, boundary = false) => {
+      if (isLast) return;
+      run += 1;
+      if (!boundary && run < runLength && !/[\s.!?…:;,、。！？；：，\n]/.test(character)) {
+        await sleep(3 + Math.random() * 11);
+        return;
+      }
+      run = 0;
+      runLength = 3 + Math.floor(Math.random() * 6);
+      await sleep(Math.random() < 0.1 ? 140 + Math.random() * 240 : 55 + Math.random() * 195);
+    };
+    try {
+      for (let index = 0; index < characters.length;) {
+        const character = characters[index];
+        if (/^[\x20-\x7e]$/.test(character)) {
+          const upper = character.toUpperCase(), punctuation = punctuationCodes[character];
+          const code = punctuation?.[0] ??
+            (/[a-z]/i.test(character) ? `Key${upper}` : /[0-9]/.test(character) ? `Digit${character}` : character === ' ' ? 'Space' : '');
+          const keyCode = punctuation?.[1] ?? (character === ' ' ? 32 :
+            /[a-z0-9]/i.test(character) ? upper.charCodeAt(0) : character.charCodeAt(0));
+          const base = {
+            key:character, code, windowsVirtualKeyCode:keyCode, nativeVirtualKeyCode:keyCode,
+            ...(punctuation?.[2] && { modifiers:8 })
+          };
+          await this.#input('Input.dispatchKeyEvent', { type:'keyDown', ...base, text:character });
+          await this.#input('Input.dispatchKeyEvent', { type:'keyUp', ...base });
+          typed += 1;
+          index += 1;
+          await pace(character, index >= characters.length);
+        } else {
+          // A committed IME segment reaches the field as text, not as a virtual key code.
+          const cap = index + 2 + Math.floor(Math.random() * 5);
+          let end = index + 1;
+          while (end < characters.length && end < cap && !/^[\x20-\x7e]$/.test(characters[end])) end += 1;
+          const segment = characters.slice(index, end).join('');
+          await this.#input('Input.insertText', { text:segment });
+          typed += end - index;
+          index = end;
+          // Each IME commit ends a burst: the next segment starts after a beat.
+          await pace(segment[segment.length - 1], index >= characters.length, true);
+        }
+      }
+      if (expected !== undefined) {
+        const current = await this.#callElement(entry, 'inspect', { kind: 'value' });
+        if (String(current?.value ?? '') !== String(expected)) return typed === 0 ? false : 'partial';
+      }
+      return true;
+    } catch {
+      return typed === 0 ? false : 'partial';
+    }
+  }
+  async #toggleByClick(entry, normalized, args = {}) {
+    const want = normalized === 'check';
+    let before;
+    try {
+      before = await this.#callElement(entry, 'state');
+      await this.#callElement(entry, 'safe');
+    } catch { return null; }
+    if (before?.checked === want) return { ok:true, checked:want };
+    if (typeof before?.checked !== 'boolean') return null;
+    if (!(await this.#dispatchPointer(entry, 'click', undefined, args))) return null;
+    const after = await this.#callElement(entry, 'state').catch(() => null);
+    return after?.checked === want ? { ok:true, checked:want } : null;
+  }
   async #dispatchPointer(entry, action, target, args = {}) {
-    const point = await this.#framePoint(entry);
     const button = args.button || 'left';
     const modifierBits = { Alt:1, Control:2, Meta:4, Shift:8 };
     const modifiers = String(args.modifiers || '').split(/[,+]/).filter(Boolean)
       .reduce((value, item) => value | (modifierBits[item] || 0), 0);
-    const send = (type, x, y, extra = {}) => this.#send('Input.dispatchMouseEvent', {
+    const send = (type, x, y, extra = {}) => this.#input('Input.dispatchMouseEvent', {
       type, x, y, button: 'none', clickCount: 0, modifiers, ...extra
     });
+    // Explicit arguments win; otherwise only high-risk sites pay for the slower path.
+    const human = args.humanize === true || (args.humanize !== false && this.#humanize);
     try {
+      const point = await this.#framePoint(entry, human);
+      let end = point;
       if (action === 'hover') {
-        await send('mouseMoved', point.x, point.y);
+        if (human) await this.#humanMove(send, point);
+        else await send('mouseMoved', point.x, point.y);
       } else if (action === 'click' || action === 'dblclick') {
-        await send('mouseMoved', point.x, point.y);
+        if (human) await this.#humanMove(send, point);
+        else await send('mouseMoved', point.x, point.y);
         const clicks = action === 'dblclick' ? 2 : 1;
         const buttons = { left:1, right:2, middle:4 }[button];
         for (let count = 1; count <= clicks; count++) {
+          // A person presses right after aiming; the aiming time already sits in
+          // the move. The dwell between press and release is the part that has
+          // to stay inside the human 60-120ms band.
+          if (human) await sleep(5 + Math.random() * 30);
           await send('mousePressed', point.x, point.y, { button, buttons, clickCount:count });
+          if (human) await sleep(40 + Math.random() * 70);
           await send('mouseReleased', point.x, point.y, { button, buttons:0, clickCount:count });
+          if (human && count < clicks) await sleep(70 + Math.random() * 120);
         }
       } else if (action === 'drag') {
-        const destination = await this.#framePoint(target);
-        await send('mouseMoved', point.x, point.y);
+        const destination = await this.#framePoint(target, human);
+        end = destination;
+        if (human) await this.#humanMove(send, point);
+        else await send('mouseMoved', point.x, point.y);
         await send('mousePressed', point.x, point.y, { button:'left', buttons:1, clickCount:1 });
-        for (let step = 1; step <= 4; step++) {
-          await send('mouseMoved',
-            point.x + (destination.x - point.x) * step / 4,
-            point.y + (destination.y - point.y) * step / 4,
-            { button:'left', buttons:1 });
+        if (human) {
+          await sleep(30 + Math.random() * 60);
+          await this.#humanMove(send, destination, { button:'left', buttons:1 });
+        } else {
+          for (let step = 1; step <= 4; step++) {
+            await send('mouseMoved',
+              point.x + (destination.x - point.x) * step / 4,
+              point.y + (destination.y - point.y) * step / 4,
+              { button:'left', buttons:1 });
+          }
         }
         await send('mouseReleased', destination.x, destination.y, { button:'left', buttons:0, clickCount:1 });
       } else return false;
-      return { ok:true, native:true };
+      this.#pointer = { x: end.x, y: end.y };
+      return { ok:true, native:true, ...(human && { humanized:true }) };
     } catch {
       return false;
     }
+  }
+  // A curved approach with small timing jitter, so the pointer arrives at the element
+  // from somewhere else instead of teleporting onto its center. The pace matches a
+  // quick human flick: fewer, larger steps than the old tremor profile, because a
+  // 300-500ms glide is slower than any real pointer move and just as detectable.
+  async #humanMove(send, point, { button = 'none', buttons = 0 } = {}) {
+    const start = await this.#pointerStart(point);
+    const dx = point.x - start.x, dy = point.y - start.y;
+    const distance = Math.hypot(dx, dy);
+    const steps = Math.min(16, Math.max(5, Math.round(distance / 22)));
+    const normalX = distance ? -dy / distance : 0, normalY = distance ? dx / distance : 0;
+    const bend = (Math.random() * 2 - 1) * Math.min(70, distance * 0.25);
+    const first = { x: start.x + dx * 0.32 + normalX * bend, y: start.y + dy * 0.32 + normalY * bend };
+    const second = { x: start.x + dx * 0.68 + normalX * bend * 0.45, y: start.y + dy * 0.68 + normalY * bend * 0.45 };
+    for (let step = 1; step <= steps; step++) {
+      const t = step / steps, eased = t * t * (3 - 2 * t), inverse = 1 - eased;
+      const x = inverse ** 3 * start.x + 3 * inverse ** 2 * eased * first.x +
+        3 * inverse * eased ** 2 * second.x + eased ** 3 * point.x;
+      const y = inverse ** 3 * start.y + 3 * inverse ** 2 * eased * first.y +
+        3 * inverse * eased ** 2 * second.y + eased ** 3 * point.y;
+      await send('mouseMoved', x + (Math.random() - 0.5) * 0.7, y + (Math.random() - 0.5) * 0.7,
+        buttons ? { button, buttons } : {});
+      if (step < steps) await sleep(4 + Math.random() * 8 + (Math.random() < 0.08 ? 25 : 0));
+    }
+    this.#pointer = { x: point.x, y: point.y };
+  }
+  async #pointerStart(point) {
+    const viewport = await this.#viewportSize();
+    const last = this.#pointer;
+    if (last && last.x >= 0 && last.y >= 0 && last.x <= viewport.width && last.y <= viewport.height) return last;
+    // No known pointer yet: arrive from a plausible direction at a human-ish distance.
+    const angle = Math.random() * Math.PI * 2, distance = 120 + Math.random() * 280;
+    return {
+      x: Math.min(viewport.width - 2, Math.max(2, point.x + Math.cos(angle) * distance)),
+      y: Math.min(viewport.height - 2, Math.max(2, point.y + Math.sin(angle) * distance))
+    };
+  }
+  async #viewportSize() {
+    if (this.#viewport && Date.now() - this.#viewport.at < 5000) return this.#viewport;
+    const metrics = await this.#send('Page.getLayoutMetrics').catch(() => null);
+    const viewport = metrics?.cssVisualViewport || metrics?.cssLayoutViewport || {};
+    this.#viewport = {
+      width: Number(viewport.clientWidth) || 1280,
+      height: Number(viewport.clientHeight) || 800,
+      at: Date.now()
+    };
+    return this.#viewport;
   }
   async #callGlobal(fn, args = [], context = this.#topContext) {
     const global = await this.#send('Runtime.evaluate', {
@@ -782,9 +1041,15 @@ export class NativePage {
       return { attached: false };
     }
   }
+  #guardChallenge(reasons) {
+    if (!Array.isArray(reasons) || reasons.length === 0) return;
+    throw new TabError(codes.CHALLENGE,
+      `Challenge page detected (${reasons.join(', ')}); hand off to the human instead of retrying`);
+  }
   async snapshot(identity, publish = true, options) {
     const normalized = normalizeSnapshotArgs(publish, options);
     await this.#prepare(identity, true);
+    this.#guardChallenge(await this.#callGlobal(pageChallenge, [false]));
     const { publish: shouldPublish, options: snapshotOptions } = normalized;
     const maxDepth = snapshotOptions.depth === undefined ? Infinity :
       bounded(snapshotOptions.depth, Infinity, 0, 64);
@@ -960,10 +1225,21 @@ export class NativePage {
     const frame = this.#frames.get(this.#selectedFrame);
     const value = await this.#callGlobal(pageInfo, [maximum], frame?.context);
     await this.#verify(identity);
-    return value;
+    const { challenge, ...info } = value;
+    this.#guardChallenge(challenge);
+    return info;
   }
   async read(identity, options = {}) {
     return this.pageInfo(identity, options);
+  }
+  async status(identity) {
+    await this.#prepare(identity);
+    const frame = this.#frames.get(this.#selectedFrame);
+    const value = await this.#callGlobal(pageStatus, [], frame?.context);
+    await this.#verify(identity);
+    const { challenge, ...info } = value;
+    this.#guardChallenge(challenge);
+    return info;
   }
   async inspect(identity, request, kind, options = {}) {
     if (typeof request === 'string' && typeof kind === 'string') request = { ref: request, kind, ...options };
@@ -971,7 +1247,7 @@ export class NativePage {
     if (!request || typeof request !== 'object') throw new Error('Inspection requires arguments');
     await this.#prepare(identity);
     if (request.kind === 'title' || request.kind === 'url') {
-      const info = await this.pageInfo(identity);
+      const info = await this.status(identity);
       return { kind:request.kind, value:request.kind === 'title' ? info.title : info.url };
     }
     if (request.kind === 'count' && request.selector) {
@@ -986,7 +1262,7 @@ export class NativePage {
       if (!frame?.context) throw new Error('Selected frame is unavailable');
       const result = await this.#callGlobal(
         selectorInfo,
-        [request.selector, request.kind, request.attribute || request.attr || null,
+        [request.selector, request.kind, request.attribute || null,
           request.styles || null, request.maxLength ?? null],
         frame.context
       );
@@ -996,8 +1272,8 @@ export class NativePage {
     if (!request.ref) throw new Error('Inspection requires a ref');
     const entry = await this.#entry(identity, request.ref, { allowDisabled: true, allowIgnored: true });
     const result = await this.#callElement(entry, 'inspect', {
-      kind: request.kind || request.property || request.get || 'text',
-      attribute: request.attribute || request.attr,
+      kind: request.kind || 'text',
+      attribute: request.attribute,
       styles: request.styles,
       maxLength: request.maxLength
     });
@@ -1049,15 +1325,23 @@ export class NativePage {
     const matches = [], limit = bounded(options.limit, 600, 1, 600), exact = locator.exact === true;
     for (const entry of this.#refs.values()) {
       if (matches.length >= limit) break;
-      await this.#entry(identity, entry.ref, { allowDisabled: true, allowIgnored: true });
+      // Filter on the cached role/name first: validating every ref against the browser costs
+      // one Accessibility.getPartialAXTree round trip each, even for refs that cannot match.
       if (locator.role && String(locator.role).toLocaleLowerCase() !== entry.role.toLocaleLowerCase()) continue;
       if (locator.name && !compareText(entry.signature, locator.name, exact)) continue;
+      await this.#entry(identity, entry.ref, { allowDisabled: true, allowIgnored: true });
       const requested = Object.fromEntries(fields.filter(key => typeof locator[key] === 'string').map(key => [key, locator[key]]));
       if (Object.keys(requested).length) {
         const result = await this.#callElement(entry, 'match', { locator: { ...requested, exact } });
         if (!Object.values(result.matches).every(Boolean)) continue;
       }
       matches.push({ ref: entry.ref, role: entry.role, name: trim(entry.signature), frame: entry.frame });
+    }
+    // A miss is also how agents check absence. Validate the cached refs so a changed page cannot
+    // look like an empty one; only the no-match path pays this cost.
+    if (!matches.length) {
+      for (const entry of this.#refs.values())
+        await this.#entry(identity, entry.ref, { allowDisabled: true, allowIgnored: true });
     }
     await this.#verify(identity);
     return { matches, count: matches.length, ...(matches.length >= limit && { truncated: true }) };
@@ -1070,13 +1354,11 @@ export class NativePage {
   }
   async act(identity, action, args = {}) {
     await this.#prepare(identity);
-    const normalized = {
-      doubleclick: 'dblclick', scrollIntoView: 'scrollintoview', multiselect: 'multi-select', tap: 'click'
-    }[action] || action;
+    const normalized = { tap: 'click' }[action] || action;
     const allowDisabled = ['hover', 'scrollintoview'].includes(normalized);
-    const entry = await this.#entry(identity, args.ref, { allowDisabled });
+    const entry = await this.#entry(identity, normalized === 'drag' ? args.source : args.ref, { allowDisabled });
     if (normalized === 'drag') {
-      const target = await this.#entry(identity, args.targetRef || args.target);
+      const target = await this.#entry(identity, args.target);
       if (target.context !== entry.context || target.frame !== entry.frame || target.origin !== entry.origin)
         throw new Error('Drag requires source and target in the same frame');
       await this.#verify(identity);
@@ -1089,9 +1371,40 @@ export class NativePage {
         typeof args.value !== 'string' && !(Array.isArray(args.values) && args.values.every(value => typeof value === 'string')))
       throw new Error('Select requires a value or string values');
     await this.#verify(identity);
-    const native = ['hover', 'dblclick'].includes(normalized) ||
-      (normalized === 'click' && (args.button || args.modifiers));
-    if (normalized === 'click' && native) await this.#callElement(entry, 'safe');
+    // Native key events are the default for `type`; `fill` opts in with humanize, and
+    // high-risk sites default `fill` to per-key typing as well. The value setter stays
+    // below as the reliable fallback when CDP input is unavailable.
+    if (['fill', 'type'].includes(normalized)) {
+      const humanize = args.humanize === false ? false
+        : args.humanize === true || this.#humanize || normalized === 'type';
+      if (humanize) {
+        const original = normalized === 'type'
+          ? String((await this.#callElement(entry, 'inspect', { kind: 'value' }))?.value ?? '')
+          : '';
+        const expected = normalized === 'type' ? original + args.text : args.text;
+        const typed = await this.#typeText(entry, args.text, { replace: normalized === 'fill', expected });
+        if (typed === true) {
+          await this.#verify(identity);
+          return { ok: true, humanized: true };
+        }
+        if (typed === 'partial') {
+          const result = await this.#callElement(entry, 'fill', {
+            text: normalized === 'type' ? original + args.text : args.text
+          });
+          await this.#verify(identity);
+          return { ...result, humanized: true, recovered: true };
+        }
+      }
+    }
+    if (['check', 'uncheck'].includes(normalized)) {
+      const toggled = await this.#toggleByClick(entry, normalized, args);
+      if (toggled) {
+        await this.#verify(identity);
+        return toggled;
+      }
+    }
+    const native = ['hover', 'dblclick', 'click'].includes(normalized);
+    if (normalized === 'click') await this.#callElement(entry, 'safe');
     const result = native ?
       (await this.#dispatchPointer(entry, normalized, undefined, args) || await this.#callElement(entry, normalized, args)) :
       await this.#callElement(entry, normalized, args);

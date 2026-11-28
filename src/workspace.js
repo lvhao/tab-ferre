@@ -3,8 +3,8 @@ import { inputs, newRoundSpec, validate, validateAction, webUrl } from './action
 import { base } from './config.js';
 import { codes, fail } from './errors.js';
 
-const summary = ({ id, origin, name, mode, created, frames, roundId, roundName, roundEnded, closedReason, axAt }) =>
-  ({ id, origin, name, mode, created, frameCount: frames.length, axAt: axAt || 0,
+const summary = ({ id, origin, name, mode, created, roundId, roundName, roundEnded, closedReason, axAt }) =>
+  ({ id, origin, name, mode, created, axAt: axAt || 0,
     roundId: roundId || '', round: roundName || '', roundEnded: Boolean(roundEnded),
     closedReason: closedReason || '' });
 const roundText = value => {
@@ -14,16 +14,56 @@ const roundText = value => {
 };
 const roundKey = (owner, roundId) =>
   createHash('sha256').update(owner).update('\0').update(roundId).digest('base64url').slice(0, 22);
+const compactNode = ({ ref, role, name, depth, frame }) => ({ ref, role, name, depth, frame });
+// Refs identify the same element across snapshots while its role and semantic name hold. A
+// second snapshot can therefore report only what actually changed instead of repeating 600
+// nodes into the agent's context.
+function snapshotDelta(previous, current, snapshotId) {
+  const index = nodes => {
+    const map = new Map();
+    for (const node of nodes || []) {
+      // Text nodes do not carry refs; key them by position-ish identity so identical siblings
+      // still compare as a multiset rather than collapsing into one entry.
+      const key = node.ref || `~${node.frame}|${node.depth}|${node.role}|${node.name}`;
+      const list = map.get(key) || [];
+      list.push(node);
+      map.set(key, list);
+    }
+    return map;
+  };
+  const before = index(previous.nodes), after = index(current.nodes);
+  const added = [], removed = [], changed = [];
+  for (const [key, nodes] of after) {
+    const old = before.get(key) || [];
+    for (const [index, node] of nodes.entries()) {
+      if (index >= old.length) added.push(node);
+      else if (JSON.stringify(old[index]) !== JSON.stringify(node)) changed.push(node);
+    }
+  }
+  for (const [key, nodes] of before) {
+    const next = after.get(key) || [];
+    for (let index = next.length; index < nodes.length; index++) removed.push(compactNode(nodes[index]));
+  }
+  return {
+    snapshotId, document: current.document, title: current.title, url: current.url,
+    frame: current.frame, selectedFrame: current.selectedFrame,
+    delta: true, added, removed, changed, truncated: Boolean(current.truncated)
+  };
+}
 
 // Owns rounds, sessions, leases, quotas and control transitions. The HTTP layer only maps
 // requests onto this interface; tests can drive it with a fake bridge and session store.
 export function createWorkspace({ archive, bridge, policy, now = () => Date.now() }) {
-  const busy = new Set(), ending = new Set(), leases = new Map(), recording = new Set();
+  const busy = new Set(), ending = new Set(), leases = new Map();
   let reaping = false;
 
   const sessions = () => archive.all();
   const active = () => sessions().filter(item => item.mode !== 'closed');
-  const status = () => ({ extension: Boolean(bridge.ws) });
+  const status = () => ({
+    extension: Boolean(bridge.ws),
+    extensionVersion: bridge.info?.version || null,
+    extensionError: bridge.error || null
+  });
 
   async function closeSession(session, reason) {
     if (!['agent', 'opening'].includes(session.mode) || busy.has(session.id)) return false;
@@ -145,17 +185,17 @@ export function createWorkspace({ archive, bridge, policy, now = () => Date.now(
   // The first tab of a round and a same-origin child share one creation path: quota, the
   // session record, the bridge call and failure bookkeeping stay in one place.
   async function openTab({ owner, round, url, name, keepLive = false, referrer, windowId }) {
-    if (active().filter(item => item.owner === owner && item.roundId === round.id).length >= policy.maxTabsPerOwner)
-      throw fail(`This round already has ${policy.maxTabsPerOwner} active tabs; close one or end the round`, 409, codes.QUOTA_EXCEEDED);
+    if (active().filter(item => item.owner === owner && item.roundId === round.id).length >= policy.maxTabsPerRound)
+      throw fail(`This round already has ${policy.maxTabsPerRound} active tabs; close one or end the round`, 409, codes.QUOTA_EXCEEDED);
     if (active().length >= policy.globalTabs)
       throw fail('Close an existing session first', 409, codes.QUOTA_EXCEEDED);
-    if (url.origin === base) throw fail('The Viewer cannot be a sandbox tab', 400, codes.INVALID_REQUEST);
+    if (url.origin === base) throw fail('The TabFerre service URL cannot be a sandbox tab', 400, codes.INVALID_REQUEST);
     const session = {
       id: randomUUID(), origin: url.origin, name,
       roundId: round.id, roundName: round.name, roundWindowId: round.windowId, roundEnded: false,
       owner, mode: 'opening',
       created: now(), lastUsed: now(), leased: leases.has(owner),
-      frames: [], logs: [], ax: null, keepLive: Boolean(keepLive), settings: {}
+      logs: [], ax: null, keepLive: Boolean(keepLive), settings: {}
     };
     archive.save(session);
     try {
@@ -180,7 +220,7 @@ export function createWorkspace({ archive, bridge, policy, now = () => Date.now(
   }
   function sessionFor(actor, id) {
     const session = archive.get(id);
-    if (!session || (!actor.viewer && session.owner !== actor.owner)) throw fail('Unknown session', 404, codes.UNKNOWN_SESSION);
+    if (!session || session.owner !== actor.owner) throw fail('Unknown session', 404, codes.UNKNOWN_SESSION);
     return session;
   }
 
@@ -192,35 +232,25 @@ export function createWorkspace({ archive, bridge, policy, now = () => Date.now(
     },
     list(actor) {
       return sessions()
-        .filter(item => actor.viewer || item.owner === actor.owner)
+        .filter(item => item.owner === actor.owner)
         .sort((left, right) => right.created - left.created)
         .map(summary);
     },
     inspect(actor, id, args = {}) {
       const session = sessionFor(actor, id);
-      if (!actor.viewer) {
-        session.lastUsed = now();
-        archive.save(session);
-      }
+      session.lastUsed = now();
+      archive.save(session);
       const sections = Array.isArray(args.sections) ? new Set(args.sections) : null;
       const include = name => !sections || sections.has(name);
       return {
         ...summary(session),
         ...(include('logs') ? { logs: session.logs } : {}),
         ...(include('ax') ? { ax: session.ax } : {}),
-        ...(include('frames') ? { frames: session.frames } : {}),
-        observationError: session.observationError || null,
         keepLive: session.keepLive || false,
         settings: session.settings || {},
         ...(include('console') ? { console: session.console || [] } : {}),
         ...(include('errors') ? { errors: session.errors || [] } : {})
       };
-    },
-    frame(actor, id, seq) {
-      const session = sessionFor(actor, id);
-      const bytes = archive.readFrame(session, seq);
-      if (!bytes) throw fail('Frame expired', 404, codes.NOT_FOUND);
-      return bytes;
     },
     async open(owner, args, started) {
       validate({
@@ -267,20 +297,20 @@ export function createWorkspace({ archive, bridge, policy, now = () => Date.now(
     },
     async perform(actor, id, action, args) {
       const session = sessionFor(actor, id);
-      if (!actor.viewer) session.lastUsed = now();
-      if (actor.viewer ? !['take', 'resume', 'reveal'].includes(action) : !Object.hasOwn(inputs, action))
+      session.lastUsed = now();
+      if (!Object.hasOwn(inputs, action))
         throw fail('Action not allowed', 403, codes.FORBIDDEN);
-      if (actor.viewer) validate({}, args); else validateAction(action, args);
+      validateAction(action, args);
       if (action === 'navigate' && webUrl(args.url).origin !== session.origin)
         throw fail('Navigation outside the session origin', 400, codes.ORIGIN_MISMATCH);
-      if (session.mode === 'closed' || (!actor.viewer && session.mode !== 'agent'))
+      if (session.mode === 'closed' || session.mode !== 'agent')
         throw fail('Session is not under agent control', 409, codes.HUMAN_CONTROL);
-      if (busy.has(id) && !actor.viewer && action !== 'handoff')
+      if (busy.has(id) && action !== 'handoff')
         throw fail('Session is busy; retry after observing it', 409, codes.TAB_BUSY);
-      const exclusive = !actor.viewer && action !== 'handoff';
+      const exclusive = action !== 'handoff';
       if (exclusive) busy.add(id);
       try {
-        const result = await bridge.call(id, action, args);
+        let result = await bridge.call(id, action, args);
         if (action === 'click' && args.new_tab) {
           const target = webUrl(result.newTabUrl);
           if (target.origin !== session.origin) throw fail('New-tab link leaves the session origin', 409, codes.ORIGIN_MISMATCH);
@@ -297,17 +327,23 @@ export function createWorkspace({ archive, bridge, policy, now = () => Date.now(
           });
           result.newTab = summary(child);
         }
-        if (['take', 'handoff', 'resume', 'reveal', 'close'].includes(action) && result?.mode) session.mode = result.mode;
+        if (['handoff', 'close'].includes(action) && result?.mode) session.mode = result.mode;
         if (action === 'snapshot') {
-          session.ax = result;
+          const snapshotId = randomUUID();
+          const full = { ...result, snapshotId };
+          const previous = session.ax;
+          session.ax = full;
           session.axAt = now();
+          if (args.since) {
+            result = previous?.snapshotId === args.since && previous.document === full.document
+              ? snapshotDelta(previous, full, snapshotId)
+              : { ...full, sinceStale: true };
+          } else result = full;
         }
-        if (action === 'keep_live') session.keepLive = Boolean(result.enabled ?? result.keepLive);
+        if (action === 'keep_live') session.keepLive = Boolean(result.keepLive);
         if (action === 'set') session.settings = { ...(session.settings || {}), ...(result.settings || {}) };
-        if (action === 'console') session.console = args.clear ? [] : (result.console || result.entries || []);
-        if (action === 'errors') session.errors = args.clear ? [] : (result.errors || result.entries || []);
-        if (action === 'screenshot' && session.mode === 'agent' && (result.format || 'jpeg') === 'jpeg')
-          archive.frame(session, result.data);
+        if (action === 'console') session.console = args.clear ? [] : (result.console || []);
+        if (action === 'errors') session.errors = args.clear ? [] : (result.errors || []);
         archive.log(session, action);
         if (session.mode === 'closed') archive.prune();
         return result;
@@ -339,24 +375,6 @@ export function createWorkspace({ archive, bridge, policy, now = () => Date.now(
         archive.prune();
       }
     },
-    async record() {
-      if (!bridge.ws) return;
-      const tasks = [];
-      for (const session of archive.all()) {
-        if (session.mode !== 'agent' || busy.has(session.id) || recording.has(session.id)) continue;
-        recording.add(session.id);
-        tasks.push(bridge.call(session.id, 'observe', { ax: false }).then(result => {
-          if (session.mode !== 'agent') return;
-          session.observationError = null;
-          archive.frame(session, result.data);
-        }).catch(error => {
-          if (session.mode !== 'agent' || session.observationError === error.message) return;
-          session.observationError = error.message;
-          archive.log(session, 'observe', 'failed');
-        }).finally(() => recording.delete(session.id)));
-      }
-      await Promise.allSettled(tasks);
-    },
     async sweep() {
       if (reaping) return;
       reaping = true;
@@ -369,10 +387,18 @@ export function createWorkspace({ archive, bridge, policy, now = () => Date.now(
         }
         if (bridge.ws) {
           for (const round of liveRounds()) {
-            // CLI rounds have no lease and stay until round-end/close, matching the old CLI lifecycle.
+            // Leased owners have a heartbeat; their rounds close after a short idle window.
             if (!leases.has(round.owner)) continue;
             if (round.members.some(item => busy.has(item.id))) continue;
             if (current - round.lastUsed <= policy.roundIdleMs) continue;
+            await closeRound(round.id, 'round-idle');
+          }
+          // Unleased CLI rounds get a much longer window so a forgotten CLI agent cannot leave
+          // tabs open forever.
+          for (const round of liveRounds()) {
+            if (leases.has(round.owner)) continue;
+            if (round.members.some(item => busy.has(item.id))) continue;
+            if (current - round.lastUsed <= policy.cliRoundIdleMs) continue;
             await closeRound(round.id, 'round-idle');
           }
         }

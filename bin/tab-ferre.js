@@ -1,31 +1,33 @@
 #!/usr/bin/env node
-import { existsSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { extname, join } from 'node:path';
-import { base, settings } from '../src/config.js';
 import { client } from '../src/client.js';
 import { ensureRunning, installResident, onDemand, residentStatus, startService, stopService, uninstallService, updateService } from '../src/service.js';
 import { installedDir, prepareExtension } from '../src/installation.js';
 import { validateAction } from '../src/actions.js';
+import { runSteps } from '../src/batch.js';
 import { listSkills, runSkill } from '../src/skills.js';
+import { doctor } from '../src/doctor.js';
 
 const [command = 'help', ...args] = process.argv.slice(2);
 const help = `TabFerre — An agent plugin to operate multiple browser tabs
 A lightweight MCP plugin that ferries agent commands to concurrent browser tabs.
 
   tab-ferre setup | start | serve | status | stop | resident on|off|status
-  tab-ferre extension-path | viewer
+  tab-ferre doctor
+  tab-ferre extension-path
   tab-ferre open URL [NAME] [--new-round] | list | inspect SESSION [--sections LIST]
-  tab-ferre snapshot SESSION [--interactive] [--compact] [--depth N] [--selector CSS]
+  tab-ferre snapshot SESSION [--interactive] [--compact] [--depth N] [--selector CSS] [--since ID]
   tab-ferre read SESSION | get SESSION KIND [REF|SELECTOR] [--attr NAME]
   tab-ferre is SESSION visible|enabled|checked REF
   tab-ferre find SESSION BY VALUE ACTION [TEXT] [--exact] [--name NAME]
   tab-ferre wait SESSION time|text|url|load|ref [VALUE] [--state STATE] [--timeout MS]
-  tab-ferre click SESSION REF [--button left|right|middle] [--modifiers LIST] [--new-tab]
-  tab-ferre tap|dblclick SESSION REF | type SESSION REF TEXT | fill SESSION REF TEXT
-  tab-ferre press SESSION KEY | keyboard SESSION type|inserttext TEXT
-  tab-ferre hover|focus|check|uncheck|scrollintoview SESSION REF
-  tab-ferre select SESSION REF VALUE... | scroll SESSION DY [DX]
-  tab-ferre drag SESSION SOURCE TARGET | mouse SESSION ACTION [ARGS]
+  tab-ferre click SESSION REF [--button left|right|middle] [--modifiers LIST] [--new-tab] [--humanize=false]
+  tab-ferre tap|dblclick SESSION REF | type SESSION REF TEXT [--humanize[=false]] | fill SESSION REF TEXT [--humanize]
+  tab-ferre press SESSION KEY | keyboard SESSION type|inserttext TEXT [--humanize=false]
+  tab-ferre hover|check|uncheck SESSION REF [--humanize=false] | focus|scrollintoview SESSION REF
+  tab-ferre select SESSION REF VALUE... | scroll SESSION DY [DX] [--humanize=false]
+  tab-ferre drag SESSION SOURCE TARGET [--humanize=false] | mouse SESSION ACTION [ARGS]
   tab-ferre navigate SESSION URL | back|forward|reload SESSION
   tab-ferre frame SESSION [REF] | frame-main SESSION
   tab-ferre keep-live SESSION on|off
@@ -35,12 +37,13 @@ A lightweight MCP plugin that ferries agent commands to concurrent browser tabs.
   tab-ferre console|errors SESSION [--clear]
   tab-ferre set SESSION viewport|device|geo|offline|media|headers|credentials ARGS...
   tab-ferre handoff SESSION | close [SESSION] | round-end
+  tab-ferre run SESSION FILE|- [--snapshot]
   tab-ferre skill list | skill run NAME@VERSION SESSION
   tab-ferre mcp
 
 An MCP process owns its own sessions. CLI uses a local identity;
 set TAB_FERRE_OWNER to a separate random 32-byte key for each CLI agent.
-Only explicit human controls in the extension or Viewer can resume a tab.`;
+Only explicit human controls in the page dock can resume a tab.`;
 
 function options(argv, booleans = []) {
   const positional = [], values = {}, switches = new Set(booleans);
@@ -77,6 +80,12 @@ function required(positional, count) {
   if (positional.length < count) throw new Error(`Expected ${count} positional arguments`);
 }
 
+async function stdin() {
+  const chunks = [];
+  for await (const chunk of process.stdin) chunks.push(chunk);
+  return Buffer.concat(chunks).toString('utf8');
+}
+
 function action(call, name, session, args = {}) {
   return call(name, session, validateAction(name, args));
 }
@@ -105,8 +114,12 @@ async function main() {
     const { note } = await updateService(raw);
     return [note, await prepareExtension(await ensureRunning(raw))].filter(Boolean).join('\n');
   }
-  if (command === 'viewer') { await ensureRunning(raw); return `${base}/#${settings().viewer}`; }
   if (command === 'status') return raw(command);
+  if (command === 'doctor') {
+    const result = await doctor({ call: raw });
+    if (!result.ok) process.exitCode = 1;
+    return result;
+  }
   if (command === 'stop') return stopService(raw);
   if (command === 'resident') {
     if (args.length !== 1 || !['on', 'off', 'status'].includes(args[0]))
@@ -116,6 +129,15 @@ async function main() {
     return (await installResident(raw)) || { supported: false };
   }
   if (command === 'list') return call(command);
+  if (command === 'run') {
+    const { positional, values } = options(args, ['snapshot']);
+    if (positional.length !== 2) throw new Error('Expected SESSION FILE|-');
+    const [session, file] = positional;
+    const text = file === '-' ? await stdin() : readFileSync(file, 'utf8');
+    let steps;
+    try { steps = JSON.parse(text); } catch { throw new Error('Steps must be a JSON array'); }
+    return runSteps(call, session, steps, { snapshot: Boolean(values.snapshot) });
+  }
   if (command === 'close' && args.length === 0) return call('release');
   if (command === 'round-end') return call('round_end');
   if (command === 'skill' && args[0] === 'list') return listSkills();
@@ -139,7 +161,8 @@ async function main() {
       ...(values.interactive ? { interactive: true } : {}),
       ...(values.compact ? { compact: true } : {}),
       ...(values.depth !== undefined ? { depth: integer(values.depth, 'depth') } : {}),
-      ...(values.selector !== undefined ? { selector: values.selector } : {})
+      ...(values.selector !== undefined ? { selector: values.selector } : {}),
+      ...(values.since !== undefined ? { since: values.since } : {})
     });
   }
   if (command === 'read') {
@@ -188,30 +211,47 @@ async function main() {
     });
   }
   if (command === 'click') {
-    const { positional, values } = options(args, ['new-tab']);
+    const { positional, values } = options(args, ['new-tab', 'humanize']);
     if (positional.length !== 2) throw new Error('Expected SESSION REF');
     return action(call, command, positional[0], {
       ref: positional[1],
       ...(values.button ? { button: values.button } : {}),
       ...(values.modifiers ? { modifiers: values.modifiers } : {}),
-      ...(values['new-tab'] ? { new_tab: true } : {})
+      ...(values['new-tab'] ? { new_tab: true } : {}),
+      ...(values.humanize !== undefined ? { humanize: values.humanize } : {})
     });
   }
-  if (['tap', 'dblclick', 'hover', 'focus', 'check', 'uncheck', 'scrollintoview', 'scroll-into-view'].includes(command)) {
+  if (['tap', 'dblclick', 'hover', 'check', 'uncheck'].includes(command)) {
+    const { positional, values } = options(args, ['humanize']);
+    if (positional.length !== 2) throw new Error('Expected SESSION REF');
+    return action(call, command, positional[0], {
+      ref: positional[1],
+      ...(values.humanize !== undefined ? { humanize: values.humanize } : {})
+    });
+  }
+  if (command === 'focus' || command === 'scrollintoview') {
     if (args.length !== 2) throw new Error('Expected SESSION REF');
-    return action(call, command === 'scroll-into-view' ? 'scrollintoview' : command, args[0], { ref: args[1] });
+    return action(call, command, args[0], { ref: args[1] });
   }
   if (['fill', 'type'].includes(command)) {
-    if (args.length !== 3) throw new Error('Expected SESSION REF TEXT');
-    return action(call, command, args[0], { ref: args[1], text: args[2] });
+    const { positional, values } = options(args, ['humanize']);
+    if (positional.length !== 3) throw new Error('Expected SESSION REF TEXT');
+    return action(call, command, positional[0], {
+      ref: positional[1], text: positional[2],
+      ...(values.humanize !== undefined ? { humanize: values.humanize } : {})
+    });
   }
   if (command === 'press') {
     if (args.length !== 2) throw new Error('Expected SESSION KEY');
     return action(call, command, args[0], { key: args[1] });
   }
   if (command === 'keyboard') {
-    if (args.length !== 3) throw new Error('Expected SESSION MODE TEXT');
-    return action(call, command, args[0], { mode: args[1], text: args[2] });
+    const { positional, values } = options(args, ['humanize']);
+    if (positional.length !== 3) throw new Error('Expected SESSION MODE TEXT');
+    return action(call, command, positional[0], {
+      mode: positional[1], text: positional[2],
+      ...(values.humanize !== undefined ? { humanize: values.humanize } : {})
+    });
   }
   if (command === 'select') {
     required(args, 3);
@@ -219,16 +259,22 @@ async function main() {
     return action(call, command, session, selected.length === 1 ? { ref: element, value: selected[0] } : { ref: element, values: selected });
   }
   if (command === 'scroll') {
-    required(args, 2);
-    if (args.length > 3) throw new Error('Expected SESSION DY [DX]');
-    return action(call, command, args[0], {
-      ...(args[1] !== undefined ? { dy: integer(args[1], 'dy') } : {}),
-      ...(args[2] !== undefined ? { dx: integer(args[2], 'dx') } : {})
+    const { positional, values } = options(args, ['humanize']);
+    required(positional, 2);
+    if (positional.length > 3) throw new Error('Expected SESSION DY [DX]');
+    return action(call, command, positional[0], {
+      ...(positional[1] !== undefined ? { dy: integer(positional[1], 'dy') } : {}),
+      ...(positional[2] !== undefined ? { dx: integer(positional[2], 'dx') } : {}),
+      ...(values.humanize !== undefined ? { humanize: values.humanize } : {})
     });
   }
   if (command === 'drag') {
-    if (args.length !== 3) throw new Error('Expected SESSION SOURCE TARGET');
-    return action(call, command, args[0], { source: args[1], target: args[2] });
+    const { positional, values } = options(args, ['humanize']);
+    if (positional.length !== 3) throw new Error('Expected SESSION SOURCE TARGET');
+    return action(call, command, positional[0], {
+      source: positional[1], target: positional[2],
+      ...(values.humanize !== undefined ? { humanize: values.humanize } : {})
+    });
   }
   if (command === 'mouse') {
     required(args, 2);
@@ -249,7 +295,7 @@ async function main() {
     if (args.length !== 2) throw new Error('Expected SESSION URL');
     return action(call, command, args[0], { url: args[1] });
   }
-  if (['back', 'forward', 'reload', 'frame-main', 'frame_main'].includes(command)) {
+  if (['back', 'forward', 'reload', 'frame-main'].includes(command)) {
     if (args.length !== 1) throw new Error('Expected SESSION');
     return action(call, command === 'frame-main' ? 'frame_main' : command, args[0]);
   }

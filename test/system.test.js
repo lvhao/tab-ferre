@@ -9,7 +9,6 @@ import { createServer } from 'node:net';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
-import { JSDOM } from 'jsdom';
 import { chromeFixture } from './chrome-fixture.js';
 
 const exec = promisify(execFile);
@@ -17,7 +16,7 @@ async function until(predicate) {
   for (let count = 0; count < 100; count++) { if (await predicate()) return; await delay(65); }
   throw new Error('Condition not met');
 }
-test('local daemon, real extension code against Chrome API fixture, CLI, Viewer RPC and two MCP clients', async context => {
+test('local daemon, real extension code against Chrome API fixture, CLI and two MCP clients', async context => {
   const home = mkdtempSync(join(tmpdir(), 'tab-ferre-test-')), probe = createServer();
   await new Promise(resolve => probe.listen(0, '127.0.0.1', resolve));
   const port = probe.address().port; await new Promise(resolve => probe.close(resolve));
@@ -25,7 +24,7 @@ test('local daemon, real extension code against Chrome API fixture, CLI, Viewer 
     ...process.env, TAB_FERRE_PORT: String(port), TAB_FERRE_HOME: home, TAB_FERRE_RESIDENT: 'off',
     TAB_FERRE_LEASE_MS: '1000', TAB_FERRE_HEARTBEAT_MS: '100', TAB_FERRE_SESSION_IDLE_MS: '1200',
     TAB_FERRE_ROUND_IDLE_MS: '1200',
-    TAB_FERRE_MAX_TABS_PER_OWNER: '3', TAB_FERRE_COMMAND_TIMEOUT_MS: '2000'
+    TAB_FERRE_MAX_TABS_PER_ROUND: '3', TAB_FERRE_COMMAND_TIMEOUT_MS: '2000'
   };
   const base = `http://127.0.0.1:${port}`;
   const cli = async (...args) => (await exec(process.execPath, ['bin/tab-ferre.js', ...args], { env })).stdout.trim();
@@ -37,10 +36,11 @@ test('local daemon, real extension code against Chrome API fixture, CLI, Viewer 
     for (const client of clients) await client.close();
     await fixture?.close(); await cli('stop').catch(() => {}); rmSync(home, { recursive: true, force: true });
   });
-  let viewer, first, second, original, mcpSession;
-  async function view(action, session, args) {
-    return fetch(`${base}/rpc`, { method: 'POST', headers: { authorization: `Bearer ${viewer}`, 'content-type': 'application/json' }, body: JSON.stringify({ action, session, args }) });
-  }
+  let first, second, original, mcpSession;
+  const cliOwner = () => JSON.parse(readFileSync(join(home, 'keys.json'))).cli;
+  const inspect = async (owner, session) => (await owned(owner, 'inspect', session)).json();
+  const pageSwitch = (tab, session, expected) =>
+    tab.dom.window.chrome.runtime.sendMessage({ type: 'switch', session, expected });
   async function owned(owner, action, session, args = {}) {
     const { client } = JSON.parse(readFileSync(join(home, 'keys.json')));
     return fetch(`${base}/rpc`, {
@@ -55,15 +55,16 @@ test('local daemon, real extension code against Chrome API fixture, CLI, Viewer 
     assert.equal(statSync(join(home, 'keys.json')).mode & 0o777, 0o600);
     assert.equal((await fetch(`${base}/rpc`, { method: 'POST' })).status, 401);
     assert.equal((await fetch(base, { headers: { Origin: 'https://another.test' } })).status, 403);
-    assert.match(await (await fetch(base)).text(), /会话观察台/);
-    viewer = new URL(await cli('viewer')).hash.slice(1);
+    assert.equal((await fetch(base)).status, 401);
     await cli('setup');
     const dir = join(home,'chrome-extension');
     const ticket = JSON.parse(readFileSync(join(dir,'setup.json')));
-    fixture = chromeFixture({ origin:ticket.origin, commandTimeouts:{ normal:3000, heavy:3000, wait:3000, observe:3000 }, fetchResource:async () => ({
+    fixture = chromeFixture({ origin:ticket.origin, commandTimeouts:{ normal:3000, heavy:3000, wait:3000 }, fetchResource:async () => ({
       ok:true, json:async () => JSON.parse(readFileSync(join(dir,'setup.json')))
     }) });
     await until(async () => JSON.parse(await cli('status')).extension);
+    const health = JSON.parse(await cli('doctor'));
+    assert.equal(health.ok, true, JSON.stringify(health.checks));
   });
   await context.test('concurrent first opens share a group without focusing either tab', async () => {
     const group = fixture.chrome.tabs.group;
@@ -90,7 +91,7 @@ test('local daemon, real extension code against Chrome API fixture, CLI, Viewer 
   await context.test('open new sites without setup, background grouped tabs and stable refs', async () => {
     const added = JSON.parse(await cli('open', 'https://another.test')).id;
     await cli('close', added);
-    await assert.rejects(cli('open', base), /Viewer/);
+    await assert.rejects(cli('open', base), /service/);
     const contains = fixture.chrome.permissions.contains;
     try {
       fixture.chrome.permissions.contains = async () => false;
@@ -102,7 +103,10 @@ test('local daemon, real extension code against Chrome API fixture, CLI, Viewer 
     assert.ok(tabs.every(tab => tab.active === false && tab.groupId === tabs[0].groupId));
     assert.deepEqual(fixture.focus, []);
     original = JSON.parse(await cli('snapshot', first));
-    assert.deepEqual(JSON.parse(await cli('snapshot', first)), original);
+    const repeated = JSON.parse(await cli('snapshot', first));
+    assert.deepEqual(repeated.nodes, original.nodes);
+    assert.equal(repeated.document, original.document);
+    assert.notEqual(repeated.snapshotId, original.snapshotId);
     const query = original.nodes.find(node => node.role === 'textbox');
     assert.equal(query.name, 'Query');
     await cli('fill', first, query.ref, 'A private query');
@@ -123,7 +127,7 @@ test('local daemon, real extension code against Chrome API fixture, CLI, Viewer 
     const closeSecond = JSON.parse(await cliAs(closeOwner, 'open', 'https://fixture.test/close-second')).id;
     assert.deepEqual(JSON.parse(await cliAs(closeOwner, 'close')), { closed: 2, failed: 0 });
     for (const session of [closeFirst, closeSecond])
-      assert.equal((await (await view('inspect', session)).json()).mode, 'closed');
+      assert.equal((await inspect(closeOwner, session)).mode, 'closed');
   });
   await context.test('owner limits, close-all and expired leases reclaim tabs', async () => {
     const owner = 'a'.repeat(32), sessions = [];
@@ -140,14 +144,14 @@ test('local daemon, real extension code against Chrome API fixture, CLI, Viewer 
     const released = await owned(owner, 'release', null);
     assert.equal(released.status, 200);
     assert.deepEqual(await released.json(), { closed: 3, failed: 0 });
-    for (const session of sessions) assert.equal((await (await view('inspect', session)).json()).mode, 'closed');
+    for (const session of sessions) assert.equal((await inspect(owner, session)).mode, 'closed');
 
     const abandoned = 'b'.repeat(32);
     assert.equal((await owned(abandoned, 'heartbeat', null)).status, 200);
     const response = await owned(abandoned, 'open', null, { url: 'https://fixture.test/abandoned', name: '' });
     const abandonedSession = JSON.parse(await response.text()).id;
-    await until(async () => (await (await view('inspect', abandonedSession)).json()).mode === 'closed');
-    assert.equal((await (await view('inspect', abandonedSession)).json()).logs.at(-1).action, 'auto-close');
+    await until(async () => (await inspect(abandoned, abandonedSession)).mode === 'closed');
+    assert.equal((await inspect(abandoned, abandonedSession)).logs.at(-1).action, 'auto-close');
 
     const idleOwner = 'c'.repeat(32);
     assert.equal((await owned(idleOwner, 'heartbeat', null)).status, 200);
@@ -157,8 +161,8 @@ test('local daemon, real extension code against Chrome API fixture, CLI, Viewer 
       await delay(200);
       assert.equal((await owned(idleOwner, 'heartbeat', null)).status, 200);
     }
-    await until(async () => (await (await view('inspect', idleSession)).json()).mode === 'closed');
-    const idleLog = (await (await view('inspect', idleSession)).json()).logs.at(-1);
+    await until(async () => (await inspect(idleOwner, idleSession)).mode === 'closed');
+    const idleLog = (await inspect(idleOwner, idleSession)).logs.at(-1);
     assert.deepEqual([idleLog.action, idleLog.outcome], ['auto-close', 'round-idle']);
     await owned(idleOwner, 'release', null);
   });
@@ -171,9 +175,9 @@ test('local daemon, real extension code against Chrome API fixture, CLI, Viewer 
     const secondRound = JSON.parse(await cliAs(owner, 'open', 'https://fixture.test/round-three', '第二轮', '--new-round'));
     assert.notEqual(secondRound.roundId, firstRound.roundId);
     assert.equal(secondRound.round, '第二轮');
-    await until(async () => (await (await view('inspect', firstRound.id)).json()).mode === 'closed');
-    await until(async () => (await (await view('inspect', joined.id)).json()).mode === 'closed');
-    assert.equal((await (await view('inspect', secondRound.id)).json()).mode, 'agent');
+    await until(async () => (await inspect(owner, firstRound.id)).mode === 'closed');
+    await until(async () => (await inspect(owner, joined.id)).mode === 'closed');
+    assert.equal((await inspect(owner, secondRound.id)).mode, 'agent');
     assert.ok(fixture.groups.some(group => group.title === '✨️ 第二轮'));
     assert.deepEqual(JSON.parse(await cliAs(owner, 'round-end')), { closed: 1, kept: 0, failed: 0 });
   });
@@ -181,15 +185,15 @@ test('local daemon, real extension code against Chrome API fixture, CLI, Viewer 
     const owner = 'f'.repeat(32);
     const opened = JSON.parse(await cliAs(owner, 'open', 'https://fixture.test/human-round', '人工接管', '--new-round'));
     await cliAs(owner, 'handoff', opened.id);
-    await until(async () => (await (await view('inspect', opened.id)).json()).mode === 'human');
+    await until(async () => (await inspect(owner, opened.id)).mode === 'human');
     assert.deepEqual(JSON.parse(await cliAs(owner, 'round-end')), { closed: 0, kept: 1, failed: 0 });
-    const info = await (await view('inspect', opened.id)).json();
+    const info = await inspect(owner, opened.id);
     assert.equal(info.mode, 'human');
     assert.equal(info.roundEnded, true);
     const tab = [...fixture.tabs.values()].find(item => item.url.endsWith('/human-round'));
     assert.equal(tab.groupId, -1);
-    await view('resume', opened.id);
-    await until(async () => (await (await view('inspect', opened.id)).json()).mode === 'agent');
+    await pageSwitch(tab, opened.id, 'human');
+    await until(async () => (await inspect(owner, opened.id)).mode === 'agent');
     await cliAs(owner, 'close', opened.id);
   });
   await context.test('a tab closed outside TabFerre is marked external', async () => {
@@ -197,8 +201,8 @@ test('local daemon, real extension code against Chrome API fixture, CLI, Viewer 
     const opened = JSON.parse(await cliAs(owner, 'open', 'https://fixture.test/external-close', '外部关闭', '--new-round'));
     const tab = [...fixture.tabs.values()].find(item => item.url.endsWith('/external-close'));
     await fixture.chrome.tabs.remove(tab.id);
-    await until(async () => (await (await view('inspect', opened.id)).json()).closedReason === 'external');
-    assert.equal((await (await view('inspect', opened.id)).json()).mode, 'closed');
+    await until(async () => (await inspect(owner, opened.id)).closedReason === 'external');
+    assert.equal((await inspect(owner, opened.id)).mode, 'closed');
   });
   await context.test('core parity actions work through CLI and daemon', async () => {
     const tab = [...fixture.tabs.values()][0];
@@ -216,6 +220,16 @@ test('local daemon, real extension code against Chrome API fixture, CLI, Viewer 
     assert.ok(scoped.nodes.some(node => node.role === 'button'));
     assert.ok(!scoped.nodes.some(node => node.role === 'textbox'));
     const snap = JSON.parse(await cli('snapshot', first));
+    assert.ok(snap.snapshotId);
+    const delta = JSON.parse(await cli('snapshot', first, '--since', snap.snapshotId));
+    assert.equal(delta.delta, true);
+    assert.ok(Array.isArray(delta.added) && Array.isArray(delta.removed) && Array.isArray(delta.changed));
+    const stepsPath = join(home, 'steps.json');
+    writeFileSync(stepsPath, JSON.stringify([{ action: 'get', args: { kind: 'url' } }, { action: 'read' }]));
+    const batch = JSON.parse(await cli('run', first, stepsPath, '--snapshot'));
+    assert.equal(batch.ok, true);
+    assert.equal(batch.completed, 2);
+    assert.ok(batch.snapshot.nodes.length);
     const button = snap.nodes.find(node => node.role === 'button').ref;
     const input = snap.nodes.find(node => node.role === 'textbox').ref;
     assert.equal(JSON.parse(await cli('read', first)).readyState, 'complete');
@@ -333,6 +347,18 @@ test('local daemon, real extension code against Chrome API fixture, CLI, Viewer 
     assert.equal(JSON.parse((await tool(agent, 'find', {
       session:mcpSession, by:'role', value:'button', action:'text'
     })).content[0].text).value, 'Read');
+    const batched = JSON.parse((await tool(agent, 'run', {
+      session:mcpSession,
+      steps:[{ action:'get', args:{ kind:'url' } }, { action:'read', args:{} }]
+    })).content[0].text);
+    assert.equal(batched.ok, true);
+    assert.equal(batched.completed, 2);
+    const failedBatch = JSON.parse((await tool(agent, 'run', {
+      session:mcpSession,
+      steps:[{ action:'get', args:{ kind:'url' } }, { action:'fill', args:{ ref:'missing', text:'x' } }]
+    })).content[0].text);
+    assert.equal(failedBatch.ok, false);
+    assert.equal(failedBatch.failed.index, 2);
     assert.ok((await tool(agent, 'run_skill', { skill: '../outside.yaml', session: mcpSession })).isError);
     const sibling = JSON.parse((await tool(agent, 'open', {
       url: 'https://fixture.test/round-sibling', name: '子任务'
@@ -346,7 +372,6 @@ test('local daemon, real extension code against Chrome API fixture, CLI, Viewer 
       .filter(item => item.mode !== 'closed').length, 0);
     await agent.close();
     clients.splice(clients.indexOf(agent), 1);
-    await until(async () => (await (await view('inspect', mcpSession)).json()).mode === 'closed');
   });
   await context.test('local YAML workflow resolves semantic refs and stops on ambiguity before acting', async () => {
     mkdirSync(join(home, 'skills'));
@@ -363,33 +388,7 @@ test('local daemon, real extension code against Chrome API fixture, CLI, Viewer 
     writeFileSync(path, manifest.replace('- snapshot: {}', '- execute: {script: not-supported}'));
     await assert.rejects(cli('skill','run','sample@1.2.0',first), /Unsupported skill/);
   });
-  await context.test('background recording, scoped replay, both control entries and stale refs', async () => {
-    await until(async () => (await (await view('inspect', first)).json()).frames.length > 0);
-    const detail = await (await view('inspect', first)).json();
-    const bytes = await (await view('frame', first, { seq: detail.frames[0].seq })).arrayBuffer();
-    assert.equal(Buffer.from(bytes).readUInt16BE(), 0xffd8);
-    assert.ok(detail.ax.nodes.length);
-    assert.equal((await view('click', first, { ref: 'bad' })).status, 403);
-    assert.equal((await view('take', first)).status, 200);
-    assert.equal(fixture.focus.length, 2);
-    const count = (await (await view('inspect', first)).json()).frames.length;
-    await assert.rejects(cli('snapshot', first), /not under agent control/);
-    await cli('snapshot', second);
-    await delay(1550);
-    assert.equal((await (await view('inspect', first)).json()).frames.length, count);
-    const tab = [...fixture.tabs.values()][0];
-    assert.equal((await tab.dom.window.chrome.runtime.sendMessage({ type: 'switch', session: first, expected: 'human' })).mode, 'agent');
-    await assert.rejects(cli('click', first, original.nodes.find(node => node.role === 'button').ref), /Stale/);
-    assert.equal((await tab.dom.window.chrome.runtime.sendMessage({ type: 'switch', session: first, expected: 'agent' })).mode, 'human');
-    assert.equal((await view('resume', first)).status, 200);
-    await cli('navigate', first, 'https://fixture.test/new');
-    const fresh = JSON.parse(await cli('snapshot', first));
-    assert.notEqual(fresh.document, original.document);
-    const node = fresh.nodes.find(item => item.role === 'button');
-    tab.dom.window.document.querySelector('button').textContent = 'Changed';
-    await assert.rejects(cli('click',first,node.ref), /Stale/);
-  });
-  await context.test('screenshots and recordings hide page controls and restore them even after capture fails', async () => {
+  await context.test('screenshots hide page controls and restore them even after capture fails', async () => {
     const sendCommand = fixture.chrome.debugger.sendCommand, sendMessage = fixture.chrome.tabs.sendMessage;
     let captures = 0, restored = 0, failCapture = false;
     fixture.chrome.debugger.sendCommand = async (target, method, args) => {
@@ -410,9 +409,8 @@ test('local daemon, real extension code against Chrome API fixture, CLI, Viewer 
     };
     try {
       await cli('screenshot', first, join(home, 'clean.jpg'));
-      const frames = (await (await view('inspect', first)).json()).frames.length;
-      await until(async () => (await (await view('inspect', first)).json()).frames.length > frames);
-      assert.ok(captures >= 2, 'both explicit screenshots and automatic recordings use the hidden state');
+      assert.ok(captures >= 1, 'an explicit screenshot uses the hidden state');
+      assert.ok(readFileSync(join(home, 'clean.jpg')).length > 0);
       failCapture = true;
       const before = restored;
       await assert.rejects(cli('screenshot', first, join(home, 'failed.jpg')), /Capture failed/);
@@ -443,58 +441,27 @@ test('local daemon, real extension code against Chrome API fixture, CLI, Viewer 
       const filling = cli('fill',first,ref,'Before handoff');
       await held.entered;
       await assert.rejects(cli('fill',first,ref,'Unexpected overlap'), /busy/);
-      const taking = view('take',first);
+      const taking = pageSwitch(tab, first, 'agent');
       await cli('snapshot',second);
       held.release();
       await filling;
-      assert.equal((await taking).status,200);
+      assert.equal((await taking).mode,'human');
       assert.equal(tab.dom.window.document.querySelector('input').value,'Before handoff');
       await assert.rejects(cli('fill',first,ref,'After handoff'), /not under agent control/);
-      await view('resume',first);
+      await pageSwitch(tab, first, 'human');
+      await until(async () => (await inspect(cliOwner(), first)).mode === 'agent');
     } finally { held.release(); }
   });
-  await context.test('external redirect pauses control and a different origin cannot be resumed', async () => {
+  await context.test('external redirect pauses control and a different origin cannot resume', async () => {
     const tab = [...fixture.tabs.values()][0];
     await fixture.chrome.tabs.update(tab.id, { url: 'https://unapproved.test/callback' });
-    await until(async () => (await (await view('inspect',first)).json()).mode === 'human');
-    assert.equal((await view('resume',first)).status,409);
+    await until(async () => (await inspect(cliOwner(), first)).mode === 'human');
+    const blocked = await pageSwitch(tab, first, 'human');
+    assert.match(blocked.error, /Not a managed tab/);
     await fixture.chrome.tabs.update(tab.id, { url: 'https://fixture.test/return' });
-    assert.equal((await view('resume',first)).status,200);
-  });
-  await context.test('Viewer renders actual RPC history, scrubs frames, switches sessions and gives back control', async () => {
-    const dom = new JSDOM(await (await fetch(base)).text(), { url: `${base}/#${viewer}`, runScripts: 'outside-only' });
-    try {
-      const win = dom.window, element = id => win.document.getElementById(id);
-      win.fetch = (path, options) => fetch(new URL(path,base),options);
-      win.URL.createObjectURL = () => 'blob:test-frame'; win.URL.revokeObjectURL = () => {};
-      win.eval(await (await fetch(`${base}/app.js`)).text());
-      await until(() => win.document.querySelector(`[data-id="${first}"]`));
-      win.document.querySelector(`[data-id="${first}"]`).click();
-      await until(() => element('name').textContent === 'First' && !element('picture').hidden && Number(element('scrub').max) > 0);
-      assert.equal(element('control-bar').dataset.mode, 'agent');
-      assert.equal(element('controller').textContent, 'Agent 正在操作');
-      assert.ok(element('logs').textContent.includes('snapshot'));
-      assert.ok(element('tree').textContent.includes('textbox'));
-      assert.equal(win.location.hash,'');
-      element('scrub').value = 0; element('scrub').dispatchEvent(new win.Event('input'));
-      assert.equal(element('mode').textContent,'录制回放');
-      element('play').click(); assert.equal(element('play').textContent,'暂停');
-      element('play').click(); assert.equal(element('play').textContent,'回放');
-      element('live').click(); assert.equal(element('mode').textContent,'实时观察');
-      element('control').click();
-      await until(() => element('control').textContent === '交还 Agent' && element('picture').hidden);
-      assert.equal(element('control-bar').dataset.mode, 'human');
-      assert.equal(element('controller').textContent, '你正在控制页面');
-      assert.match(element('control-hint').textContent, /画面采集已暂停/);
-      element('control').click();
-      await until(() => element('mode').textContent === '实时观察');
-      win.document.querySelector(`[data-id="${second}"]`).click();
-      await until(() => element('name').textContent === 'fixture.test');
-      win.fetch = async () => { throw new Error('Connection lost'); };
-      await until(() => element('controller').textContent === '连接已断开');
-      assert.equal(element('control-bar').dataset.mode, 'offline');
-      assert.equal(element('control').disabled, true);
-    } finally { dom.window.close(); }
+    const resumed = await pageSwitch(tab, first, 'human');
+    assert.equal(resumed.mode, 'agent');
+    await until(async () => (await inspect(cliOwner(), first)).mode === 'agent');
   });
   await context.test('a timed-out bridge command keeps the extension connected', async () => {
     const tab = [...fixture.tabs.values()][0];
@@ -527,12 +494,14 @@ test('local daemon, real extension code against Chrome API fixture, CLI, Viewer 
       fixture.chrome.tabs.sendMessage = send;
     }
   });
-  await context.test('restart retains recordings and reconciles live sessions without reclaiming human control', async () => {
+  await context.test('restart keeps session state and hands tabs back to the human', async () => {
     await cli('stop'); await delay(150); await cli('start');
     await until(async () => JSON.parse(await cli('status')).extension);
     assert.equal(JSON.parse(await cli('inspect', first)).mode, 'human');
-    assert.equal((await (await view('inspect', mcpSession)).json()).mode, 'closed');
-    await view('resume', second); await cli('close', second);
+    const secondTab = [...fixture.tabs.values()].find(item => item.url.endsWith('/second'));
+    assert.equal((await pageSwitch(secondTab, second, 'human')).mode, 'agent');
+    await until(async () => (await inspect(cliOwner(), second)).mode === 'agent');
+    await cli('close', second);
     assert.equal(JSON.parse(await cli('inspect', second)).mode, 'closed');
     assert.ok(readFileSync(join(home,'sessions',first,'state.json')).length);
   });

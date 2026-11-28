@@ -24,7 +24,7 @@ export function settings() {
   if (!existsSync(path)) {
     const temp = join(home, `.keys-${secret()}`);
     try {
-      writeFileSync(temp, JSON.stringify({ client: secret(), viewer: secret(), cli: secret() }), { flag: 'wx', mode: 0o600 });
+      writeFileSync(temp, JSON.stringify({ client: secret(), cli: secret() }), { flag: 'wx', mode: 0o600 });
       try { linkSync(temp, path); } catch (error) { if (error.code !== 'EEXIST') throw error; }
     } finally { rmSync(temp, { force: true }); }
   }

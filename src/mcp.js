@@ -5,34 +5,66 @@ import { client } from './client.js';
 import { onDemand } from './service.js';
 import { descriptions, inputs, newRoundSpec, roundNameSpec, schema, validateAction, validateSchema } from './actions.js';
 import { listSkills, runSkill } from './skills.js';
+import { maxSteps, runSteps } from './batch.js';
 import { secret } from './config.js';
 import { lifecyclePolicy } from './lifecycle.js';
 
 const session = { type: 'string', minLength: 36, maxLength: 36 };
 const inspectSections = {
-  type: 'array', minItems: 1, maxItems: 5, optional: true,
-  items: { type: 'string', enum: ['logs', 'ax', 'frames', 'console', 'errors'] }
+  type: 'array', minItems: 1, maxItems: 4, optional: true,
+  items: { type: 'string', enum: ['logs', 'ax', 'console', 'errors'] }
 };
 const tool = (name, description, properties) => ({
   name: `tab_ferre_${name}`, description, inputSchema: schema(properties)
 });
-const tools = [
+const runTool = {
+  name: 'tab_ferre_run',
+  description: 'Run up to 20 sequential actions in one session, stopping at the first failure and returning the partial results. Use it for fill/click/wait sequences; screenshot and pdf remain separate tools.',
+  inputSchema: schema({
+    session,
+    steps: {
+      type: 'array', minItems: 1, maxItems: maxSteps,
+      items: {
+        type: 'object', additionalProperties: false, required: ['action'],
+        properties: {
+          action: { type: 'string', minLength: 1, maxLength: 40 },
+          args: { type: 'object', additionalProperties: true }
+        }
+      }
+    },
+    snapshot: { type: 'boolean', optional: true }
+  })
+};
+const actionTools = Object.entries(inputs).map(([name, properties]) => tool(name, descriptions[name], { session, ...properties }));
+const allTools = [
   tool('open', 'Open a background tab for the current user request. A round is one user request: on the first open pass name = a short summary (24 characters or fewer) of the user\'s overall intent and new_round=true; every further open in the same request joins the same round and Chrome tab group automatically. Do not use a subtask name. When the request is fully handled, call tab_ferre_round_end once before your final response.', {
     url: inputs.navigate.url, name: roundNameSpec, new_round: { ...newRoundSpec, optional: true }
   }),
   tool('round_end', 'Finish the current round: close every agent-controlled tab opened for this user request and remove its Chrome tab group. Call this once when the user\'s request is fully handled, before your final response. Tabs the user has taken over are ungrouped and left open. Safe to call again.', {}),
   tool('list', 'List only the tabs and rounds owned by this MCP connection.', {}),
-  tool('inspect', 'Read session state, action history, last snapshot and recording index. Pass sections to omit heavy fields.', { session, sections: inspectSections }),
-  ...Object.entries(inputs).map(([name, properties]) => tool(name, descriptions[name], { session, ...properties })),
+  tool('inspect', 'Read session state, action history and the last snapshot. Pass sections to omit heavy fields.', { session, sections: inspectSections }),
+  runTool,
+  ...actionTools,
   tool('skills', 'List installed, versioned YAML skills.', {}),
   tool('run_skill', 'Run one installed name@version skill in your session.', {
     session, skill: { type: 'string', minLength: 1, maxLength: 100 }
   })
 ];
+// Core keeps the everyday navigation, observation, form and round tools. Niche surfaces
+// (pointer primitives, iframe frames, keep-live, emulation, dialogs, diagnostics, PDF) stay in `full`.
+const coreNames = new Set(['open','round_end','list','inspect','run','snapshot','read','get','is','wait','find','click','dblclick','fill','type','press','hover','focus','check','uncheck','select','scroll','scrollintoview','navigate','back','forward','reload','screenshot','handoff','close','skills','run_skill']
+  .map(name => `tab_ferre_${name}`));
+export function toolList(profile = 'full') {
+  return profile === 'core' ? allTools.filter(item => coreNames.has(item.name)) : allTools;
+}
 
-const instructions = `TabFerre manages background tabs in rounds. A round is one user request. On the first tab of each request, call tab_ferre_open with name set to a short summary of the user's overall intent and new_round=true; further opens in the same request join the same round automatically. When the request is fully handled, before your final response, call tab_ferre_round_end once to close the round's tabs and remove its Chrome group. Never use a subtask name as the round name, and do not call round_end between subtasks.`;
+const instructions = `TabFerre manages background tabs in rounds. A round is one user request. On the first tab of each request, call tab_ferre_open with name set to a short summary of the user's overall intent and new_round=true; further opens in the same request join the same round automatically. When the request is fully handled, before your final response, call tab_ferre_round_end once to close the round's tabs and remove its Chrome group. Never use a subtask name as the round name, and do not call round_end between subtasks. For a short sequence of actions, tab_ferre_run executes them in one call and stops at the first failure.`;
 
 export async function mcp() {
+  const profile = process.env.TAB_FERRE_MCP_PROFILE || 'full';
+  if (!['core', 'full'].includes(profile))
+    console.error(`tab-ferre: unknown TAB_FERRE_MCP_PROFILE "${profile}", using full`);
+  const tools = toolList(profile === 'core' ? 'core' : 'full');
   const server = new Server({ name: 'tab-ferre', version: '0.1.0' }, {
     capabilities: { tools: {} }, instructions
   });
@@ -67,9 +99,10 @@ export async function mcp() {
       const { session, ...args } = validateSchema(target.inputSchema, request.params.arguments || {});
       const action = target.name.slice('tab_ferre_'.length);
       if (Object.hasOwn(inputs, action)) validateAction(action, args);
-      const result = action === 'skills' ? listSkills() :
-        action === 'run_skill' ? await runSkill(invoke, session, args.skill) :
-          await invoke(action, session, args);
+      const result = action === 'run' ? await runSteps(invoke, session, args.steps, { snapshot: Boolean(args.snapshot) }) :
+        action === 'skills' ? listSkills() :
+          action === 'run_skill' ? await runSkill(invoke, session, args.skill) :
+            await invoke(action, session, args);
       if (action === 'screenshot') {
         const mimeType = (result.format || 'jpeg') === 'png' ? 'image/png' : 'image/jpeg';
         return { content: [{ type: 'image', mimeType, data: result.data }] };

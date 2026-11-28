@@ -18,7 +18,7 @@ function message(bus, msg, sender) {
 }
 export function chromeFixture({ origin = extensionOrigin, fetchResource, connect = true, configWriteDelay = 0, commandTimeouts } = {}) {
   const tabs = new Map(), captures = [], focus = [], sockets = [], intervals = new Set(), timers = new Set(), attached = new Set();
-  const commands = [], inputs = [], emulation = [], pdfs = [], groups = [], groupState = new Map();
+  const commands = [], inputs = [], emulation = [], pdfs = [], groups = [], groupState = new Map(), press = new Map();
   const runtime = { id: new URL(origin).hostname, onMessage: event(), getURL: path => `${origin}/${path}` };
   const local = {}, session = {};
   function storage(bag) {
@@ -100,7 +100,10 @@ export function chromeFixture({ origin = extensionOrigin, fetchResource, connect
         if (method === 'Page.captureScreenshot') {
           captures.push(tabId);
           const format = args?.format || 'jpeg';
-          return { data:format === 'png' ? 'iVBORw0KGgo=' : '/9j/2Q==' };
+          if (format === 'png') return { data:'iVBORw0KGgo=' };
+          // A real page produces a different JPEG each time; keep frames distinct so recording
+          // dedupe and replay timing behave as they do against Chrome.
+          return { data:Buffer.concat([Buffer.from([0xff,0xd8,0xff]),Buffer.from(String(captures.length))]).toString('base64') };
         }
         if (method === 'Page.printToPDF') {
           pdfs.push({ tabId, args });
@@ -137,6 +140,16 @@ export function chromeFixture({ origin = extensionOrigin, fetchResource, connect
         }
         if (method.startsWith('Input.')) {
           inputs.push({ tabId, method, args });
+          // Mirror Chrome closely enough for assertions: a press/release at the same point is
+          // a click, while a drag releases somewhere else and must not click the target.
+          const pressed = press.get(tabId);
+          if (method === 'Input.dispatchMouseEvent' && args.type === 'mousePressed')
+            press.set(tabId, { x:args.x, y:args.y, button:args.button });
+          if (method === 'Input.dispatchMouseEvent' && args.type === 'mouseReleased') {
+            if (pressed && pressed.button === args.button && pressed.x === args.x && pressed.y === args.y)
+              tab.dom?.window.document.elementFromPoint(args.x, args.y)?.click?.();
+            press.delete(tabId);
+          }
           return {};
         }
         if (method.startsWith('Emulation.') || method.startsWith('Network.')) {

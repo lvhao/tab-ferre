@@ -4,12 +4,18 @@ Audit date: **2026-11-27**
 
 This compares TabFerre `0.1.0` at commit `b02db0480efdf283f0fdbd3360da623a3a7e07f8` with the current npm baseline, `agent-browser 0.45.0`. The locally installed `0.27.3` is retained only as a provenance note. It covers command and API surface, not browser-engine quality or unexercised site-specific behavior.
 
+> **Post-audit change:** the Viewer and the automatic JPEG frame replay were
+> removed from the product. Action logs, AX snapshots and explicit screenshots
+> remain; rows below that mention Viewer or replay are historical.
+>
 > **Implementation status (2026-11-27):** the core gaps identified in this
 > audit are implemented in the current working tree: waits including
 > `networkidle`, background keep-live, read/get/is/find, frame-scoped refs,
 > keyboard and pointer interaction, managed new-tab sessions, full/annotated
 > PNG/JPEG screenshots, PDF, emulation, dialogs, console/errors and the
-> corresponding CLI/MCP tools. The matrix below records the pre-implementation
+> corresponding CLI/MCP tools. A later efficiency pass adds batched
+> `run` steps, snapshot `since` deltas and a smaller `core` MCP profile.
+> The matrix below records the pre-implementation
 > baseline. Deliberate boundaries such as arbitrary JS/CDP, cookies/storage,
 > network interception/HAR, file transfer and external-origin navigation
 > remain unchanged.
@@ -58,10 +64,10 @@ Status values:
 
 ## API differences that are not simply missing features
 
-- `agent-browser --session` names an isolated browser context with its own tabs and storage. A TabFerre session is a managed **tab** with a fixed origin, owner identity, control mode, action log, and recording. (`AB-SESSION:20-52`; `T-DAEMON:51-58`; `T-README:142-144`)
+- `agent-browser --session` names an isolated browser context with its own tabs and storage. A TabFerre session is a managed **tab** with a fixed origin, owner identity, control mode, and action log. (`AB-SESSION:20-52`; `T-DAEMON:51-58`; `T-README:142-144`)
 - `agent-browser` commands normally act on an implicit current session/tab. TabFerre requires an explicit session ID for every tab action and filters list/inspect/control by owner. (`AB-CMD:332-371`; `T-MCP:20-26`; `T-DAEMON:43-45,72-84`)
 - MCP surfaces follow the same split. agent-browser's default `core` profile includes waits, reads, eval, tab basics, and profile discovery, with optional network/state/debug/tabs/React/mobile/all profiles. TabFerre MCP mirrors only its own narrow action set and has no MCP wait, read, eval, tab-management, state, mobile, or debug profile. (`AB-CMD:539-587`; `T-MCP:20-39`)
-- TabFerre adds a first-class human-control protocol: handoff, viewer take/reveal, and user return. Agent-browser exposes headed/manual login workflows but does not define the same managed ownership transfer. (`T-MANAGED:55-72,168-192,224-231`; `T-README:84-89`)
+- TabFerre adds a first-class human-control protocol: handoff, page-dock takeover, and user return. Agent-browser exposes headed/manual login workflows but does not define the same managed ownership transfer. (`T-MANAGED:55-72,168-192,224-231`; `T-README:84-89`)
 - agent-browser's CDP/BiDi connection and MCP server are capabilities. TabFerre uses CDP internally for native AX and fixed element functions, but intentionally does not expose CDP URLs or arbitrary commands. (`AB-CMD:35-40,539-587,593-633`; `T-NATIVE:7-9,109-137`)
 
 ## Other agent-browser-only orchestration

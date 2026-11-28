@@ -34,7 +34,7 @@ const server = createServer((req, res) => {
   };
   if (req.method === 'POST' && path === `${gate}/login` && req.headers.origin === site) {
     res.setHeader('Set-Cookie', `tab-ferre_check=${stamp}; Path=${gate}/; HttpOnly; SameSite=Lax; Max-Age=600`);
-    return html(`<h1>测试登录已建立</h1><p>现在切回终端或编辑器。等待终端提示后再打开 Viewer，不要切换 Chrome 标签。</p><script>
+    return html(`<h1>测试登录已建立</h1><p>现在切回终端或编辑器。看到终端提示后再回到这里。不要提前切换 Chrome 标签。</p><script>
       const key='tab-ferre.check.${nonce}'; localStorage.setItem(key,'${storageMark}');
       let sequence=0,gains=0,finished=false;
       const timer=setInterval(report,1000);
@@ -100,22 +100,18 @@ async function check() {
   assert.ok((await first('snapshot',id)).nodes.some(node => node.name === '验收完成'));
   const shot = await first('screenshot',id);
   assert.ok(shot.data.length > 100 && Buffer.from(shot.data,'base64').readUInt16BE() === 0xffd8);
-  for (const [call, ownedId] of owned) await eventually(async () => (await call('inspect',ownedId)).frames.length >= 2, '独立录屏');
   const lastHeartbeat = ordinary.sequence;
   await eventually(() => ordinary.sequence > lastHeartbeat, '等待普通页面回报最终焦点状态', 90);
   assert.ok(!ordinary.focused && ordinary.gains === initialGains, '后台操作期间普通 Chrome 页面重新获得了输入焦点');
   for (const seen of visibility.values()) assert.ok(seen.includes('hidden') && !seen.includes('visible'), '后台阶段标签曾可见或没有可见性证据');
   sampling = false;
-  pass('跨会话访问被拒绝；检索、截图和独立录屏期间两个沙箱标签保持隐藏，普通页面未重新获得输入焦点');
-  console.log('现在打开 Viewer，在「验收 first」点击「人工接管」。保持接管，等待下一条提示。');
-  await eventually(async () => (await first('inspect',id)).mode === 'human', '等待 Viewer 接管', 180);
+  pass('跨会话访问被拒绝；检索和截图期间两个沙箱标签保持隐藏，普通页面未重新获得输入焦点');
+  console.log('在 Chrome 标签栏展开「✨️ 验收 first」分组，切到 first 标签，点击页面右下角的「人工接管」。保持接管，等待下一条提示。');
+  await eventually(async () => (await first('inspect',id)).mode === 'human', '等待页面接管', 180);
   await assert.rejects(first('click',id,{ ref:snap.nodes.find(node => node.role === 'button').ref }), /not under agent control/);
-  const count = (await first('inspect',id)).frameCount;
-  await wait(2000);
-  assert.equal((await first('inspect',id)).frameCount, count);
   await other('snapshot',second);
-  pass('接管期间原 Agent 不可写、该标签停录，另一标签仍可用');
-  console.log('点击页面边缘浮动入口中的「交还 Agent」，随后在 Viewer 试播已录帧。');
+  pass('接管期间原 Agent 不可写，另一标签仍可用');
+  console.log('点击页面边缘浮动入口中的「交还 Agent」。');
   await eventually(async () => (await first('inspect',id)).mode === 'agent', '等待页面交还', 180);
   assert.ok((await first('snapshot',id)).nodes.length);
   pass('页面交还后 Agent 可继续查询');

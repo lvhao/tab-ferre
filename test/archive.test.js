@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 
-test('an unreadable session record is quarantined instead of blocking daemon start', async () => {
+test('an unreadable session record is quarantined and volatile views stay out of state.json', async () => {
   const home = mkdtempSync(join(tmpdir(), 'tab-ferre-archive-'));
   process.env.TAB_FERRE_HOME = home;
   const sessions = join(home, 'sessions');
@@ -13,7 +13,7 @@ test('an unreadable session record is quarantined instead of blocking daemon sta
   mkdirSync(join(sessions, good), { recursive: true });
   mkdirSync(join(sessions, bad), { recursive: true });
   writeFileSync(join(sessions, good, 'state.json'),
-    JSON.stringify({ id: good, mode: 'closed', created: 1, frames: [], logs: [] }));
+    JSON.stringify({ id: good, mode: 'closed', created: 1, logs: [] }));
   writeFileSync(join(sessions, bad, 'state.json'), '{not json');
   try {
     const { Archive } = await import('../src/archive.js');
@@ -22,7 +22,7 @@ test('an unreadable session record is quarantined instead of blocking daemon sta
     assert.equal(existsSync(join(sessions, bad, 'state.corrupt.json')), true);
 
     const live = {
-      id: randomUUID(), mode: 'agent', created: 2, lastUsed: 2, frames: [], logs: [],
+      id: randomUUID(), mode: 'agent', created: 2, lastUsed: 2, logs: [],
       ax: { nodes: [{ role: 'button' }] }, axAt: 2, console: [{ text: 'log' }], errors: [{ text: 'error' }], settings: {}
     };
     archive.save(live);

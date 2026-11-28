@@ -129,7 +129,7 @@ function runtimeSource(directory) {
     writeFileSync(join(directory, path), body);
   };
   write('package.json', JSON.stringify({ version: '1.2.3', dependencies: { ws: '^8.0.0' } }));
-  for (const name of ['bin/tab-ferre.js', 'src/config.js', 'extension/manifest.json', 'viewer/index.html',
+  for (const name of ['bin/tab-ferre.js', 'src/config.js', 'extension/manifest.json',
     'scripts/start.js', 'skills/demo/SKILL.md', 'README.md', 'CONTEXT.md']) write(name);
   write('node_modules/ws/package.json', '{"name":"ws"}');
   write('node_modules/jsdom/package.json', '{"name":"jsdom"}');

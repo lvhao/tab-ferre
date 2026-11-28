@@ -6,7 +6,7 @@ export function cdpFixture(win) {
   let sequence = 100, contextSequence = 7, active;
   const state = {
     calls, tree: undefined, hit: undefined, contexts, contextWindows, trees, owners, frames,
-    nativeInput: false, mouseEvents: []
+    nativeInput: false, nativeKeys: false, mouseEvents: [], keyEvents: []
   };
   state.pauseAction = action => {
     let release, announce, paused = false;
@@ -179,6 +179,16 @@ export function cdpFixture(win) {
     if (method === 'Input.dispatchMouseEvent') {
       if (!state.nativeInput) throw new Error('Unexpected CDP command: Input.dispatchMouseEvent');
       state.mouseEvents.push(args);
+      return {};
+    }
+    if (method === 'Input.dispatchKeyEvent') {
+      if (!state.nativeKeys) throw new Error('Unexpected CDP command: Input.dispatchKeyEvent');
+      state.keyEvents.push(args);
+      return {};
+    }
+    if (method === 'Input.insertText') {
+      if (!state.nativeKeys) throw new Error('Unexpected CDP command: Input.insertText');
+      state.keyEvents.push(args);
       return {};
     }
     throw new Error(`Unexpected CDP command: ${method}`);

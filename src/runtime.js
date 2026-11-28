@@ -6,9 +6,9 @@ import { home, root } from './config.js';
 
 export const runtimeDir = join(home, 'runtime');
 const runtimeScript = join(runtimeDir, 'bin', 'tab-ferre.js');
-const packaged = ['bin', 'src', 'extension', 'viewer', 'scripts', 'skills', 'README.md', 'CONTEXT.md', 'package.json'];
+const packaged = ['bin', 'src', 'extension', 'scripts', 'skills', 'README.md', 'CONTEXT.md', 'package.json'];
 // Only what actually runs the daemon: editing docs must not restart it.
-const hashed = ['bin', 'src', 'extension', 'viewer', 'scripts', 'skills', 'package.json', 'package-lock.json'];
+const hashed = ['bin', 'src', 'extension', 'scripts', 'skills', 'package.json', 'package-lock.json'];
 
 export const runtimeInstalled = () => existsSync(runtimeScript);
 

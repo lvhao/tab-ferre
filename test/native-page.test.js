@@ -4,8 +4,8 @@ import { JSDOM } from 'jsdom';
 import { NativePage } from '../extension/native-page.js';
 import { cdpFixture } from './cdp-fixture.js';
 
-function fixture(context, html = '<button>Read</button><label>Query<input></label>') {
-  const dom = new JSDOM(`<title>Fixture</title><main>${html}</main>`, { url:'https://fixture.test', runScripts:'outside-only' });
+function fixture(context, html = '<button>Read</button><label>Query<input></label>', origin = 'https://fixture.test') {
+  const dom = new JSDOM(`<title>Fixture</title><main>${html}</main>`, { url:origin, runScripts:'outside-only' });
   context.after(() => dom.window.close());
   const cdp = cdpFixture(dom.window), state = { document:'document-1' };
   const verify = async identity => {
@@ -317,6 +317,30 @@ test('pageInfo and fixed inspection return rendered text and non-secret element 
   assert.equal((await f.page.inspect(f.identity(),{ ref:button.ref,kind:'enabled' })).value,false);
 });
 
+test('pageInfo prefers the browser innerText path when the DOM provides it', async context => {
+  const f = fixture(context,'<p>Rendered text</p>');
+  Object.defineProperty(f.win.HTMLElement.prototype,'innerText',{ configurable:true,get(){ return 'Browser text'; } });
+  const info = await f.page.pageInfo(f.identity());
+  assert.equal(info.text,'Browser text');
+});
+
+test('find filters cached role and name before validating refs against the browser', async context => {
+  const f = fixture(context,Array.from({ length:24 },(_,index) => `<button>Button ${index}</button>`).join('') +
+    '<button>Target</button>');
+  await f.page.snapshot(f.identity());
+  f.cdp.calls.length = 0;
+  const found = await f.page.find(f.identity(),{ role:'button',name:'Target',exact:true });
+  assert.equal(found.count,1);
+  assert.equal(f.cdp.calls.filter(call => call.method === 'Accessibility.getPartialAXTree').length,1);
+});
+
+test('a find miss still reports stale refs instead of looking like an empty page', async context => {
+  const f = fixture(context,'<button>Read</button>');
+  await f.page.snapshot(f.identity());
+  f.win.document.querySelector('button').textContent = 'Changed';
+  await assert.rejects(f.page.find(f.identity(),{ role:'button',name:'Missing' }),/Stale/);
+});
+
 test('find and count resolve fixed semantic locators against current refs', async context => {
   const f = fixture(context,`<button aria-label="Save record">Save</button>
     <label>Email<input placeholder="you@example.test"></label>
@@ -381,13 +405,13 @@ test('fixed actions support type, double click, hover, focus, check, multi-selec
   target.addEventListener('dragover',() => dragEvents.push('over'));
   target.addEventListener('drop',() => dragEvents.push('drop'));
   source.addEventListener('dragend',() => dragEvents.push('end'));
-  await f.page.act(f.identity(),'drag',{ ref:byName('Source').ref,targetRef:byName('Target').ref });
+  await f.page.act(f.identity(),'drag',{ source:byName('Source').ref,target:byName('Target').ref });
   assert.deepEqual(dragEvents,['start','over','drop','end']);
   f.cdp.nativeInput = true;
   assert.equal((await f.page.act(f.identity(),'hover',{ ref:byName('Hover').ref })).native,true);
   assert.equal((await f.page.act(f.identity(),'dblclick',{ ref:byName('Double').ref })).native,true);
   assert.equal((await f.page.act(f.identity(),'click',{ ref:byName('Double').ref,button:'right',modifiers:'Shift' })).native,true);
-  assert.equal((await f.page.act(f.identity(),'drag',{ ref:byName('Source').ref,targetRef:byName('Target').ref })).native,true);
+  assert.equal((await f.page.act(f.identity(),'drag',{ source:byName('Source').ref,target:byName('Target').ref })).native,true);
   assert.equal(hovered,1);
   assert.equal(clicks,2);
   assert.ok(f.cdp.mouseEvents.some(event => event.type === 'mousePressed' && event.clickCount === 2));
@@ -423,4 +447,92 @@ test('bounded waits cover ref state, text, URL, readiness and locator presence',
   readyState = 'complete';
   await f.page.waitForLoad(f.identity(),{ state:'load',timeoutMs:100,pollMs:10 });
   await assert.rejects(f.page.waitForLoad(f.identity(),{ state:'networkidle' }),/Unknown load state/);
+});
+
+test('challenge pages stop the agent with CHALLENGE instead of returning data', async context => {
+  const widget = fixture(context, '<div class="captcha-panel">verify</div><button>Read</button>');
+  await assert.rejects(widget.page.snapshot(widget.identity()), error => error.code === 'CHALLENGE');
+  await assert.rejects(widget.page.read(widget.identity()), error => error.code === 'CHALLENGE');
+
+  const titled = fixture(context);
+  titled.win.document.title = '安全验证';
+  await assert.rejects(titled.page.status(titled.identity()), error => error.code === 'CHALLENGE');
+
+  const wording = fixture(context, '<p>请按住滑块，拖动到最右边</p>');
+  await assert.rejects(wording.page.read(wording.identity()), error => error.code === 'CHALLENGE');
+  // Snapshot does not scan body text, so a page without URL, title or widget signals still works.
+  assert.ok((await wording.page.snapshot(wording.identity())).nodes.length > 0);
+});
+
+test('a plain click prefers native pointer input and falls back to the DOM click', async context => {
+  const f = fixture(context);
+  const snap = await f.page.snapshot(f.identity());
+  const button = find(snap,'button');
+  let clicks = 0;
+  f.win.document.querySelector('button').onclick = () => clicks++;
+  f.cdp.nativeInput = true;
+  const native = await f.page.act(f.identity(),'click',{ ref:button.ref });
+  assert.equal(native.native,true);
+  assert.equal(clicks,0);
+  assert.ok(f.cdp.mouseEvents.some(event => event.type === 'mouseMoved'));
+  assert.ok(f.cdp.mouseEvents.some(event => event.type === 'mousePressed' && event.clickCount === 1));
+  f.cdp.nativeInput = false;
+  const fallback = await f.page.act(f.identity(),'click',{ ref:button.ref });
+  assert.equal(fallback.ok,true);
+  assert.equal(clicks,1);
+});
+
+test('a stalled pointer dispatch falls back to the DOM click instead of wedging the action', async context => {
+  const f = fixture(context);
+  let clicks = 0;
+  f.win.document.querySelector('button').onclick = () => clicks++;
+  const send = f.cdp.send;
+  const page = new NativePage((method, args) =>
+    method === 'Input.dispatchMouseEvent' ? new Promise(() => {}) : send(method, args),
+  f.verify, 'https://fixture.test', { inputMs:20 });
+  const button = find(await page.snapshot(f.identity()),'button');
+  const result = await page.act(f.identity(),'click',{ ref:button.ref });
+  assert.equal(result.ok,true);
+  assert.equal(result.native,undefined);
+  assert.equal(clicks,1);
+});
+
+test('type falls back to the value setter when native key input is unavailable', async context => {
+  const f = fixture(context, '<label>Query<input></label>');
+  const snap = await f.page.snapshot(f.identity());
+  const input = find(snap,'textbox');
+  await f.page.act(f.identity(),'type',{ ref:input.ref, text:' more' });
+  assert.equal(f.win.document.querySelector('input').value,' more');
+  await f.page.act(f.identity(),'type',{ ref:input.ref, text:' text', humanize:false });
+  assert.equal(f.win.document.querySelector('input').value,' more text');
+});
+
+test('high-risk origins use a curved pointer path, a random landing point and per-key fill', async context => {
+  const f = fixture(context, '<label>Query<input></label><button>Send</button>', 'https://www.zhipin.com');
+  const snap = await f.page.snapshot(f.identity());
+  const button = find(snap,'button');
+  f.cdp.nativeInput = true;
+  const click = await f.page.act(f.identity(),'click',{ ref:button.ref });
+  assert.equal(click.humanized,true);
+  const moves = f.cdp.mouseEvents.filter(event => event.type === 'mouseMoved');
+  assert.ok(moves.length >= 5, `expected a path, got ${moves.length} moves`);
+  // The pointer starts away from the element instead of teleporting onto it.
+  assert.ok(moves.some(event => event.x < 100 || event.x > 200 || event.y < 100 || event.y > 130));
+  const press = f.cdp.mouseEvents.find(event => event.type === 'mousePressed');
+  const release = f.cdp.mouseEvents.find(event => event.type === 'mouseReleased');
+  // The landing point stays inside the element rather than at a fixed center.
+  assert.ok(press.x >= 100 && press.x <= 200 && press.y >= 100 && press.y <= 130);
+  assert.deepEqual({ x:press.x, y:press.y }, { x:release.x, y:release.y });
+
+  f.cdp.nativeKeys = true;
+  const filled = await f.page.act(f.identity(),'fill',{ ref:find(snap,'textbox').ref, text:'hello' });
+  assert.equal(filled.humanized,true);
+  assert.equal(f.win.document.querySelector('input').value,'hello');
+  assert.equal(f.cdp.keyEvents.filter(event => event.type === 'keyDown').length, 5);
+
+  // An explicit opt-out still gets the direct pointer path.
+  f.cdp.mouseEvents.length = 0;
+  const plain = await f.page.act(f.identity(),'click',{ ref:button.ref, humanize:false });
+  assert.equal(plain.humanized, undefined);
+  assert.equal(f.cdp.mouseEvents.filter(event => event.type === 'mouseMoved').length, 1);
 });
