@@ -1,4 +1,23 @@
 import { ManagedTabs } from './managed-tabs.js';
+import { codes, codeFor } from './errors.js';
+
+// The WebSocket frame cap is 4 MB. Check the encoded result first so an oversized screenshot
+// or PDF fails as a normal action error instead of silently dropping the whole bridge.
+const maxResultBytes = 3_800_000;
+const encoder = new TextEncoder();
+export function frameResult(id, value, limit = maxResultBytes) {
+  const text = JSON.stringify({ type: 'result', id, value });
+  if (encoder.encode(text).byteLength > limit) {
+    return JSON.stringify({
+      type: 'result', id, code: codes.RESULT_TOO_LARGE,
+      error: 'Result too large; use a viewport screenshot, JPEG, or lower quality'
+    });
+  }
+  return text;
+}
+function sendResult(peer, id, value) {
+  peer.send(frameResult(id, value));
+}
 
 export function connectExtension(chrome, {
   WebSocket = globalThis.WebSocket, fetch = globalThis.fetch, timers = globalThis, commandTimeouts
@@ -88,9 +107,10 @@ export function connectExtension(chrome, {
         if (msg.type !== 'command') return;
         try {
           const value = await tabs.execute(msg.session, msg.action, msg.args);
-          if (peer.readyState === WebSocket.OPEN) peer.send(JSON.stringify({ type: 'result', id: msg.id, value }));
+          if (peer.readyState === WebSocket.OPEN) sendResult(peer, msg.id, value);
         } catch (error) {
-          if (peer.readyState === WebSocket.OPEN) peer.send(JSON.stringify({ type: 'result', id: msg.id, error: error.message }));
+          if (peer.readyState === WebSocket.OPEN)
+            peer.send(JSON.stringify({ type: 'result', id: msg.id, error: error.message, code: codeFor(error) }));
         }
       };
       peer.onclose = event => {
@@ -119,7 +139,7 @@ export function connectExtension(chrome, {
       }
       return tabs.switchControl(message, sender);
     };
-    process().then(respond, error => respond({ error: error.message }));
+    process().then(respond, error => respond({ error: error.message, code: codeFor(error) }));
     return true;
   });
   chrome.alarms.onAlarm.addListener(alarm => { if (alarm.name === 'connect') connect(); });

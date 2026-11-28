@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -45,6 +45,8 @@ export function plist({
     '  <key>RunAtLoad</key><true/>',
     '  <key>KeepAlive</key><true/>',
     '  <key>ThrottleInterval</key><integer>10</integer>',
+    // launchd sends SIGKILL after ExitTimeOut; keep it above TAB_FERRE_DRAIN_MS so an update drains.
+    '  <key>ExitTimeOut</key><integer>45</integer>',
     '  <key>ProcessType</key><string>Background</string>',
     '  <key>StandardOutPath</key>',
     `  <string>${escape(log)}</string>`,
@@ -94,6 +96,8 @@ export function createLauncher({
     supported,
     file,
     installed: () => supported && existsSync(file),
+    // Whether the file on disk already describes this environment; npm start skips the rewrite otherwise.
+    matches: () => supported && existsSync(file) && readFileSync(file, 'utf8') === render(),
     async install() {
       if (!supported) throw new Error('Resident service is only supported on macOS');
       mkdirSync(dirname(file), { recursive: true });

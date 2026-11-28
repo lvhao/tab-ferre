@@ -1,8 +1,9 @@
 import { NativePage } from './native-page.js';
+import { codes, TabError, codeFor } from './errors.js';
 
 const sleep = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds));
 const text = value => String(value ?? '').replace(/\s+/g, ' ').trim().slice(0, 2_000);
-const elementActions = new Set(['click','tap','dblclick','type','hover','focus','check','uncheck','drag','scrollintoview','fill','select']);
+export const elementActions = new Set(['click','tap','dblclick','type','hover','focus','check','uncheck','drag','scrollintoview','fill','select']);
 const commandTimeouts = { normal:10_000, heavy:18_000, wait:14_000, observe:8_000 };
 const heavyCommands = new Set(['open','snapshot','screenshot','pdf']);
 const limitFor = (action, timeouts) => action === 'wait' ? timeouts.wait
@@ -33,7 +34,7 @@ function keyData(input) {
   const known = keyNames[name] || (/^[a-zA-Z0-9]$/.test(name) ? {
     key:name, code:/[a-z]/i.test(name) ? `Key${name.toUpperCase()}` : `Digit${name}`, keyCode:name.toUpperCase().charCodeAt(0)
   } : null);
-  if (!known) throw new Error(`Unsupported key: ${name}`);
+  if (!known) throw new TabError(codes.UNSUPPORTED_KEY, `Unsupported key: ${name}`);
   return { ...known, modifiers };
 }
 function mouseButton(button = 'left') {
@@ -150,16 +151,20 @@ export class ManagedTabs {
   }
   async execute(id, action, args = {}) {
     await this.#ready;
-    return this.#serial(id, () => {
-      if (!this.#connection.connected()) throw new Error('Daemon is offline');
-      return this.#deadline(this.#run(id, action, args), action);
+    return this.#serial(id, async () => {
+      if (!this.#connection.connected()) throw new TabError(codes.DAEMON_OFFLINE, 'Daemon is offline');
+      try { return await this.#deadline(this.#run(id, action, args), action); }
+      catch (error) {
+        if (typeof error?.code === 'string' && error.code) throw error;
+        throw new TabError(codeFor(error), error?.message ?? String(error), error);
+      }
     });
   }
   #deadline(work, action) {
     const milliseconds = limitFor(action, this.#timeouts);
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
-        reject(new Error(`${action} timed out inside the extension; the tab may be unresponsive`));
+        reject(new TabError(codes.COMMAND_TIMEOUT, `${action} timed out inside the extension; the tab may be unresponsive`));
       }, milliseconds);
       timer?.unref?.();
       work.then(
@@ -238,15 +243,15 @@ export class ManagedTabs {
   async #allowed(origin) {
     const { config } = await this.#chrome.storage.local.get('config');
     const url = new URL(origin);
-    if (origin === `http://127.0.0.1:${config?.port}`) throw new Error('The Viewer cannot be a sandbox tab');
+    if (origin === `http://127.0.0.1:${config?.port}`) throw new TabError(codes.INVALID_REQUEST, 'The Viewer cannot be a sandbox tab');
     if (!await this.#chrome.permissions.contains({ origins: [`${url.protocol}//${url.hostname}/*`] }))
-      throw new Error('请在 Chrome 的扩展详情中将「网站访问权限」设为「在所有网站上」，然后重试。');
+      throw new TabError(codes.PERMISSION_REQUIRED, '请在 Chrome 的扩展详情中将「网站访问权限」设为「在所有网站上」，然后重试。');
   }
   async #scope(entry) {
     await this.#allowed(entry.origin);
     const tab = await this.#chrome.tabs.get(entry.tab);
-    if (tab.pendingUrl || !tab.url || tab.url === 'about:blank') throw new Error('Document loading; request a fresh snapshot');
-    if (new URL(tab.url).origin !== entry.origin) throw new Error('Tab left its session origin; human intervention required');
+    if (tab.pendingUrl || !tab.url || tab.url === 'about:blank') throw new TabError(codes.DOCUMENT_LOADING, 'Document loading; request a fresh snapshot');
+    if (new URL(tab.url).origin !== entry.origin) throw new TabError(codes.ORIGIN_MISMATCH, 'Tab left its session origin; human intervention required');
     return tab;
   }
   async #message(entry, action, args = {}) {
@@ -328,12 +333,12 @@ export class ManagedTabs {
   async #verify(entry, identity) {
     await this.#scope(entry);
     const current = await this.#message(entry, 'document');
-    if (current.document !== identity.document) throw new Error('Document changed; take a fresh snapshot');
+    if (current.document !== identity.document) throw new TabError(codes.DOCUMENT_CHANGED, 'Document changed; take a fresh snapshot');
   }
   async #withoutControls(entry, identity, work) {
     const hidden = await this.#message(entry, 'capture-start');
     try {
-      if (hidden.document !== identity.document) throw new Error('Document changed before observation');
+      if (hidden.document !== identity.document) throw new TabError(codes.DOCUMENT_CHANGED, 'Document changed before observation');
       return await work();
     } finally {
       await this.#message(entry, 'capture-end', { capture: hidden.capture }).catch(() => {});
@@ -369,15 +374,25 @@ export class ManagedTabs {
   }
   async #open(id, args) {
     const chrome = this.#chrome, target = new URL(args.url);
-    if (!['http:', 'https:'].includes(target.protocol) || target.username || target.password) throw new Error('HTTP(S) URL required');
+    if (!['http:', 'https:'].includes(target.protocol) || target.username || target.password) throw new TabError(codes.INVALID_REQUEST, 'HTTP(S) URL required');
     await this.#allowed(target.origin);
-    if (this.#sessions.has(id)) throw new Error('Duplicate session');
+    if (this.#sessions.has(id)) throw new TabError(codes.CONFLICT, 'Duplicate session');
     const groupKey = typeof args.group === 'string' ? args.group : '';
-    const groupTitle = typeof args.title === 'string' && args.title ? args.title : 'TabFerre 👉';
-    const window = await chrome.windows.getLastFocused({ windowTypes: ['normal'] });
-    if (window.incognito) throw new Error('Use a regular Chrome window');
+    const named = typeof args.title === 'string' && args.title ? args.title : 'TabFerre 👉';
+    const groupTitle = /^✨/.test(named) ? named : `✨️ ${named}`;
+    const keepLive = Boolean(args.keepLive);
+    let referrer = typeof args.referrer === 'string' && args.referrer ? args.referrer : '';
+    if (referrer) {
+      try { if (new URL(referrer).origin !== target.origin) referrer = ''; }
+      catch { referrer = ''; }
+    }
+    let window;
+    if (Number.isInteger(args.window) && args.window >= 0)
+      window = await chrome.windows.get(args.window, { windowTypes: ['normal'] }).catch(() => null);
+    if (!window) window = await chrome.windows.getLastFocused({ windowTypes: ['normal'] });
+    if (window.incognito) throw new TabError(codes.INVALID_REQUEST, 'Use a regular Chrome window');
     const tab = await chrome.tabs.create({ windowId: window.id, url: 'about:blank', active: false });
-    const entry = { id, tab: tab.id, origin: target.origin, mode: 'agent', groupKey, keepLive:false, dialog:null,
+    const entry = { id, tab: tab.id, origin: target.origin, mode: 'agent', groupKey, keepLive, dialog:null,
       console:[], errors:[], settings:{} };
     try {
       await this.#serial(`group:${window.id}`, async () => {
@@ -387,13 +402,32 @@ export class ManagedTabs {
           return member?.groupId === item.group ? member : null;
         }));
         const peer = members.find(member => member?.windowId === window.id && member.groupId >= 0);
+        // Adding a tab can expand a collapsed group. Remember the user's state and restore it,
+        // while leaving an intentionally expanded group expanded.
+        const peerGroup = peer ? await chrome.tabGroups.get(peer.groupId).catch(() => null) : null;
         entry.group = await chrome.tabs.group(peer ? { tabIds: [tab.id], groupId: peer.groupId } : { tabIds: [tab.id], createProperties: { windowId: window.id } });
-        if (!peer) await chrome.tabGroups.update(entry.group, { title: groupTitle, color: 'green' });
+        // New rounds start collapsed: opening a tab must not push the user's tab strip open.
+        // Expanding is reserved for an explicit reveal or human takeover.
+        if (!peer) await chrome.tabGroups.update(entry.group, { title: groupTitle, color: 'green', collapsed: true });
+        else if (peerGroup?.collapsed) await chrome.tabGroups.update(entry.group, { collapsed: true }).catch(() => {});
         this.#sessions.set(id, entry);
       });
       await this.#save();
-      await chrome.tabs.update(tab.id, { url: target.href, active: false });
-      return { mode: 'agent' };
+      // A child opened from an existing page carries that page as its referrer and can inherit
+      // keep-live. Both need the debugger before the first navigation, so navigate through CDP.
+      let navigated = false;
+      if (keepLive || referrer) {
+        await this.#page(entry).catch(() => {});
+        if (referrer) {
+          try {
+            await this.#send(entry, 'Page.navigate', { url: target.href, referrer });
+            navigated = true;
+          } catch {}
+        }
+      }
+      if (!navigated) await chrome.tabs.update(tab.id, { url: target.href, active: false });
+      return { mode: 'agent', windowId: window.id, groupId: entry.group,
+        keepLive: Boolean(entry.keepLive && entry.attached) };
     } catch (error) {
       this.#forget(entry);
       await this.#save();
@@ -417,7 +451,7 @@ export class ManagedTabs {
     const targetIndex = action === 'back' ? index - 1 : index + 1;
     const target = entries[targetIndex];
     if (!target) throw new Error(`No ${action} history entry`);
-    if (new URL(target.url).origin !== entry.origin) throw new Error(`Navigation ${action} would leave the session origin`);
+    if (new URL(target.url).origin !== entry.origin) throw new TabError(codes.ORIGIN_MISMATCH, `Navigation ${action} would leave the session origin`);
     await this.#send(entry, 'Page.navigateToHistoryEntry', { entryId:target.id });
     return { ok:true, url:target.url };
   }
@@ -466,7 +500,7 @@ export class ManagedTabs {
       } catch (error) { lastError = error; }
       await sleep(100);
     }
-    throw new Error(`Wait for ${condition} timed out${lastError ? `: ${lastError.message}` : ''}`);
+    throw new TabError(codes.WAIT_TIMEOUT, `Wait for ${condition} timed out${lastError ? `: ${lastError.message}` : ''}`);
   }
   async #find(entry, identity, args) {
     const page = await this.#page(entry);
@@ -476,7 +510,7 @@ export class ManagedTabs {
       ...(args.exact ? { exact:true } : {})
     };
     const result = await page.find(identity, locator);
-    if (result.count !== 1) throw new Error(`Expected one ${args.by} match; found ${result.count}`);
+    if (result.count !== 1) throw new TabError(codes.LOCATOR_NOT_UNIQUE, `Expected one ${args.by} match; found ${result.count}`);
     const node = result.matches[0];
     const action = args.action || 'click';
     if (action === 'text') return page.get(identity, { kind:'text', ref:node.ref });
@@ -648,11 +682,20 @@ export class ManagedTabs {
   async #run(id, action, args) {
     if (action === 'open') return this.#open(id, args);
     const entry = this.#sessions.get(id);
-    if (!entry) throw new Error('No such managed tab');
+    if (!entry) throw new TabError(codes.NO_SUCH_TAB, 'No such managed tab');
     if (action === 'take' || action === 'handoff') return this.#setMode(entry, 'human', action === 'take');
     if (action === 'resume') return this.#setMode(entry, 'agent');
+    if (action === 'ungroup') {
+      // Ending a round removes its Chrome group without closing pages the human has taken over.
+      const tab = await this.#chrome.tabs.get(entry.tab).catch(() => null);
+      if (tab && tab.groupId >= 0) await this.#chrome.tabs.ungroup([entry.tab]);
+      entry.group = -1;
+      entry.groupKey = '';
+      await this.#save();
+      return { mode: entry.mode, ungrouped: true };
+    }
     if (action === 'reveal' && entry.mode === 'human') { await this.#reveal(entry); return { mode: 'human' }; }
-    if (entry.mode !== 'agent') throw new Error('Human has control');
+    if (entry.mode !== 'agent') throw new TabError(codes.HUMAN_CONTROL, 'Human has control');
     if (action === 'close') {
       await this.#chrome.tabs.remove(entry.tab);
       this.#forget(entry);
@@ -676,7 +719,7 @@ export class ManagedTabs {
     if (action === 'errors') return this.#events(entry, 'errors', Boolean(args.clear));
     if (action === 'navigate') {
       const url = new URL(args.url);
-      if (url.origin !== entry.origin || url.username || url.password) throw new Error('Origin mismatch');
+      if (url.origin !== entry.origin || url.username || url.password) throw new TabError(codes.ORIGIN_MISMATCH, 'Origin mismatch');
       await this.#chrome.tabs.update(entry.tab, { url: url.href });
       return { ok: true };
     }
@@ -699,20 +742,24 @@ export class ManagedTabs {
       const { data } = await this.#chrome.debugger.sendCommand({ tabId: entry.tab }, 'Page.captureScreenshot',
         { format: 'jpeg', quality: 55, captureBeyondViewport: false });
       await this.#verify(entry, identity);
-      return { data, ...(action === 'observe' && { ax: await page.snapshot(identity, false) }) };
+      return { data, ...(args.ax === false ? {} : { ax: await page.snapshot(identity, false) }) };
     });
     if (action === 'frame_main' && typeof page.frame === 'function') return page.frame(identity, { main:true });
     if (action === 'frame' && typeof page.frame === 'function') return page.frame(identity, args);
     if (action === 'click' && args.new_tab) {
       const href = await page.get(identity, { kind:'attr', ref:args.ref, attribute:'href' });
-      if (!href?.value) throw new Error('New-tab click requires a link with an href');
+      if (!href?.value) throw new TabError(codes.INVALID_REQUEST, 'New-tab click requires a link with an href');
       const target = new URL(href.value);
-      if (target.origin !== entry.origin) throw new Error('New-tab link leaves the session origin');
+      if (target.origin !== entry.origin) throw new TabError(codes.ORIGIN_MISMATCH, 'New-tab link leaves the session origin');
       const download = await page.get(identity, { kind:'attr', ref:args.ref, attribute:'download' }).catch(() => null);
-      if (download?.value !== null) throw new Error('Downloads require human control');
-      return { newTabUrl:target.href };
+      if (download?.value !== null) throw new TabError(codes.HUMAN_CONTROL, 'Downloads require human control');
+      const current = await page.get(identity, { kind:'url' }).catch(() => null);
+      let referrer = current?.value || `${entry.origin}/`;
+      try { if (new URL(referrer).origin !== entry.origin) referrer = `${entry.origin}/`; }
+      catch { referrer = `${entry.origin}/`; }
+      return { newTabUrl:target.href, referrer };
     }
-    if (!elementActions.has(action)) throw new Error('Unknown tab action');
+    if (!elementActions.has(action)) throw new TabError(codes.UNKNOWN_ACTION, 'Unknown tab action');
     if (action === 'click') return this.#withoutControls(entry, identity, () => page.act(identity, action, args));
     return page.act(identity, action, args);
   }

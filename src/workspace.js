@@ -1,0 +1,390 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { inputs, newRoundSpec, validate, validateAction, webUrl } from './actions.js';
+import { base } from './config.js';
+import { codes, fail } from './errors.js';
+
+const summary = ({ id, origin, name, mode, created, frames, roundId, roundName, roundEnded, closedReason, axAt }) =>
+  ({ id, origin, name, mode, created, frameCount: frames.length, axAt: axAt || 0,
+    roundId: roundId || '', round: roundName || '', roundEnded: Boolean(roundEnded),
+    closedReason: closedReason || '' });
+const roundText = value => {
+  const name = typeof value === 'string' ? value.trim() : '';
+  if (/\p{Cc}/u.test(name)) throw fail('Invalid round name', 400, codes.INVALID_REQUEST);
+  return name;
+};
+const roundKey = (owner, roundId) =>
+  createHash('sha256').update(owner).update('\0').update(roundId).digest('base64url').slice(0, 22);
+
+// Owns rounds, sessions, leases, quotas and control transitions. The HTTP layer only maps
+// requests onto this interface; tests can drive it with a fake bridge and session store.
+export function createWorkspace({ archive, bridge, policy, now = () => Date.now() }) {
+  const busy = new Set(), ending = new Set(), leases = new Map(), recording = new Set();
+  let reaping = false;
+
+  const sessions = () => archive.all();
+  const active = () => sessions().filter(item => item.mode !== 'closed');
+  const status = () => ({ extension: Boolean(bridge.ws) });
+
+  async function closeSession(session, reason) {
+    if (!['agent', 'opening'].includes(session.mode) || busy.has(session.id)) return false;
+    if (!bridge.ws) return false;
+    busy.add(session.id);
+    try {
+      await bridge.call(session.id, 'close');
+      session.mode = 'closed';
+      session.closedReason = reason;
+      session.lastUsed = now();
+      session.leaseExpired = false;
+      session.autoCloseError = undefined;
+      archive.log(session, 'auto-close', reason);
+      archive.prune();
+      return true;
+    } catch (error) {
+      if (session.autoCloseError !== error.message) archive.log(session, 'auto-close', 'failed');
+      session.autoCloseError = error.message;
+      return false;
+    } finally {
+      busy.delete(session.id);
+    }
+  }
+  function liveRounds(owner) {
+    const rounds = new Map();
+    for (const item of archive.all()) {
+      if (!item.roundId || item.roundEnded || item.mode === 'closed' || ending.has(item.roundId)) continue;
+      if (owner && item.owner !== owner) continue;
+      let round = rounds.get(item.roundId);
+      if (!round) {
+        round = {
+          id: item.roundId, owner: item.owner, name: item.roundName || '',
+          created: item.created, lastUsed: item.lastUsed || item.created, windowId: undefined, windowAt: -1, members: []
+        };
+        rounds.set(item.roundId, round);
+      }
+      round.members.push(item);
+      round.created = Math.min(round.created, item.created);
+      round.lastUsed = Math.max(round.lastUsed, item.lastUsed || item.created);
+      if (Number.isInteger(item.roundWindowId) && item.created >= round.windowAt) {
+        round.windowId = item.roundWindowId;
+        round.windowAt = item.created;
+      }
+    }
+    return [...rounds.values()].sort((left, right) => right.created - left.created);
+  }
+  const activeRound = owner => liveRounds(owner)[0] || null;
+  // Ending a round closes its agent tabs and ungroups tabs the human has taken over, so the
+  // Chrome group disappears without closing pages the user is reading.
+  async function closeRound(roundId, reason) {
+    if (ending.has(roundId)) return { closed: 0, kept: 0, failed: 0 };
+    ending.add(roundId);
+    try {
+      const members = archive.all().filter(item => item.roundId === roundId && !item.roundEnded);
+      const result = { closed: 0, kept: 0, failed: 0 };
+      for (const session of members) {
+        if (session.mode === 'closed') {
+          session.roundEnded = true;
+          session.roundEndedAt = now();
+          archive.save(session);
+          continue;
+        }
+        if (busy.has(session.id)) { result.failed++; continue; }
+        if (session.mode === 'human') {
+          try {
+            if (!bridge.ws) throw fail('Extension offline', 503, codes.EXTENSION_OFFLINE);
+            await bridge.call(session.id, 'ungroup');
+            session.roundEnded = true;
+            session.roundEndedAt = now();
+            archive.log(session, 'round-end', reason);
+            result.kept++;
+          } catch (error) {
+            if (session.roundEndError !== error.message) archive.log(session, 'round-end', 'failed');
+            session.roundEndError = error.message;
+            result.failed++;
+          }
+          continue;
+        }
+        const closed = await closeSession(session, reason);
+        if (closed) {
+          session.roundEnded = true;
+          session.roundEndedAt = now();
+          archive.save(session);
+          result.closed++;
+        } else result.failed++;
+      }
+      if (result.closed || result.kept) archive.prune();
+      return result;
+    } finally {
+      ending.delete(roundId);
+    }
+  }
+  async function endOwned(owner, reason) {
+    let closed = 0, kept = 0, failed = 0;
+    for (const round of liveRounds(owner)) {
+      const result = await closeRound(round.id, reason);
+      closed += result.closed;
+      kept += result.kept;
+      failed += result.failed;
+    }
+    const leftovers = sessions().filter(item =>
+      item.owner === owner && ['agent', 'opening'].includes(item.mode));
+    const results = await Promise.all(leftovers.map(async item => ({
+      item, closed: await closeSession(item, reason)
+    })));
+    for (const { item, closed: done } of results) {
+      if (done) closed++;
+      else { failed++; item.leaseExpired = true; archive.save(item); }
+    }
+    for (const item of archive.all()) {
+      if (item.owner !== owner || item.mode !== 'human') continue;
+      item.leased = false;
+      item.roundEnded = true;
+      if (!item.roundEndedAt) item.roundEndedAt = now();
+      archive.save(item);
+    }
+    return { closed, kept, failed };
+  }
+  // The first tab of a round and a same-origin child share one creation path: quota, the
+  // session record, the bridge call and failure bookkeeping stay in one place.
+  async function openTab({ owner, round, url, name, keepLive = false, referrer, windowId }) {
+    if (active().filter(item => item.owner === owner && item.roundId === round.id).length >= policy.maxTabsPerOwner)
+      throw fail(`This round already has ${policy.maxTabsPerOwner} active tabs; close one or end the round`, 409, codes.QUOTA_EXCEEDED);
+    if (active().length >= policy.globalTabs)
+      throw fail('Close an existing session first', 409, codes.QUOTA_EXCEEDED);
+    if (url.origin === base) throw fail('The Viewer cannot be a sandbox tab', 400, codes.INVALID_REQUEST);
+    const session = {
+      id: randomUUID(), origin: url.origin, name,
+      roundId: round.id, roundName: round.name, roundWindowId: round.windowId, roundEnded: false,
+      owner, mode: 'opening',
+      created: now(), lastUsed: now(), leased: leases.has(owner),
+      frames: [], logs: [], ax: null, keepLive: Boolean(keepLive), settings: {}
+    };
+    archive.save(session);
+    try {
+      const opened = await bridge.call(session.id, 'open', {
+        url: url.href, group: roundKey(owner, round.id), title: round.name,
+        window: windowId, ...(referrer ? { referrer } : {}), ...(keepLive ? { keepLive: true } : {})
+      });
+      if (session.mode === 'opening') session.mode = opened?.mode || 'agent';
+      if (opened?.keepLive !== undefined) session.keepLive = Boolean(opened.keepLive);
+      if (Number.isInteger(opened?.windowId)) session.roundWindowId = opened.windowId;
+      archive.log(session, 'open');
+      return session;
+    } catch (error) {
+      // A definite rejection (any 4xx) closes the record. A timeout or disconnect may still
+      // have opened the tab, so keep it "opening" for inventory reconciliation and round-end
+      // cleanup.
+      if (session.mode === 'opening' && error.status >= 400 && error.status < 500) session.mode = 'closed';
+      archive.log(session, 'open', 'failed');
+      archive.prune();
+      throw error;
+    }
+  }
+  function sessionFor(actor, id) {
+    const session = archive.get(id);
+    if (!session || (!actor.viewer && session.owner !== actor.owner)) throw fail('Unknown session', 404, codes.UNKNOWN_SESSION);
+    return session;
+  }
+
+  return {
+    status,
+    heartbeat(owner) {
+      leases.set(owner, now());
+      return { leased: true };
+    },
+    list(actor) {
+      return sessions()
+        .filter(item => actor.viewer || item.owner === actor.owner)
+        .sort((left, right) => right.created - left.created)
+        .map(summary);
+    },
+    inspect(actor, id, args = {}) {
+      const session = sessionFor(actor, id);
+      if (!actor.viewer) {
+        session.lastUsed = now();
+        archive.save(session);
+      }
+      const sections = Array.isArray(args.sections) ? new Set(args.sections) : null;
+      const include = name => !sections || sections.has(name);
+      return {
+        ...summary(session),
+        ...(include('logs') ? { logs: session.logs } : {}),
+        ...(include('ax') ? { ax: session.ax } : {}),
+        ...(include('frames') ? { frames: session.frames } : {}),
+        observationError: session.observationError || null,
+        keepLive: session.keepLive || false,
+        settings: session.settings || {},
+        ...(include('console') ? { console: session.console || [] } : {}),
+        ...(include('errors') ? { errors: session.errors || [] } : {})
+      };
+    },
+    frame(actor, id, seq) {
+      const session = sessionFor(actor, id);
+      const bytes = archive.readFrame(session, seq);
+      if (!bytes) throw fail('Frame expired', 404, codes.NOT_FOUND);
+      return bytes;
+    },
+    async open(owner, args, started) {
+      validate({
+        url: inputs.navigate.url,
+        name: { type: 'string', maxLength: 24, optional: true },
+        new_round: { ...newRoundSpec, optional: true }
+      }, args);
+      const url = webUrl(args.url);
+      if (!bridge.ws) throw fail('Extension offline', 503, codes.EXTENSION_OFFLINE);
+      let round = activeRound(owner), fresh = false;
+      // A concurrent sibling that started before this round existed joins it; a later request
+      // that explicitly starts a new round supersedes it.
+      if (args.new_round && round && round.created < started) {
+        const ended = await closeRound(round.id, 'superseded');
+        if (ended.failed) throw fail('Close the previous round before opening a new one', 409, codes.ROUND_BUSY);
+        round = null;
+      }
+      if (!round) {
+        round = { id: randomUUID(), owner, name: roundText(args.name) || url.host, created: now(), windowId: undefined };
+        fresh = true;
+      }
+      return summary(await openTab({
+        owner, round, url, name: fresh ? round.name : url.host, windowId: round.windowId
+      }));
+    },
+    async endRound(owner, args = {}) {
+      validate({}, args);
+      const rounds = liveRounds(owner);
+      if (!rounds.length) return { closed: 0, kept: 0, failed: 0 };
+      if (!bridge.ws) throw fail('Extension offline', 503, codes.EXTENSION_OFFLINE);
+      const totals = { closed: 0, kept: 0, failed: 0 };
+      for (const round of rounds) {
+        const result = await closeRound(round.id, 'round-end');
+        totals.closed += result.closed;
+        totals.kept += result.kept;
+        totals.failed += result.failed;
+      }
+      return totals;
+    },
+    async release(owner) {
+      leases.delete(owner);
+      const result = await endOwned(owner, 'released');
+      return { closed: result.closed, failed: result.failed };
+    },
+    async perform(actor, id, action, args) {
+      const session = sessionFor(actor, id);
+      if (!actor.viewer) session.lastUsed = now();
+      if (actor.viewer ? !['take', 'resume', 'reveal'].includes(action) : !Object.hasOwn(inputs, action))
+        throw fail('Action not allowed', 403, codes.FORBIDDEN);
+      if (actor.viewer) validate({}, args); else validateAction(action, args);
+      if (action === 'navigate' && webUrl(args.url).origin !== session.origin)
+        throw fail('Navigation outside the session origin', 400, codes.ORIGIN_MISMATCH);
+      if (session.mode === 'closed' || (!actor.viewer && session.mode !== 'agent'))
+        throw fail('Session is not under agent control', 409, codes.HUMAN_CONTROL);
+      if (busy.has(id) && !actor.viewer && action !== 'handoff')
+        throw fail('Session is busy; retry after observing it', 409, codes.TAB_BUSY);
+      const exclusive = !actor.viewer && action !== 'handoff';
+      if (exclusive) busy.add(id);
+      try {
+        const result = await bridge.call(id, action, args);
+        if (action === 'click' && args.new_tab) {
+          const target = webUrl(result.newTabUrl);
+          if (target.origin !== session.origin) throw fail('New-tab link leaves the session origin', 409, codes.ORIGIN_MISMATCH);
+          const roundId = session.roundEnded ? randomUUID() : (session.roundId || randomUUID());
+          const roundName = session.roundEnded ? target.host : (session.roundName || target.host);
+          const child = await openTab({
+            owner: session.owner,
+            round: { id: roundId, name: roundName, windowId: session.roundWindowId },
+            url: target,
+            name: target.host,
+            keepLive: Boolean(session.keepLive),
+            referrer: result.referrer,
+            windowId: session.roundWindowId
+          });
+          result.newTab = summary(child);
+        }
+        if (['take', 'handoff', 'resume', 'reveal', 'close'].includes(action) && result?.mode) session.mode = result.mode;
+        if (action === 'snapshot') {
+          session.ax = result;
+          session.axAt = now();
+        }
+        if (action === 'keep_live') session.keepLive = Boolean(result.enabled ?? result.keepLive);
+        if (action === 'set') session.settings = { ...(session.settings || {}), ...(result.settings || {}) };
+        if (action === 'console') session.console = args.clear ? [] : (result.console || result.entries || []);
+        if (action === 'errors') session.errors = args.clear ? [] : (result.errors || result.entries || []);
+        if (action === 'screenshot' && session.mode === 'agent' && (result.format || 'jpeg') === 'jpeg')
+          archive.frame(session, result.data);
+        archive.log(session, action);
+        if (session.mode === 'closed') archive.prune();
+        return result;
+      } catch (error) {
+        archive.log(session, action, 'failed');
+        throw error;
+      } finally {
+        if (exclusive) busy.delete(id);
+      }
+    },
+    bridgeEvent(event) {
+      if (event.type === 'inventory') {
+        for (const session of archive.all()) {
+          if (session.mode === 'closed') continue;
+          const peer = event.sessions.find(item => item.id === session.id);
+          session.mode = peer && ['agent', 'human'].includes(peer.mode) ? peer.mode : 'closed';
+          if (session.mode === 'closed' && !session.closedReason) session.closedReason = 'external';
+          archive.log(session, 'reconnected', session.mode);
+        }
+        archive.prune();
+      } else {
+        const session = archive.get(event.session);
+        if (!session || session.mode === 'closed' || !['agent', 'human', 'closed'].includes(event.mode)) return;
+        session.mode = event.mode;
+        // The extension only reports this when Chrome removed the tab; daemon-initiated closes
+        // record their own reason in closeSession.
+        if (session.mode === 'closed' && !session.closedReason) session.closedReason = 'external';
+        archive.log(session, 'control', event.mode);
+        archive.prune();
+      }
+    },
+    async record() {
+      if (!bridge.ws) return;
+      const tasks = [];
+      for (const session of archive.all()) {
+        if (session.mode !== 'agent' || busy.has(session.id) || recording.has(session.id)) continue;
+        recording.add(session.id);
+        tasks.push(bridge.call(session.id, 'observe', { ax: false }).then(result => {
+          if (session.mode !== 'agent') return;
+          session.observationError = null;
+          archive.frame(session, result.data);
+        }).catch(error => {
+          if (session.mode !== 'agent' || session.observationError === error.message) return;
+          session.observationError = error.message;
+          archive.log(session, 'observe', 'failed');
+        }).finally(() => recording.delete(session.id)));
+      }
+      await Promise.allSettled(tasks);
+    },
+    async sweep() {
+      if (reaping) return;
+      reaping = true;
+      try {
+        const current = now();
+        for (const [owner, seen] of leases) {
+          if (current - seen <= policy.leaseMs) continue;
+          leases.delete(owner);
+          await endOwned(owner, 'lease-expired');
+        }
+        if (bridge.ws) {
+          for (const round of liveRounds()) {
+            // CLI rounds have no lease and stay until round-end/close, matching the old CLI lifecycle.
+            if (!leases.has(round.owner)) continue;
+            if (round.members.some(item => busy.has(item.id))) continue;
+            if (current - round.lastUsed <= policy.roundIdleMs) continue;
+            await closeRound(round.id, 'round-idle');
+          }
+        }
+        for (const session of archive.all()) {
+          if (session.roundId && !session.roundEnded && !session.leaseExpired) continue;
+          if ((!session.leased && !session.leaseExpired) || session.mode !== 'agent' || busy.has(session.id)) continue;
+          if (session.leaseExpired || current - (session.lastUsed || session.created) > policy.idleMs)
+            await closeSession(session, session.leaseExpired ? 'lease-expired' : 'idle');
+        }
+      } finally {
+        reaping = false;
+      }
+    }
+  };
+}

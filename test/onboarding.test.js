@@ -49,7 +49,7 @@ test('one command prepares the extension, persists enrollment before connecting,
   assert.equal(manifest.optional_host_permissions, undefined);
   assert.equal(statSync(dir).mode & 0o777,0o700);
   assert.equal(statSync(file('setup.json')).mode & 0o777,0o600);
-  for (const name of ['worker.js','connection.js','managed-tabs.js','native-page.js'])
+  for (const name of ['worker.js','connection.js','errors.js','managed-tabs.js','native-page.js'])
     assert.equal(readFileSync(file(name),'utf8'),readFileSync(new URL(`../extension/${name}`,import.meta.url),'utf8'));
   const id = [...createHash('sha256').update(Buffer.from(manifest.key,'base64')).digest().subarray(0,16)]
     .map(byte => String.fromCharCode(97 + (byte >> 4),97 + (byte & 15))).join('');
@@ -76,16 +76,17 @@ test('one command prepares the extension, persists enrollment before connecting,
   await until(async () => { try { await cli('status'); return false; } catch { return true; } });
   mcp = new Client({ name:'onboarding-check',version:'1' });
   await mcp.connect(new StdioClientTransport({ command:process.execPath, args:['bin/tab-ferre.js','mcp'], env }));
-  const result = await mcp.callTool({ name:'tab_ferre_open',arguments:{ url:'https://fixture.test', task:'接入检查', emoji:'✅' } });
+  const result = await mcp.callTool({ name:'tab_ferre_open',arguments:{ url:'https://fixture.test', name:'接入检查', new_round:true } });
   assert.ok(!result.isError, result.content[0].text);
   assert.equal(JSON.parse(result.content[0].text).mode,'agent');
   for (const url of ['https://another.test', 'http://127.0.0.1:17374']) {
-    const opened = await mcp.callTool({ name:'tab_ferre_open', arguments:{ url, task:'页面检查', emoji:'✅' } });
+    const opened = await mcp.callTool({ name:'tab_ferre_open', arguments:{ url, name:'接入检查' } });
     assert.ok(!opened.isError, opened.content[0].text);
     const session = JSON.parse(opened.content[0].text).id;
     assert.ok(!(await mcp.callTool({ name:'tab_ferre_snapshot', arguments:{ session } })).isError);
     assert.ok(!(await mcp.callTool({ name:'tab_ferre_close', arguments:{ session } })).isError);
   }
+  assert.ok(!(await mcp.callTool({ name:'tab_ferre_round_end', arguments:{} })).isError);
   assert.notEqual(JSON.parse(await cli('status')).pid,pid);
   await fixture.close(); fixture = null;
   await until(async () => !JSON.parse(await cli('status')).extension);

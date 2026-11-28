@@ -43,17 +43,57 @@ test('tab interface owns attachment, clean observations, issued refs and close c
   await assert.rejects(tabs.execute('first','snapshot'),/No such managed tab/);
 });
 
-test('reported tasks title and share their Chrome tab group', async context => {
+test('round groups title and share their Chrome tab group', async context => {
   const { tabs,host } = await fixture(context);
-  await tabs.execute('second','open',{ url:'https://fixture.test/second', group:'修复登录', title:'🐛 修复登录' });
-  await tabs.execute('third','open',{ url:'https://fixture.test/third', group:'修复登录', title:'🐛 修复登录' });
-  await tabs.execute('fourth','open',{ url:'https://fixture.test/fourth', group:'整理数据', title:'📊 整理数据' });
+  const opened = await tabs.execute('second','open',{ url:'https://fixture.test/second', group:'round-a', title:'🐛 修复登录', window:1 });
+  assert.equal(opened.windowId, 1);
+  assert.ok(opened.groupId >= 0);
+  await tabs.execute('third','open',{ url:'https://fixture.test/third', group:'round-a', title:'🐛 修复登录' });
+  await tabs.execute('fourth','open',{ url:'https://fixture.test/fourth', group:'round-b', title:'📊 整理数据' });
   const tabFor = path => [...host.tabs.values()].find(tab => tab.url === `https://fixture.test${path}`);
   assert.equal(tabFor('/second').groupId, tabFor('/third').groupId);
   assert.notEqual(tabFor('/second').groupId, tabFor('/fourth').groupId);
   assert.notEqual(tabFor('/second').groupId, tabFor('/').groupId);
   assert.deepEqual(host.groups.filter(group => group.title).map(group => group.title),
-    ['TabFerre 👉', '🐛 修复登录', '📊 整理数据']);
+    ['✨️ TabFerre 👉', '✨️ 🐛 修复登录', '✨️ 📊 整理数据']);
+  assert.ok(host.groups.filter(group => group.title).every(group => group.collapsed === true));
+  await tabs.execute('fourth','handoff');
+  await tabs.execute('fourth','ungroup');
+  assert.equal(tabFor('/fourth').groupId, -1);
+  assert.deepEqual(await tabs.inventory(), [
+    { id:'first', mode:'agent' }, { id:'second', mode:'agent' },
+    { id:'third', mode:'agent' }, { id:'fourth', mode:'human' }
+  ]);
+});
+
+test('adding tabs preserves the group collapse state', async context => {
+  const { tabs,host } = await fixture(context);
+  const opened = await tabs.execute('second','open',{ url:'https://fixture.test/second', group:'round-a', title:'轮次', window:1 });
+  const group = opened.groupId;
+  const collapsed = async () => (await host.chrome.tabGroups.get(group)).collapsed;
+  assert.equal(await collapsed(), true);
+  await host.chrome.tabGroups.update(group,{ collapsed:false });
+  await tabs.execute('third','open',{ url:'https://fixture.test/third', group:'round-a', title:'轮次', window:1 });
+  assert.equal(await collapsed(), false);
+  await host.chrome.tabGroups.update(group,{ collapsed:true });
+  await tabs.execute('fourth','open',{ url:'https://fixture.test/fourth', group:'round-a', title:'轮次', window:1 });
+  assert.equal(await collapsed(), true);
+});
+
+test('a new tab can carry a referrer and keep-live from its opener', async context => {
+  const { tabs,host } = await fixture(context);
+  const opened = await tabs.execute('second','open',{
+    url:'https://fixture.test/child', group:'round-a', title:'子页面',
+    referrer:'https://fixture.test/', keepLive:true, window:1
+  });
+  assert.equal(opened.keepLive, true);
+  const navigate = host.commands.find(call => call.method === 'Page.navigate');
+  assert.equal(navigate.args.url, 'https://fixture.test/child');
+  assert.equal(navigate.args.referrer, 'https://fixture.test/');
+  assert.ok(host.commands.some(call =>
+    call.method === 'Emulation.setFocusEmulationEnabled' && call.args.enabled === true));
+  assert.ok([...host.tabs.values()].some(tab => tab.url === 'https://fixture.test/child'));
+  assert.equal((await tabs.execute('second','close')).mode, 'closed');
 });
 
 test('human control takes effect at the action boundary and resuming invalidates old refs', async context => {

@@ -11,6 +11,7 @@ if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Invali
 export const address = `127.0.0.1:${port}`;
 export const base = `http://${address}`;
 export const secret = () => randomBytes(32).toString('base64url');
+export { fail } from './errors.js';
 export function equal(left, right) {
   if (typeof left !== 'string' || typeof right !== 'string') return false;
   const first = Buffer.from(left), second = Buffer.from(right);
@@ -28,7 +29,4 @@ export function settings() {
     } finally { rmSync(temp, { force: true }); }
   }
   return JSON.parse(readFileSync(path, 'utf8'));
-}
-export function fail(message, status = 400) {
-  return Object.assign(new Error(message), { status });
 }

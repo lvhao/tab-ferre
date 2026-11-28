@@ -117,7 +117,11 @@ async function refresh() {
       el('guidance').textContent = connected ? '用 CLI 或 MCP 打开第一个后台标签。' : '请运行 npm start，在 Chrome 中加载或重新加载 TabFerre 扩展。';
       return;
     }
-    const item = await rpc('inspect', selected);
+    const listed = items.find(item => item.id === selected);
+    const needsAx = !detail || !listed || detail.axAt !== listed.axAt;
+    const sections = needsAx ? null : ['logs', 'frames'];
+    const item = await rpc('inspect', selected, sections ? { sections } : {});
+    if (!needsAx) item.ax = detail.ax;
     if (turn === version) renderDetail(item);
   } catch (error) {
     if (turn !== version) return;

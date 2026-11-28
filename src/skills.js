@@ -2,18 +2,10 @@ import { existsSync, lstatSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { parseDocument } from 'yaml';
 import { home, root, fail } from './config.js';
-import { inputs, validate, validateAction } from './actions.js';
+import { inputs, selectorActions as selectors, skillActions as skillOps, validate, validateAction } from './actions.js';
 
 const namePattern = /^[a-z][a-z0-9-]{0,59}$/;
 const versionPattern = /^[0-9]+\.[0-9]+\.[0-9]+$/;
-const skillOps = new Set([
-  'snapshot','read','get','is','find','wait','click','dblclick','type','fill','press','keyboard',
-  'hover','focus','check','uncheck','select','scroll','scrollintoview','navigate','back','forward',
-  'reload','frame','frame_main','keep_live','dialog','console','errors','handoff'
-]);
-const selectors = new Set([
-  'click','dblclick','type','fill','hover','focus','check','uncheck','select','scrollintoview'
-]);
 function load(path) {
   const info = lstatSync(path);
   if (!info.isFile() || info.size > 32768) throw fail('Expected a regular YAML file under 32 KiB');

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { connectExtension } from '../extension/connection.js';
+import { connectExtension, frameResult } from '../extension/connection.js';
 
 const flush = () => new Promise(resolve => setTimeout(resolve, 0));
 const listener = () => {
@@ -49,6 +49,16 @@ class FakeSocket {
 }
 const refused = async socket => { socket.onerror?.({}); socket.onclose?.({ code: 1006, reason: '' }); await flush(); };
 const ticket = { port: 17373, code: 'pairing-code', until: Date.now() + 60_000 };
+
+test('an oversized result becomes a typed error instead of a dropped bridge', () => {
+  assert.deepEqual(JSON.parse(frameResult('small', { ok: true })),
+    { type: 'result', id: 'small', value: { ok: true } });
+  const large = JSON.parse(frameResult('large', { data: 'x'.repeat(4_000_000) }));
+  assert.equal(large.type, 'result');
+  assert.equal(large.id, 'large');
+  assert.equal(large.code, 'RESULT_TOO_LARGE');
+  assert.match(large.error, /too large/i);
+});
 
 test('a refused daemon backs off to a 30s cap with one pending retry', async () => {
   FakeSocket.created = [];

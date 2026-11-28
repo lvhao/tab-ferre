@@ -4,9 +4,9 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, 
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { createLauncher, daemonEnvironment, label, plist } from '../src/resident.js';
-import { installRuntime, productionModules, runtimeDir } from '../src/runtime.js';
+import { buildId, installRuntime, installedBuild, productionModules, runtimeDir, sourceFingerprint } from '../src/runtime.js';
 import {
-  ensureRunning, installResident, residentStatus, startService, stopService, uninstallService
+  ensureRunning, installResident, residentStatus, startService, stopService, uninstallService, updateService
 } from '../src/service.js';
 
 const offline = () => Object.assign(new Error('Daemon offline'), { code: 'DAEMON_OFFLINE' });
@@ -22,6 +22,7 @@ test('the launch agent runs serve, starts at login and restarts after a crash', 
   assert.match(body, /<string>serve<\/string>/);
   assert.match(body, /<key>RunAtLoad<\/key><true\/>/);
   assert.match(body, /<key>KeepAlive<\/key><true\/>/);
+  assert.match(body, /<key>ExitTimeOut<\/key><integer>45<\/integer>/);
   assert.match(body, /<key>TAB_FERRE_PORT<\/key>\n    <string>17373<\/string>/);
   assert.match(body, /<key>StandardErrorPath<\/key>\n  <string>\/home\/u\/\.tab-ferre\/daemon\.log<\/string>/);
   assert.ok(plist({ env: {} }).includes(join(runtimeDir, 'bin', 'tab-ferre.js')));
@@ -167,6 +168,22 @@ test('installRuntime atomically replaces the previous copy', () => {
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
+test('the runtime marker records the packaged build and follows content changes', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'tab-ferre-runtime-'));
+  try {
+    const source = join(dir, 'source'), destination = join(dir, 'runtime');
+    runtimeSource(source);
+    const build = sourceFingerprint({ source });
+    installRuntime({ source, destination, modules: ['node_modules/ws'] });
+    assert.equal(JSON.parse(readFileSync(join(destination, 'runtime.json'), 'utf8')).build, build);
+    assert.equal(installedBuild({ destination }), build);
+    assert.equal(buildId({ source: destination }), build);
+    writeFileSync(join(source, 'src/config.js'), 'changed');
+    assert.notEqual(sourceFingerprint({ source }), build);
+    assert.equal(buildId({ source }), sourceFingerprint({ source }), 'a checkout reports its own content');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 test('installRuntime leaves an in-place runtime alone', () => {
   const dir = mkdtempSync(join(tmpdir(), 'tab-ferre-runtime-'));
   try {
@@ -187,46 +204,110 @@ test('productionModules keeps the production closure without nested duplicates',
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-function harness({ supported = true, installed = false, online = false } = {}) {
+function harness({
+  supported = true, installed = false, online = false, build = 'build', rootPath = '/runtime',
+  draining = false, plist = installed, interrupted = 0, node = process.execPath
+} = {}) {
   const events = [];
   const call = async action => {
     if (action === 'shutdown') {
       if (!online) throw offline();
-      online = false;
       events.push('shutdown');
-      return { stopped: true };
+      online = false;
+      return { stopped: true, interrupted };
     }
     if (!online) throw offline();
-    return { online: true, extension: true };
+    return { online: true, extension: true, pid: 7, build, root: rootPath, node, draining };
   };
   const launchd = {
     supported,
     file: '/tmp/com.tab-ferre.daemon.plist',
     installed: () => supported && installed,
+    matches: () => supported && installed && plist,
     install() { events.push('install'); installed = true; online = true; },
     start() { events.push('start'); online = true; },
     unload() { events.push('unload'); online = false; },
     remove() { events.push('remove'); installed = false; online = false; }
   };
-  return { call, launchd, events, online: () => online };
+  const spawn = () => { events.push('spawn'); online = true; };
+  return { call, launchd, spawn, events, online: () => online };
 }
 
-test('installResident replaces a running daemon with the launchd one', async () => {
-  const host = harness({ installed: false, online: true });
+function scratch() {
+  const dir = mkdtempSync(join(tmpdir(), 'tab-ferre-update-'));
+  return { dir, lockFile: join(dir, 'update.lock'), clean: () => rmSync(dir, { recursive: true, force: true }) };
+}
+
+test('installResident interrupts the running daemon before unloading the agent', async () => {
+  const host = harness({ installed: false, online: true, interrupted: 2 });
   const message = await installResident(host.call, {
-    launchd: host.launchd, snapshot: () => host.events.push('runtime')
+    launchd: host.launchd, snapshot: () => host.events.push('runtime'), build: 'build'
   });
-  assert.deepEqual(host.events, ['unload', 'runtime', 'install']);
+  assert.deepEqual(host.events, ['shutdown', 'unload', 'runtime', 'install']);
   assert.equal(host.online(), true);
   assert.match(message, /常驻服务已就绪/);
   assert.match(message, /runtime/);
+  assert.match(message, /已中断 2 个正在执行的命令/);
+});
+
+test('updateService leaves a current daemon and resident copy untouched', async () => {
+  const place = scratch();
+  try {
+    const host = harness({ installed: true, online: true, build: 'same', rootPath: '/runtime' });
+    const result = await updateService(host.call, {
+      launchd: host.launchd, build: 'same', installed: 'same', expectedRoot: '/runtime',
+      lockFile: place.lockFile, snapshot: () => host.events.push('runtime')
+    });
+    assert.equal(result.updated, false);
+    assert.deepEqual(host.events, []);
+    assert.match(result.note, /最新/);
+  } finally { place.clean(); }
+});
+
+test('updateService drains and replaces a daemon running a stale build', async () => {
+  const place = scratch();
+  try {
+    const host = harness({ installed: true, online: true, build: 'old', rootPath: '/runtime' });
+    const result = await updateService(host.call, {
+      launchd: host.launchd, build: 'new', installed: 'new', expectedRoot: '/runtime',
+      lockFile: place.lockFile, snapshot: () => host.events.push('runtime')
+    });
+    assert.equal(result.updated, true);
+    assert.deepEqual(host.events, ['shutdown', 'unload', 'runtime', 'install']);
+  } finally { place.clean(); }
+});
+
+test('updateService starts a stopped daemon without rewriting a current copy', async () => {
+  const place = scratch();
+  try {
+    const host = harness({ installed: true, online: false, build: 'same', rootPath: '/runtime' });
+    const result = await updateService(host.call, {
+      launchd: host.launchd, build: 'same', installed: 'same', expectedRoot: '/runtime',
+      lockFile: place.lockFile, snapshot: () => host.events.push('runtime')
+    });
+    assert.equal(result.updated, false);
+    assert.deepEqual(host.events, ['start']);
+  } finally { place.clean(); }
+});
+
+test('updateService restarts a stale daemon when launchd is unavailable', async () => {
+  const place = scratch();
+  try {
+    const host = harness({ supported: false, online: true, build: 'old', rootPath: '/checkout' });
+    const result = await updateService(host.call, {
+      launchd: host.launchd, spawn: host.spawn, build: 'new', installed: 'new',
+      expectedRoot: '/checkout', lockFile: place.lockFile
+    });
+    assert.equal(result.updated, true);
+    assert.deepEqual(host.events, ['shutdown', 'spawn']);
+  } finally { place.clean(); }
 });
 
 test('ensureRunning starts the installed agent instead of spawning a daemon', async () => {
   const host = harness({ installed: true });
   const status = await ensureRunning(host.call, { launchd: host.launchd });
   assert.deepEqual(host.events, ['start']);
-  assert.deepEqual(status, { online: true, extension: true });
+  assert.equal(status.extension, true);
 });
 
 test('startService installs residency when it is missing', async () => {

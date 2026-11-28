@@ -18,7 +18,7 @@ function message(bus, msg, sender) {
 }
 export function chromeFixture({ origin = extensionOrigin, fetchResource, connect = true, configWriteDelay = 0, commandTimeouts } = {}) {
   const tabs = new Map(), captures = [], focus = [], sockets = [], intervals = new Set(), timers = new Set(), attached = new Set();
-  const commands = [], inputs = [], emulation = [], pdfs = [], groups = [];
+  const commands = [], inputs = [], emulation = [], pdfs = [], groups = [], groupState = new Map();
   const runtime = { id: new URL(origin).hostname, onMessage: event(), getURL: path => `${origin}/${path}` };
   const local = {}, session = {};
   function storage(bag) {
@@ -29,8 +29,18 @@ export function chromeFixture({ origin = extensionOrigin, fetchResource, connect
   }
   const chrome = {
     runtime, storage: { local: storage(local), session: storage(session), onChanged: event() },
-    windows: { getLastFocused: async () => ({ id: 1 }), update: async (...args) => focus.push(args) },
-    tabGroups: { update: async (id, options) => { groups.push({ id, ...options }); } }, alarms: { onAlarm: event(), create: async () => {} },
+    windows: {
+      getLastFocused: async () => ({ id: 1 }),
+      get: async id => { if (id !== 1) throw new Error('No such window'); return { id }; },
+      update: async (...args) => focus.push(args)
+    },
+    tabGroups: {
+      get: async id => groupState.get(id) || { id, collapsed: false },
+      update: async (id, options) => {
+        groups.push({ id, ...options });
+        groupState.set(id, { ...(groupState.get(id) || { id }), ...options });
+      }
+    }, alarms: { onAlarm: event(), create: async () => {} },
     permissions: { contains: async () => true, onRemoved: event() },
     tabs: { onRemoved: event(), onUpdated: event(),
       get: async id => { if (!tabs.has(id)) throw new Error('Missing tab'); return tabs.get(id); },
@@ -39,6 +49,7 @@ export function chromeFixture({ origin = extensionOrigin, fetchResource, connect
         tabs.set(tab.id, tab); return tab;
       },
       group: async ({ tabIds, groupId = ++nextGroup }) => { for (const id of tabIds) tabs.get(id).groupId = groupId; return groupId; },
+      ungroup: async tabIds => { for (const id of tabIds) { const tab = tabs.get(id); if (tab) tab.groupId = -1; } },
       update: async (id, options) => {
         const tab = tabs.get(id);
         if (options.active) focus.push(id);
@@ -109,6 +120,10 @@ export function chromeFixture({ origin = extensionOrigin, fetchResource, connect
           tab.history = history;
           tab.historyIndex = Number(args.entryId) - 1;
           return {};
+        }
+        if (method === 'Page.navigate') {
+          await chrome.tabs.update(tabId, { url: args.url });
+          return { frameId: 'root' };
         }
         if (method === 'Page.reload') {
           await chrome.tabs.update(tabId, { url:tab.url });

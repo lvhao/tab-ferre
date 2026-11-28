@@ -1,0 +1,86 @@
+// Stable error codes cross the daemon <-> extension seam. Messages are for people and may
+// change; callers retry or branch on these codes instead.
+export const codes = Object.freeze({
+  INVALID_REQUEST: 'INVALID_REQUEST',
+  UNAUTHORIZED: 'UNAUTHORIZED',
+  FORBIDDEN: 'FORBIDDEN',
+  NOT_FOUND: 'NOT_FOUND',
+  UNKNOWN_SESSION: 'UNKNOWN_SESSION',
+  NO_SUCH_TAB: 'NO_SUCH_TAB',
+  CONFLICT: 'CONFLICT',
+  TAB_BUSY: 'TAB_BUSY',
+  QUOTA_EXCEEDED: 'QUOTA_EXCEEDED',
+  ROUND_BUSY: 'ROUND_BUSY',
+  HUMAN_CONTROL: 'HUMAN_CONTROL',
+  ORIGIN_MISMATCH: 'ORIGIN_MISMATCH',
+  DOCUMENT_LOADING: 'DOCUMENT_LOADING',
+  DOCUMENT_CHANGED: 'DOCUMENT_CHANGED',
+  STALE_REF: 'STALE_REF',
+  LOCATOR_NOT_UNIQUE: 'LOCATOR_NOT_UNIQUE',
+  UNKNOWN_ACTION: 'UNKNOWN_ACTION',
+  UNSUPPORTED_KEY: 'UNSUPPORTED_KEY',
+  PERMISSION_REQUIRED: 'PERMISSION_REQUIRED',
+  RESULT_TOO_LARGE: 'RESULT_TOO_LARGE',
+  WAIT_TIMEOUT: 'WAIT_TIMEOUT',
+  COMMAND_TIMEOUT: 'COMMAND_TIMEOUT',
+  OUTCOME_UNKNOWN: 'OUTCOME_UNKNOWN',
+  EXTENSION_OFFLINE: 'EXTENSION_OFFLINE',
+  DAEMON_OFFLINE: 'DAEMON_OFFLINE',
+  DAEMON_TIMEOUT: 'DAEMON_TIMEOUT',
+  DAEMON_UPDATING: 'DAEMON_UPDATING',
+  ACTION_FAILED: 'ACTION_FAILED',
+  INTERNAL_ERROR: 'INTERNAL_ERROR',
+  UNAVAILABLE: 'UNAVAILABLE'
+});
+
+const statuses = {
+  INVALID_REQUEST: 400,
+  UNAUTHORIZED: 401,
+  FORBIDDEN: 403,
+  NOT_FOUND: 404,
+  UNKNOWN_SESSION: 404,
+  NO_SUCH_TAB: 404,
+  CONFLICT: 409,
+  TAB_BUSY: 409,
+  QUOTA_EXCEEDED: 409,
+  ROUND_BUSY: 409,
+  HUMAN_CONTROL: 409,
+  ORIGIN_MISMATCH: 409,
+  DOCUMENT_LOADING: 409,
+  DOCUMENT_CHANGED: 409,
+  STALE_REF: 409,
+  LOCATOR_NOT_UNIQUE: 409,
+  UNKNOWN_ACTION: 409,
+  ACTION_FAILED: 409,
+  UNSUPPORTED_KEY: 400,
+  PERMISSION_REQUIRED: 403,
+  RESULT_TOO_LARGE: 413,
+  WAIT_TIMEOUT: 504,
+  COMMAND_TIMEOUT: 504,
+  OUTCOME_UNKNOWN: 504,
+  EXTENSION_OFFLINE: 503,
+  DAEMON_OFFLINE: 503,
+  DAEMON_TIMEOUT: 503,
+  DAEMON_UPDATING: 503,
+  INTERNAL_ERROR: 500,
+  UNAVAILABLE: 503
+};
+
+export function statusFor(code, fallback = 409) {
+  return statuses[code] || fallback;
+}
+
+function codeForStatus(status) {
+  if (status === 400 || status === 413) return codes.INVALID_REQUEST;
+  if (status === 401) return codes.UNAUTHORIZED;
+  if (status === 403) return codes.FORBIDDEN;
+  if (status === 404) return codes.NOT_FOUND;
+  if (status === 409) return codes.CONFLICT;
+  if (status === 503) return codes.UNAVAILABLE;
+  if (status === 504) return codes.OUTCOME_UNKNOWN;
+  return status >= 500 ? codes.INTERNAL_ERROR : codes.INVALID_REQUEST;
+}
+
+export function fail(message, status = 400, code) {
+  return Object.assign(new Error(message), { status, code: code || codeForStatus(status) });
+}

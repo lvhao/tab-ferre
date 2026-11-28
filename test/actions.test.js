@@ -1,6 +1,22 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { inputs, schema, validate, validateAction, validateSchema } from '../src/actions.js';
+import {
+  descriptions, inputs, schema, selectorActions, skillActions, validate, validateAction, validateSchema
+} from '../src/actions.js';
+import { elementActions } from '../extension/managed-tabs.js';
+
+test('the action catalog keeps MCP, skills and extension surfaces in sync', () => {
+  for (const name of Object.keys(inputs))
+    assert.equal(typeof descriptions[name], 'string', `missing description: ${name}`);
+  for (const name of Object.keys(descriptions))
+    assert.ok(Object.hasOwn(inputs, name), `description without schema: ${name}`);
+  for (const name of skillActions)
+    assert.ok(Object.hasOwn(inputs, name), `unknown skill action: ${name}`);
+  for (const name of selectorActions)
+    assert.ok(skillActions.has(name), `selector action is not skill-capable: ${name}`);
+  for (const name of elementActions)
+    assert.ok(Object.hasOwn(inputs, name), `extension action is not in the catalog: ${name}`);
+});
 
 test('schema keeps optional properties out of required and remains valid JSON Schema', () => {
   const result = schema({ session:{ type:'string' }, ...inputs.screenshot });

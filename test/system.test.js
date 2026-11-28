@@ -24,6 +24,7 @@ test('local daemon, real extension code against Chrome API fixture, CLI, Viewer 
   const env = {
     ...process.env, TAB_FERRE_PORT: String(port), TAB_FERRE_HOME: home, TAB_FERRE_RESIDENT: 'off',
     TAB_FERRE_LEASE_MS: '1000', TAB_FERRE_HEARTBEAT_MS: '100', TAB_FERRE_SESSION_IDLE_MS: '1200',
+    TAB_FERRE_ROUND_IDLE_MS: '1200',
     TAB_FERRE_MAX_TABS_PER_OWNER: '3', TAB_FERRE_COMMAND_TIMEOUT_MS: '2000'
   };
   const base = `http://127.0.0.1:${port}`;
@@ -113,6 +114,9 @@ test('local daemon, real extension code against Chrome API fixture, CLI, Viewer 
     const third = JSON.parse(await cli('open', 'https://fixture.test/third')).id;
     await assert.rejects(cli('open', 'https://fixture.test/fourth'), /already has 3 active tabs/);
     await cli('close', third);
+    const listed = JSON.parse(await cli('list'));
+    assert.deepEqual(listed.map(item => item.id),
+      [...listed].sort((left, right) => right.created - left.created).map(item => item.id));
 
     const closeOwner = 'd'.repeat(32);
     const closeFirst = JSON.parse(await cliAs(closeOwner, 'open', 'https://fixture.test/close-first')).id;
@@ -130,7 +134,9 @@ test('local daemon, real extension code against Chrome API fixture, CLI, Viewer 
       sessions.push(JSON.parse(await response.text()).id);
     }
     assert.equal((await owned(owner, 'heartbeat', null)).status, 200);
-    assert.equal((await owned(owner, 'open', null, { url: 'https://fixture.test/owned-fourth', name: '' })).status, 409);
+    const limited = await owned(owner, 'open', null, { url: 'https://fixture.test/owned-fourth', name: '' });
+    assert.equal(limited.status, 409);
+    assert.equal((await limited.json()).code, 'QUOTA_EXCEEDED');
     const released = await owned(owner, 'release', null);
     assert.equal(released.status, 200);
     assert.deepEqual(await released.json(), { closed: 3, failed: 0 });
@@ -153,8 +159,46 @@ test('local daemon, real extension code against Chrome API fixture, CLI, Viewer 
     }
     await until(async () => (await (await view('inspect', idleSession)).json()).mode === 'closed');
     const idleLog = (await (await view('inspect', idleSession)).json()).logs.at(-1);
-    assert.deepEqual([idleLog.action, idleLog.outcome], ['auto-close', 'idle']);
+    assert.deepEqual([idleLog.action, idleLog.outcome], ['auto-close', 'round-idle']);
     await owned(idleOwner, 'release', null);
+  });
+  await context.test('new_round closes the previous round and starts a new group', async () => {
+    const owner = 'e'.repeat(32);
+    const firstRound = JSON.parse(await cliAs(owner, 'open', 'https://fixture.test/round-one', '第一轮', '--new-round'));
+    const joined = JSON.parse(await cliAs(owner, 'open', 'https://fixture.test/round-two', '子任务'));
+    assert.equal(joined.roundId, firstRound.roundId);
+    assert.equal(joined.round, '第一轮');
+    const secondRound = JSON.parse(await cliAs(owner, 'open', 'https://fixture.test/round-three', '第二轮', '--new-round'));
+    assert.notEqual(secondRound.roundId, firstRound.roundId);
+    assert.equal(secondRound.round, '第二轮');
+    await until(async () => (await (await view('inspect', firstRound.id)).json()).mode === 'closed');
+    await until(async () => (await (await view('inspect', joined.id)).json()).mode === 'closed');
+    assert.equal((await (await view('inspect', secondRound.id)).json()).mode, 'agent');
+    assert.ok(fixture.groups.some(group => group.title === '✨️ 第二轮'));
+    assert.deepEqual(JSON.parse(await cliAs(owner, 'round-end')), { closed: 1, kept: 0, failed: 0 });
+  });
+  await context.test('round_end ungroups human-held tabs instead of closing them', async () => {
+    const owner = 'f'.repeat(32);
+    const opened = JSON.parse(await cliAs(owner, 'open', 'https://fixture.test/human-round', '人工接管', '--new-round'));
+    await cliAs(owner, 'handoff', opened.id);
+    await until(async () => (await (await view('inspect', opened.id)).json()).mode === 'human');
+    assert.deepEqual(JSON.parse(await cliAs(owner, 'round-end')), { closed: 0, kept: 1, failed: 0 });
+    const info = await (await view('inspect', opened.id)).json();
+    assert.equal(info.mode, 'human');
+    assert.equal(info.roundEnded, true);
+    const tab = [...fixture.tabs.values()].find(item => item.url.endsWith('/human-round'));
+    assert.equal(tab.groupId, -1);
+    await view('resume', opened.id);
+    await until(async () => (await (await view('inspect', opened.id)).json()).mode === 'agent');
+    await cliAs(owner, 'close', opened.id);
+  });
+  await context.test('a tab closed outside TabFerre is marked external', async () => {
+    const owner = 'g'.repeat(32);
+    const opened = JSON.parse(await cliAs(owner, 'open', 'https://fixture.test/external-close', '外部关闭', '--new-round'));
+    const tab = [...fixture.tabs.values()].find(item => item.url.endsWith('/external-close'));
+    await fixture.chrome.tabs.remove(tab.id);
+    await until(async () => (await (await view('inspect', opened.id)).json()).closedReason === 'external');
+    assert.equal((await (await view('inspect', opened.id)).json()).mode, 'closed');
   });
   await context.test('core parity actions work through CLI and daemon', async () => {
     const tab = [...fixture.tabs.values()][0];
@@ -205,6 +249,8 @@ test('local daemon, real extension code against Chrome API fixture, CLI, Viewer 
     const child = JSON.parse(await cli('click', first, childLink.ref, '--new-tab'));
     assert.equal(child.newTabUrl, 'https://fixture.test/child');
     assert.equal(child.newTab.origin, 'https://fixture.test');
+    assert.ok(fixture.commands.some(call =>
+      call.method === 'Page.navigate' && call.args.referrer === 'https://fixture.test/'));
     await cli('close', child.newTab.id);
     await cli('press', first, 'Tab');
     await cli('mouse', first, 'move', '20', '30');
@@ -214,6 +260,10 @@ test('local daemon, real extension code against Chrome API fixture, CLI, Viewer 
     assert.ok(fixture.inputs.some(call => call.method === 'Input.dispatchMouseEvent'));
     await cli('keep-live', first, 'on');
     assert.equal(JSON.parse(await cli('inspect', first)).keepLive, true);
+    const keptLink = JSON.parse(await cli('snapshot', first)).nodes.find(node => node.role === 'link' && node.name === 'Child page');
+    const keptChild = JSON.parse(await cli('click', first, keptLink.ref, '--new-tab'));
+    assert.equal(JSON.parse(await cli('inspect', keptChild.newTab.id)).keepLive, true);
+    await cli('close', keptChild.newTab.id);
     await cli('set', first, 'viewport', '800', '600', '2');
     await cli('set', first, 'media', 'dark', 'reduced-motion');
     await cli('set', first, 'geo', '12.3', '45.6');
@@ -261,10 +311,13 @@ test('local daemon, real extension code against Chrome API fixture, CLI, Viewer 
     const [agent, other] = clients;
     assert.ok((await agent.listTools()).tools.some(tool => tool.name === 'tab_ferre_snapshot'));
     const tool = (client, name, args) => client.callTool({ name: `tab_ferre_${name}`, arguments: args });
-    mcpSession = JSON.parse((await tool(agent, 'open', {
-      url: 'https://fixture.test', task: '查阅资料', emoji: '🔍'
-    })).content[0].text).id;
-    assert.ok(fixture.groups.some(group => group.title === '🔍 查阅资料'));
+    const opened = JSON.parse((await tool(agent, 'open', {
+      url: 'https://fixture.test', name: '查阅资料', new_round: true
+    })).content[0].text);
+    mcpSession = opened.id;
+    assert.equal(opened.round, '查阅资料');
+    assert.ok(opened.roundId);
+    assert.ok(fixture.groups.some(group => group.title === '✨️ 查阅资料'));
     assert.deepEqual(JSON.parse((await tool(other, 'list', {})).content[0].text), []);
     assert.ok((await tool(other, 'snapshot', { session: mcpSession })).isError);
     assert.ok((await tool(agent, 'snapshot', { session: first })).isError);
@@ -281,6 +334,16 @@ test('local daemon, real extension code against Chrome API fixture, CLI, Viewer 
       session:mcpSession, by:'role', value:'button', action:'text'
     })).content[0].text).value, 'Read');
     assert.ok((await tool(agent, 'run_skill', { skill: '../outside.yaml', session: mcpSession })).isError);
+    const sibling = JSON.parse((await tool(agent, 'open', {
+      url: 'https://fixture.test/round-sibling', name: '子任务'
+    })).content[0].text);
+    assert.equal(sibling.roundId, opened.roundId);
+    assert.equal(sibling.round, '查阅资料');
+    const ended = JSON.parse((await tool(agent, 'round_end', {})).content[0].text);
+    assert.equal(ended.failed, 0);
+    assert.ok(ended.closed >= 2);
+    assert.equal(JSON.parse((await tool(agent, 'list', {})).content[0].text)
+      .filter(item => item.mode !== 'closed').length, 0);
     await agent.close();
     clients.splice(clients.indexOf(agent), 1);
     await until(async () => (await (await view('inspect', mcpSession)).json()).mode === 'closed');
@@ -472,5 +535,28 @@ test('local daemon, real extension code against Chrome API fixture, CLI, Viewer 
     await view('resume', second); await cli('close', second);
     assert.equal(JSON.parse(await cli('inspect', second)).mode, 'closed');
     assert.ok(readFileSync(join(home,'sessions',first,'state.json')).length);
+  });
+  await context.test('an update interrupts the command in flight and replaces the daemon', async () => {
+    const owner = 'e'.repeat(32);
+    const session = JSON.parse(await cliAs(owner, 'open', 'https://fixture.test/update')).id;
+    const tab = [...fixture.tabs.values()].find(item => item.url === 'https://fixture.test/update');
+    const input = JSON.parse(await cliAs(owner, 'snapshot', session)).nodes.find(node => node.role === 'textbox').ref;
+    const held = tab.cdp.pauseAction('fill');
+    const filling = cliAs(owner, 'fill', session, input, 'Before update')
+      .then(value => ({ value }), error => ({ error }));
+    await held.entered;
+    const stopped = await owned(owner, 'shutdown', null);
+    assert.equal(stopped.status, 200);
+    const body = await stopped.json();
+    assert.equal(body.stopped, true);
+    assert.equal(body.interrupted, 1);
+    held.release();
+    const outcome = await filling;
+    assert.ok(outcome.error, 'an interrupted command must not report success');
+    assert.match(outcome.error.message, /outcome unknown|Extension disconnected|Daemon connection failed/i);
+    await until(async () => { try { await cli('status'); return false; } catch { return true; } });
+    const restarted = JSON.parse(await cli('start'));
+    assert.equal(restarted.online, true);
+    await until(async () => JSON.parse(await cli('status')).extension);
   });
 });

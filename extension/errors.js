@@ -1,0 +1,50 @@
+// Error codes shared with src/errors.js. The extension ships separately, so the strings are
+// duplicated here and checked by test/errors.test.js.
+export const codes = Object.freeze({
+  INVALID_REQUEST: 'INVALID_REQUEST',
+  FORBIDDEN: 'FORBIDDEN',
+  UNKNOWN_SESSION: 'UNKNOWN_SESSION',
+  NO_SUCH_TAB: 'NO_SUCH_TAB',
+  TAB_BUSY: 'TAB_BUSY',
+  QUOTA_EXCEEDED: 'QUOTA_EXCEEDED',
+  ROUND_BUSY: 'ROUND_BUSY',
+  HUMAN_CONTROL: 'HUMAN_CONTROL',
+  ORIGIN_MISMATCH: 'ORIGIN_MISMATCH',
+  DOCUMENT_LOADING: 'DOCUMENT_LOADING',
+  DOCUMENT_CHANGED: 'DOCUMENT_CHANGED',
+  STALE_REF: 'STALE_REF',
+  LOCATOR_NOT_UNIQUE: 'LOCATOR_NOT_UNIQUE',
+  UNKNOWN_ACTION: 'UNKNOWN_ACTION',
+  UNSUPPORTED_KEY: 'UNSUPPORTED_KEY',
+  PERMISSION_REQUIRED: 'PERMISSION_REQUIRED',
+  RESULT_TOO_LARGE: 'RESULT_TOO_LARGE',
+  WAIT_TIMEOUT: 'WAIT_TIMEOUT',
+  COMMAND_TIMEOUT: 'COMMAND_TIMEOUT',
+  OUTCOME_UNKNOWN: 'OUTCOME_UNKNOWN',
+  EXTENSION_OFFLINE: 'EXTENSION_OFFLINE',
+  DAEMON_OFFLINE: 'DAEMON_OFFLINE',
+  ACTION_FAILED: 'ACTION_FAILED'
+});
+
+export class TabError extends Error {
+  constructor(code, message, cause) {
+    super(message);
+    this.name = 'TabError';
+    this.code = code;
+    if (cause) this.cause = cause;
+  }
+}
+
+// Page and CDP errors still arrive as messages. Map the few that drive retry/control decisions;
+// everything else stays a generic action failure.
+export function codeFor(error) {
+  if (typeof error?.code === 'string' && error.code) return error.code;
+  const message = String(error?.message ?? error ?? '');
+  if (message.startsWith('Document loading')) return codes.DOCUMENT_LOADING;
+  if (message.startsWith('Document changed')) return codes.DOCUMENT_CHANGED;
+  if (message.startsWith('Stale or disabled ref')) return codes.STALE_REF;
+  if (message.startsWith('Human has control')) return codes.HUMAN_CONTROL;
+  if (message.startsWith('No such managed tab')) return codes.NO_SUCH_TAB;
+  if (message.includes('session origin') || message.startsWith('Origin mismatch')) return codes.ORIGIN_MISMATCH;
+  return codes.ACTION_FAILED;
+}

@@ -3,7 +3,7 @@ import { existsSync, writeFileSync } from 'node:fs';
 import { extname, join } from 'node:path';
 import { base, settings } from '../src/config.js';
 import { client } from '../src/client.js';
-import { ensureRunning, installResident, onDemand, residentStatus, startService, stopService, uninstallService } from '../src/service.js';
+import { ensureRunning, installResident, onDemand, residentStatus, startService, stopService, uninstallService, updateService } from '../src/service.js';
 import { installedDir, prepareExtension } from '../src/installation.js';
 import { validateAction } from '../src/actions.js';
 import { listSkills, runSkill } from '../src/skills.js';
@@ -14,7 +14,7 @@ A lightweight MCP plugin that ferries agent commands to concurrent browser tabs.
 
   tab-ferre setup | start | serve | status | stop | resident on|off|status
   tab-ferre extension-path | viewer
-  tab-ferre open URL [NAME] | list | inspect SESSION
+  tab-ferre open URL [NAME] [--new-round] | list | inspect SESSION [--sections LIST]
   tab-ferre snapshot SESSION [--interactive] [--compact] [--depth N] [--selector CSS]
   tab-ferre read SESSION | get SESSION KIND [REF|SELECTOR] [--attr NAME]
   tab-ferre is SESSION visible|enabled|checked REF
@@ -34,7 +34,7 @@ A lightweight MCP plugin that ferries agent commands to concurrent browser tabs.
   tab-ferre dialog SESSION status|accept|dismiss [TEXT]
   tab-ferre console|errors SESSION [--clear]
   tab-ferre set SESSION viewport|device|geo|offline|media|headers|credentials ARGS...
-  tab-ferre handoff SESSION | close [SESSION]
+  tab-ferre handoff SESSION | close [SESSION] | round-end
   tab-ferre skill list | skill run NAME@VERSION SESSION
   tab-ferre mcp
 
@@ -102,7 +102,7 @@ async function main() {
   const raw = client(process.env.TAB_FERRE_OWNER), call = onDemand(raw);
   if (command === 'start') return startService(raw);
   if (command === 'setup') {
-    const note = await installResident(raw);
+    const { note } = await updateService(raw);
     return [note, await prepareExtension(await ensureRunning(raw))].filter(Boolean).join('\n');
   }
   if (command === 'viewer') { await ensureRunning(raw); return `${base}/#${settings().viewer}`; }
@@ -117,11 +117,20 @@ async function main() {
   }
   if (command === 'list') return call(command);
   if (command === 'close' && args.length === 0) return call('release');
+  if (command === 'round-end') return call('round_end');
   if (command === 'skill' && args[0] === 'list') return listSkills();
   if (command === 'skill' && args[0] === 'run' && args.length === 3) return runSkill(call, args[2], args[1]);
-  if (command === 'open' && args.length >= 1 && args.length <= 2)
-    return call('open', null, { url: args[0], name: args[1] || '' });
-  if (command === 'inspect' && args.length === 1) return call(command, args[0]);
+  if (command === 'open') {
+    const newRound = args.includes('--new-round');
+    const positional = args.filter(item => item !== '--new-round');
+    if (positional.length >= 1 && positional.length <= 2)
+      return call('open', null, { url: positional[0], name: positional[1] || '', new_round: newRound });
+  }
+  if (command === 'inspect') {
+    const { positional, values } = options(args);
+    if (positional.length !== 1) throw new Error('Expected SESSION');
+    return call(command, positional[0], values.sections ? { sections: values.sections.split(',').filter(Boolean) } : {});
+  }
 
   if (command === 'snapshot') {
     const { positional, values } = options(args, ['interactive', 'compact']);
@@ -305,6 +314,6 @@ try {
   const result = await main();
   if (result !== undefined) console.log(typeof result === 'string' ? result : JSON.stringify(result, null, 2));
 } catch (error) {
-  console.error(`tab-ferre: ${error.message}`);
+  console.error(`tab-ferre: ${error.code ? `[${error.code}] ` : ''}${error.message}`);
   process.exitCode = 1;
 }

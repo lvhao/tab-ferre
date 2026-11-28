@@ -2,7 +2,8 @@ import { readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { WebSocketServer } from 'ws';
-import { address, equal, fail, home, secret } from './config.js';
+import { address, equal, home, secret } from './config.js';
+import { fail, statusFor } from './errors.js';
 import { redeemTicket } from './installation.js';
 
 export class Bridge {
@@ -59,7 +60,7 @@ export class Bridge {
             if (msg.type !== 'result' || !entry) return;
             this.pending.delete(msg.id);
             clearTimeout(entry.timer);
-            if (msg.error) entry.reject(fail(String(msg.error).slice(0, 300), 409));
+            if (msg.error) entry.reject(fail(String(msg.error).slice(0, 300), statusFor(msg.code), msg.code || 'ACTION_FAILED'));
             else entry.resolve(msg.value);
           } catch { ws.terminate(); }
         });
@@ -69,7 +70,7 @@ export class Bridge {
           this.ws = null;
           for (const { reject, timer } of this.pending.values()) {
             clearTimeout(timer);
-            reject(fail('Extension disconnected; outcome unknown, observe before retrying', 503));
+            reject(fail('Extension disconnected; outcome unknown, observe before retrying', 503, 'OUTCOME_UNKNOWN'));
           }
           this.pending.clear();
         });
@@ -77,12 +78,12 @@ export class Bridge {
     });
   }
   call(session, action, args = {}) {
-    if (!this.ws || this.ws.readyState !== 1) throw fail('Chrome extension offline; open Chrome and reload TabFerre', 503);
+    if (!this.ws || this.ws.readyState !== 1) throw fail('Chrome extension offline; open Chrome and reload TabFerre', 503, 'EXTENSION_OFFLINE');
     const ws = this.ws, id = randomUUID();
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
-        reject(fail('Bridge timed out; outcome unknown, inspect the tab before retrying', 504));
+        reject(fail('Bridge timed out; outcome unknown, inspect the tab before retrying', 504, 'OUTCOME_UNKNOWN'));
       }, this.timeoutMs);
       this.pending.set(id, { resolve, reject, timer });
       ws.send(JSON.stringify({ type: 'command', id, session, action, args }));
