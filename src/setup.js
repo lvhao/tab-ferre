@@ -10,6 +10,7 @@ import { activateRuntime, buildId, rollbackRuntime, runtimeDir, stageRuntime } f
 import { installationLock } from './install-state.js';
 import { readJson, writeJson } from './files.js';
 import { clientSelection, installClients } from './agent-clients.js';
+import { prepareExtensionPage } from './chrome-profile.js';
 
 const exec = promisify(execFile);
 const idPattern = /^[a-p]{32}$/;
@@ -75,7 +76,7 @@ export async function waitForBuild(call, build, { timeoutMs = 12000 } = {}) {
 }
 
 export async function setup({
-  source = root, extension = 'auto', id, clients = 'auto', autoUpdate,
+  source = root, extension = 'auto', id, clients = 'auto', autoUpdate, openExtensionPage = false,
   call = client(), register = installClients, verify = verifyRuntime, locked = false
 } = {}) {
   if (Number(process.versions.node.split('.')[0]) < 22)
@@ -149,6 +150,9 @@ export async function setup({
         ? 'Confirm Add to Chrome in the Web Store, then let the agent resume verification'
         : 'Load this unpacked extension (or reload it if already installed), then let the agent resume verification'
     });
+    const unpacked = next.find(item => item.code === 'LOAD_UNPACKED_EXTENSION');
+    if (openExtensionPage && unpacked)
+      unpacked.browser = prepareExtensionPage({ directory: installedDir });
     return {
       ok: true, ready: connected && next.every(item => item.actor !== 'agent'),
       state: next.some(item => item.actor === 'agent') ? 'agent_action_required' : connected ? 'ready' : 'needs_human',

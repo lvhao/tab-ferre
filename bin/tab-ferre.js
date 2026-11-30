@@ -15,8 +15,9 @@ const [command = 'help', ...args] = process.argv.slice(2);
 const help = `TabFerre — An agent plugin to operate multiple browser tabs
 A lightweight MCP plugin that ferries agent commands to concurrent browser tabs.
 
-  tab-ferre setup [--json] [--client auto|none|codex|claude|codex,claude]
+  tab-ferre setup [--json] [--client auto|none|id[,id]]
                   [--extension auto|store|unpacked] [--extension-id ID] [--auto-update[=false]]
+                  [--open-extension-page]
   tab-ferre update [--json] | start | status | doctor [--json]
   setup, update and doctor print a human summary; pass --json for the structured result.
   tab-ferre guide | install-guide | extension-path | version
@@ -129,12 +130,13 @@ async function main() {
   const raw = client(process.env.TAB_FERRE_OWNER), call = onDemand(raw);
   if (command === 'start') return ensureSocketHost(raw);
   if (command === 'setup') {
-    const { positional, values } = options(args, ['json', 'auto-update']);
-    if (positional.length || Object.keys(values).some(key => !['json', 'client', 'extension', 'extension-id', 'auto-update'].includes(key)))
+    const { positional, values } = options(args, ['json', 'auto-update', 'open-extension-page']);
+    if (positional.length || Object.keys(values).some(key => !['json', 'client', 'extension', 'extension-id', 'auto-update', 'open-extension-page'].includes(key)))
       throw new Error('Invalid setup options; run tab-ferre help');
     if (!dependenciesInstalled()) installDependencies();
     const result = await (await import('../src/setup.js')).setup({
-      clients: values.client, extension: values.extension, id: values['extension-id'], autoUpdate: values['auto-update'], call: raw
+      clients: values.client, extension: values.extension, id: values['extension-id'], autoUpdate: values['auto-update'],
+      openExtensionPage: values['open-extension-page'], call: raw
     });
     return values.json ? result : setupReport(result);
   }

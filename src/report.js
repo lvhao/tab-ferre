@@ -5,10 +5,21 @@
 const mode = extension => extension?.mode === 'store' ? '商店版' : '开发版';
 
 const handlers = {
-  LOAD_UNPACKED_EXTENSION: item => [
-    '打开 chrome://extensions，开启右上角「开发者模式」，加载 TabFerre；已经加载过就点「重新加载」。',
-    ...(item.directory ? [`扩展目录：${item.directory}`] : [])
-  ],
+  LOAD_UNPACKED_EXTENSION: item => {
+    const browser = item.browser;
+    if (!browser) return [
+      '打开 chrome://extensions，开启右上角「开发者模式」，加载 TabFerre；已经加载过就点「重新加载」。',
+      ...(item.directory ? [`扩展目录：${item.directory}`] : [])
+    ];
+    const lines = [browser.opened ? '已在 Chrome 打开 chrome://extensions。' : '打开 chrome://extensions。'];
+    if (browser.developerMode?.changed) lines.push('已自动开启开发者模式。');
+    else if (browser.developerMode?.reason === 'CHROME_RUNNING') lines.push('Chrome 正在运行，开发者模式请手动开启。');
+    else lines.push('未能自动开启开发者模式，请手动开启。');
+    if (browser.copied) lines.push('扩展目录已复制到剪贴板。');
+    lines.push('点「加载已解压的扩展程序」，按 ⌘⇧G / Ctrl+L 粘贴路径并选中目录；已经加载过就点「重新加载」。');
+    if (item.directory) lines.push(`扩展目录：${item.directory}`);
+    return lines;
+  },
   INSTALL_STORE_EXTENSION: item => [
     item.url ? `打开 ${item.url}，点击「添加到 Chrome」并确认权限。` : '在 Chrome 应用商店安装 TabFerre 扩展。'
   ],

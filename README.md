@@ -33,7 +33,7 @@ npx -y tab-ferre@latest setup
 
 setup 会安装本地运行时、native host 和 skill，并自动注册检测到的 Codex、Claude Code、Claude Desktop、Cursor、Windsurf、VS Code、Gemini CLI、Qwen Code、Trae、Qoder、CodeBuddy 等 20 余个客户端；完整列表与手动配置见 [docs/reference.md](docs/reference.md)。
 
-Chrome 扩展商店尚未上线，setup 会返回本地扩展目录（默认 `~/.tab-ferre/chrome-extension`）：在 `chrome://extensions` 开启「开发者模式」并加载该目录。私有 Node、客户端注册失败与 `UPDATE_BUSY` 等处理见 [INSTALL.md](INSTALL.md)；更新用 `tab-ferre update --json`。
+Chrome 扩展商店尚未上线，setup 会返回本地扩展目录（默认 `~/.tab-ferre/chrome-extension`）：在 `chrome://extensions` 开启「开发者模式」并加载该目录。加 `--open-extension-page` 时（需 Chrome 已退出），setup 会自动开启开发者模式、打开扩展页并把目录复制到剪贴板，你只需点「加载已解压的扩展程序」并选中目录。私有 Node、客户端注册失败与 `UPDATE_BUSY` 等处理见 [INSTALL.md](INSTALL.md)；更新用 `tab-ferre update --json`。
 
 ## 使用
 

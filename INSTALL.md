@@ -32,7 +32,10 @@ to the user. Resume verification after the user finishes that confirmation.
      returned `mcp` configuration. Preserve unrelated client settings.
    - `actor: human`: open the returned Chrome URL with the available approved
      browser path, then hand off for Chrome's installation/permission confirmation.
-     Keep the question limited to that confirmation.
+     Keep the question limited to that confirmation. When Chrome is closed,
+     running setup with `--open-extension-page` enables developer mode, opens
+     `chrome://extensions` and copies the unpacked directory; the human still
+     selects the directory and confirms.
    - The store URL and ID come from the installer. A release without a configured
      store ID returns the unpacked directory and developer-mode handoff instead.
      This is a development build, not a completed store release.
