@@ -6,7 +6,7 @@
 
 **让 Agent 在你日常的 Chrome 里使用后台标签，而不是另起一个浏览器。**
 
-TabFerre 是一个 MCP 插件与 Agent skill：Chrome 扩展在用户日常 Chrome 中创建后台标签并分组，本地 native host 负责路由、日志与控制权，CLI 与 stdio MCP 共用同一个 host。不含模型，不导出 Cookie，也不接管已有标签。
+TabFerre 是一个 MCP 插件与 Agent skill：Chrome 扩展在你日常的 Chrome 中创建后台标签并分组，本地 native host 负责路由、日志与控制权，CLI 与 stdio MCP 共用同一个 host。不含模型，不导出 Cookie，也不接管已有标签。
 
 > **发布准备中**：npm 与 Chrome 商店尚未上线，当前用源码安装；发布后入口为 `npx -y tab-ferre@latest setup`。
 
@@ -25,20 +25,22 @@ TabFerre 不是独立沙箱浏览器、远程浏览器服务或带模型的浏�
 
 要求 macOS / Linux、桌面 Chrome 120+、Node.js 22+；Windows native host 尚未支持。
 
-交给 Agent：把 [INSTALL.md](INSTALL.md) 发给它，或直接说「帮我安装 TabFerre，需要 Chrome 授权时交给我」。
+**交给 Agent**：把 [INSTALL.md](INSTALL.md) 发给它，或直接说「帮我安装 TabFerre，需要 Chrome 授权时交给我」。
 
-源码安装：
+**源码安装**：
 
 ```sh
 npm ci
 node bin/tab-ferre.js setup
 ```
 
-然后在 `chrome://extensions` 开启「开发者模式」，加载 `~/.tab-ferre/chrome-extension`。客户端注册、私有 Node 与故障处理见 [INSTALL.md](INSTALL.md)。
+setup 会安装本地运行时、native host 和 skill，并自动注册检测到的 Codex / Claude Code；其他 MCP 客户端见 [docs/reference.md](docs/reference.md)。
+
+然后在 `chrome://extensions` 开启「开发者模式」，加载 `~/.tab-ferre/chrome-extension`。私有 Node、客户端注册失败与 `UPDATE_BUSY` 等处理见 [INSTALL.md](INSTALL.md)；更新用 `tab-ferre update --json`。
 
 ## 使用
 
-`tab-ferre` 指已安装的 CLI；源码目录用 `node bin/tab-ferre.js`。
+`tab-ferre` 指已安装的 CLI，源码目录用 `node bin/tab-ferre.js`；`SESSION` 是 `open` 返回的会话 ID。
 
 ```sh
 tab-ferre open https://example.org "查资料" --new-round
@@ -47,9 +49,12 @@ tab-ferre click SESSION REF
 tab-ferre round-end
 ```
 
-首次 `open` 传 `name` 和 `--new-round` 创建 `✨️ name` 分组；`snapshot` 发布元素引用，导航或文档变化后需重新快照；`handoff` 或页面边缘入口把标签交给用户；`round-end` 关闭本轮 Agent 标签。
+- `open`：首次传 `name` 和 `--new-round` 创建 `✨️ name` 分组；同一轮的后续 `open` 自动并入。
+- `snapshot`：发布页面语义结构与元素引用；导航或文档变化后引用失效，需重新快照。
+- `handoff`：把标签交给用户，也可以由用户从页面边缘接管；交还后 Agent 重新快照。
+- `round-end`：关闭本轮 Agent 标签并移除分组；人工接管的标签只解除分组、不关闭。
 
-装好后也可以直接对 Agent 说「用 TabFerre 打开 …」。更新用 `tab-ferre update --json`。
+装好后直接对 Agent 说「用 TabFerre 打开 …」即可。
 
 ## 安全
 
