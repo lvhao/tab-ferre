@@ -5,7 +5,7 @@ import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { home, root } from './config.js';
 
 export const runtimeDir = join(home, 'runtime');
-const packaged = ['bin', 'src', 'extension', 'skills', 'skill', 'README.md', 'INSTALL.md', 'CONTEXT.md', 'package.json'];
+const packaged = ['bin', 'src', 'extension', 'skills', 'skill', 'docs', 'README.md', 'INSTALL.md', 'CONTEXT.md', 'package.json'];
 // Only what actually runs the host: editing docs must not restart it.
 const hashed = ['bin', 'src', 'extension', 'skills', 'package.json', 'package-lock.json'];
 // Specifiers the installed runtime must be able to import. Resolving from this module keeps the
