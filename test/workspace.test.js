@@ -181,6 +181,28 @@ test('inventory reconciliation closes sessions the extension no longer holds', a
   assert.equal(info.closedReason, 'external');
 });
 
+test('closed and still-opening sessions do not report human control', async () => {
+  const { workspace, archive, now } = fixture();
+  const opened = await workspace.open(owner, { url: 'https://fixture.test/one', name: '轮次', new_round: true }, now());
+  const session = archive.get(opened.id);
+  session.mode = 'opening';
+  await assert.rejects(workspace.perform({ owner }, opened.id, 'snapshot', {}), error => error.code === 'DOCUMENT_LOADING');
+  workspace.bridgeEvent({ type: 'inventory', sessions: [] });
+  await assert.rejects(workspace.perform({ owner }, opened.id, 'snapshot', {}), error => error.code === 'NO_SUCH_TAB');
+});
+
+test('handoff is safe to repeat while a real human takeover continues to block actions', async () => {
+  const { workspace, bridge, now } = fixture();
+  const opened = await workspace.open(owner, { url: 'https://fixture.test/one', name: '轮次', new_round: true }, now());
+  workspace.bridgeEvent({ type: 'event', session: opened.id, mode: 'human' });
+  const count = bridge.calls.length;
+  assert.deepEqual(await workspace.perform({ owner }, opened.id, 'handoff', {}), { mode: 'human' });
+  assert.equal(bridge.calls.length, count);
+  await assert.rejects(workspace.perform({ owner }, opened.id, 'snapshot', {}), error => error.code === 'HUMAN_CONTROL');
+  workspace.bridgeEvent({ type: 'event', session: opened.id, mode: 'agent' });
+  assert.ok((await workspace.perform({ owner }, opened.id, 'snapshot', {})).snapshotId);
+});
+
 test('sessions stay inside their owner', async () => {
   const { workspace, now } = fixture();
   const opened = await workspace.open(owner, { url: 'https://fixture.test/one', name: '轮次', new_round: true }, now());

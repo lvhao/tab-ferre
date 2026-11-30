@@ -305,8 +305,15 @@ export function createWorkspace({ archive, bridge, policy, now = () => Date.now(
       validateAction(action, args);
       if (action === 'navigate' && webUrl(args.url).origin !== session.origin)
         throw fail('Navigation outside the session origin', 400, codes.ORIGIN_MISMATCH);
-      if (session.mode === 'closed' || session.mode !== 'agent')
-        throw fail('Session is not under agent control', 409, codes.HUMAN_CONTROL);
+      if (session.mode === 'closed')
+        throw fail('Session is closed; open a new tab', 404, codes.NO_SUCH_TAB);
+      if (session.mode === 'opening')
+        throw fail('Session is still opening; inspect it before retrying', 409, codes.DOCUMENT_LOADING);
+      if (session.mode !== 'agent') {
+        if (action === 'handoff' && session.mode === 'human') return { mode: 'human' };
+        throw fail('The user has control; wait for them to click “交还 Agent” in the page dock, then take a fresh snapshot',
+          409, codes.HUMAN_CONTROL);
+      }
       if (busy.has(id) && action !== 'handoff')
         throw fail('Session is busy; retry after observing it', 409, codes.TAB_BUSY);
       const exclusive = action !== 'handoff';

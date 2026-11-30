@@ -76,7 +76,11 @@ export class ManagedTabs {
         const current = await this.#browser(entry).tabs.get(tab);
         if (current.url === 'about:blank' && current.pendingUrl) return;
         if (new URL(current.url).origin !== entry.origin && current.url !== 'about:blank') {
-          if (entry.mode === 'agent') await this.#setMode(entry, 'human');
+          // A redirect changes the document's scope, not who owns the tab. Drop the
+          // debugger and old refs while away; #scope rejects commands until the page
+          // returns. Only an actual takeover should require the user to return control.
+          await this.#releaseFocus(entry);
+          await this.#detach(entry);
         } else if (current.status === 'complete') await this.#install(entry);
       });
     });
@@ -255,7 +259,9 @@ export class ManagedTabs {
     await this.#allowed(entry.origin, this.#browser(entry));
     const tab = await this.#browser(entry).tabs.get(entry.tab);
     if (tab.pendingUrl || !tab.url || tab.url === 'about:blank') throw new TabError(codes.DOCUMENT_LOADING, 'Document loading; request a fresh snapshot');
-    if (new URL(tab.url).origin !== entry.origin) throw new TabError(codes.ORIGIN_MISMATCH, 'Tab left its session origin; human intervention required');
+    if (new URL(tab.url).origin !== entry.origin)
+      throw new TabError(codes.ORIGIN_MISMATCH,
+        `Tab left its session origin (${entry.origin} → ${new URL(tab.url).origin}); wait for it to return or open the destination in a new session`);
     return tab;
   }
   async #message(entry, action, args = {}, cleanup = false) {
