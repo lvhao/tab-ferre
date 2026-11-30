@@ -49,7 +49,24 @@ MCP 进程会定时发送 owner 心跳，并在 stdin 结束或进程正常退�
 
 ## MCP 客户端
 
-两种安装方式的 setup 都会自动注册检测到的 Codex / Claude Code，通常无需手动编辑配置。通过 `--client` 可以只选择一个客户端；注册失败时，查看安装结果中的 `clients`、`next`，也可按下方步骤手动配置。
+setup 会自动注册检测到的客户端，通常无需手动编辑配置：
+
+| 类型 | 客户端 |
+| --- | --- |
+| CLI 命令 | Codex、Claude Code |
+| `mcpServers` JSON | Claude Desktop、Cursor、Windsurf、Gemini CLI、Qwen Code、Qoder（含 CN）、Trae（含 CN）、CodeBuddy、Kiro、Junie、Factory Droid、Cline、Roo Code、Kilo Code |
+| 其他结构 | OpenCode（`mcp`，local）、VS Code（`servers`，stdio）、Zed（`context_servers`）、Continue（`mcpServers` 列表）、Goose（`extensions`）、Amp（`amp.mcpServers`） |
+
+只写入已检测到的客户端（配置文件或应用目录存在），只增改 `tab-ferre` 一项，保留原有内容。`--client auto|none|id[,id]` 控制范围；注册失败时，查看安装结果中的 `clients`、`next`，也可按下方步骤手动配置。
+
+以下客户端只有 UI 或项目级配置，setup 不自动写入：
+
+| 客户端 | 入口 |
+| --- | --- |
+| 通义灵码 | 个人设置 → MCP 服务，编辑 `lingma_mcp.json` |
+| 文心快码 Comate | 项目级 `.baidu-comate/mcp.json`（部分版本为 `.comate/mcp.json`） |
+| CodeGeeX、iFlow CLI、Kimi Code | 按客户端文档手动添加 `command` / `args` 的 stdio 条目 |
+| Warp、GitHub Copilot CLI、LM Studio | 在客户端设置或配置文件中手动添加 |
 
 ### Codex / Claude Code 手动注册
 

@@ -66,7 +66,7 @@ test('legacy hosts request setup with Chrome closed instead of an endless restar
 test('client registration uses absolute paths and separate argument arrays', async () => {
   const calls = [];
   const result = await installClients({
-    selection: 'auto', runtime: '/path with spaces/runtime',
+    selection: 'auto', runtime: '/path with spaces/runtime', home: directory,
     find: name => `/agents/${name}`,
     run: async (executable, args) => { calls.push({ executable, args }); }
   });

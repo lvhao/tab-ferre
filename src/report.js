@@ -25,7 +25,7 @@ function summary(result) {
   const clients = result.clients || [];
   if (clients.length)
     lines.push(`客户端：${clients.map(item =>
-      `${item.client} ${item.ok ? (item.existing ? '已注册' : '已接入') : '未接入'}`).join('，')}`);
+      `${item.label || item.client} ${item.ok ? (item.existing ? '已注册' : '已接入') : '未接入'}`).join('，')}`);
   return lines;
 }
 
