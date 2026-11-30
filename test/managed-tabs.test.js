@@ -171,6 +171,47 @@ test('debugger detachment rejects queued navigation and invalidates the previous
   assert.notEqual(field(await tabs.execute('first','snapshot')),old);
 });
 
+test('temporary external redirects preserve agent control and recover on returning to the session origin', async context => {
+  const { tabs,host,browserTab,events } = await fixture(context);
+  const original = await tabs.execute('first','snapshot');
+  await host.chrome.tabs.update(browserTab.id,{ url:'https://other.test/redirect' });
+  // The update event and the next command use the same per-session queue.
+  for (let attempt = 0; attempt < 3; attempt++)
+    await assert.rejects(tabs.execute('first','snapshot'), error => {
+      assert.equal(error.code, 'ORIGIN_MISMATCH', `unexpected control error: ${error.message}`);
+      return true;
+    });
+  assert.equal(host.attached.size,0);
+  assert.equal(events.some(event => event.mode === 'human'), false);
+  await host.chrome.tabs.update(browserTab.id,{ url:'https://fixture.test/return' });
+  const returned = await tabs.execute('first','snapshot');
+  assert.notEqual(returned.document,original.document);
+  await assert.rejects(tabs.execute('first','fill',{ ref:field(original),text:'Old document' }),/Stale/);
+  await tabs.execute('first','fill',{ ref:field(returned),text:'Returned' });
+  assert.equal(browserTab.dom.window.document.querySelector('input').value,'Returned');
+});
+
+test('a redirected agent tab can still be closed without claiming the user took over', async context => {
+  const { tabs,host,browserTab } = await fixture(context);
+  await tabs.execute('first','snapshot');
+  await host.chrome.tabs.update(browserTab.id,{ url:'https://other.test/redirect' });
+  assert.deepEqual(await tabs.execute('first','close'),{ mode:'closed' });
+  assert.deepEqual(await tabs.inventory(),[]);
+  assert.equal(host.tabs.has(browserTab.id),false);
+});
+
+test('an explicit handoff during an external redirect still requires the user to return control', async context => {
+  const { tabs,host,browserTab } = await fixture(context);
+  await tabs.execute('first','snapshot');
+  await host.chrome.tabs.update(browserTab.id,{ url:'https://other.test/redirect' });
+  await tabs.execute('first','handoff');
+  await host.chrome.tabs.update(browserTab.id,{ url:'https://fixture.test/return' });
+  await assert.rejects(tabs.execute('first','snapshot'), error => error.code === 'HUMAN_CONTROL');
+  assert.equal(host.attached.size,0);
+  await switchMode(tabs,host,browserTab,'first','human');
+  assert.ok((await tabs.execute('first','snapshot')).nodes.length);
+});
+
 test('navigation, external redirects and forged page switches go through the same tab rules', async context => {
   const { tabs,host,browserTab } = await fixture(context);
   const original = await tabs.execute('first','snapshot');
@@ -182,11 +223,11 @@ test('navigation, external redirects and forged page switches go through the sam
   await assert.rejects(tabs.execute('first','fill',{ ref:field(original),text:'Stale navigation' }),/Stale/);
   assert.notEqual((await tabs.execute('first','snapshot')).document,original.document);
   await host.chrome.tabs.update(browserTab.id,{ url:'https://other.test/callback' });
-  await until(async () => (await tabs.inventory())[0].mode === 'human');
+  await assert.rejects(tabs.execute('first','snapshot'), error => error.code === 'ORIGIN_MISMATCH');
   // A page that left the session origin cannot use the in-page switch to resume.
-  await assert.rejects(switchMode(tabs,host,browserTab,'first','human'),/Not a managed tab/);
+  await assert.rejects(switchMode(tabs,host,browserTab,'first','agent'),/Not a managed tab/);
   await host.chrome.tabs.update(browserTab.id,{ url:'https://fixture.test/return' });
-  await switchMode(tabs,host,browserTab,'first','human');
+  assert.ok((await tabs.execute('first','snapshot')).nodes.length);
   assert.deepEqual(await tabs.inventory(),[{ id:'first',mode:'agent' }]);
 });
 
