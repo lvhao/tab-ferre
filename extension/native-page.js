@@ -1,5 +1,6 @@
 import { codes, TabError } from './errors.js';
 import { isHighRisk } from './policy.js';
+import { NativeInput } from './input.js';
 
 const sleep = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds));
 const trim = value => String(value ?? '').replace(/\s+/g, ' ').trim().slice(0, 240);
@@ -14,20 +15,6 @@ const interactiveRoles = new Set([
   'textbox', 'treeitem'
 ]);
 const frameRoles = new Set(['Iframe', 'iframe', 'IframePresentational']);
-// Punctuation needs the key's US-layout code and virtual key code; charCodeAt returns a
-// different value and would make a period look like Delete to page listeners.
-const punctuationCodes = {
-  '.':['Period',190,false], ',':['Comma',188,false], '/':['Slash',191,false], ';':['Semicolon',186,false],
-  "'":['Quote',222,false], '[':['BracketLeft',219,false], ']':['BracketRight',221,false],
-  '\\':['Backslash',220,false], '-':['Minus',189,false], '=':['Equal',187,false], '`':['Backquote',192,false],
-  '!':['Digit1',49,true], '@':['Digit2',50,true], '#':['Digit3',51,true], '$':['Digit4',52,true],
-  '%':['Digit5',53,true], '^':['Digit6',54,true], '&':['Digit7',55,true], '*':['Digit8',56,true],
-  '(':['Digit9',57,true], ')':['Digit0',48,true], '_':['Minus',189,true], '+':['Equal',187,true],
-  '{':['BracketLeft',219,true], '}':['BracketRight',221,true], '|':['Backslash',220,true],
-  ':':['Semicolon',186,true], '"':['Quote',222,true], '<':['Comma',188,true], '>':['Period',190,true],
-  '?':['Slash',191,true], '~':['Backquote',192,true]
-};
-
 function normalizeSnapshotArgs(publish, options) {
   if (publish && typeof publish === 'object')
     return { publish: publish.publish !== false && options !== false, options: publish };
@@ -54,11 +41,6 @@ function frameOrigin(frame, inherited) {
   const declared = String(frame.securityOrigin || '');
   if (declared && declared !== 'null') return declared;
   return inherited;
-}
-
-function globMatches(value, pattern) {
-  const expression = String(pattern).replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.');
-  return new RegExp(`^${expression}$`).test(String(value));
 }
 
 function compareText(actual, expected, exact = false) {
@@ -654,12 +636,12 @@ export class NativePage {
   #humanize;
   #pointer;
   #viewport;
-  #inputMs;
-  constructor(send, verify, origin, { inputMs = 2_500 } = {}) {
+  #inputs;
+  constructor(send, verify, origin, { inputMs = 2_500, input } = {}) {
     this.#send = send;
     this.#verify = verify;
     this.#origin = origin;
-    this.#inputMs = inputMs;
+    this.#inputs = input || new NativeInput(send, { timeoutMs:inputMs });
     this.#prefix = crypto.randomUUID();
     this.#sequence = 0;
     this.#refs = new Map();
@@ -670,15 +652,8 @@ export class NativePage {
   }
   // A native input dispatch can wait on a renderer that never acknowledges it. Bound each
   // event so a stalled pointer or key degrades to the synthetic action instead of wedging.
-  #input(method, args, timeoutMs = this.#inputMs) {
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error(`${method.replace(/^Input\./, '')} stalled`)), timeoutMs);
-      timer?.unref?.();
-      this.#send(method, args).then(
-        value => { clearTimeout(timer); resolve(value); },
-        error => { clearTimeout(timer); reject(error); }
-      );
-    });
+  #input(method, args, timeoutMs) {
+    return this.#inputs.dispatch(method, args, timeoutMs);
   }
   async #discoverFrames(identity) {
     const { frameTree } = await this.#send('Page.getFrameTree');
@@ -809,73 +784,20 @@ export class NativePage {
     return point;
   }
   async #typeText(entry, value, { replace = false, expected } = {}) {
-    const characters = [...String(value)];
     try {
       await this.#callElement(entry, 'guard');
       await this.#callElement(entry, 'focus');
-    } catch {
-      return false;
-    }
-    if (replace) await this.#callElement(entry, 'fill', { text: '' });
+    } catch { return false; }
+    if (replace) await this.#callElement(entry, 'fill', { text:'' });
     let typed = 0;
-    // People type in short bursts: a run of quick keystrokes, then a beat at a
-    // word or sentence boundary. CJK arrives as whole IME commits - one text
-    // event per 2-6 character segment, the way a pinyin input method commits a
-    // composition - never one insertText per character. Both the burst rhythm
-    // and the segment commits are faster than uniform per-character pacing and
-    // closer to real input traces.
-    let run = 0;
-    let runLength = 3 + Math.floor(Math.random() * 6);
-    const pace = async (character, isLast, boundary = false) => {
-      if (isLast) return;
-      run += 1;
-      if (!boundary && run < runLength && !/[\s.!?…:;,、。！？；：，\n]/.test(character)) {
-        await sleep(3 + Math.random() * 11);
-        return;
-      }
-      run = 0;
-      runLength = 3 + Math.floor(Math.random() * 6);
-      await sleep(Math.random() < 0.1 ? 140 + Math.random() * 240 : 55 + Math.random() * 195);
-    };
     try {
-      for (let index = 0; index < characters.length;) {
-        const character = characters[index];
-        if (/^[\x20-\x7e]$/.test(character)) {
-          const upper = character.toUpperCase(), punctuation = punctuationCodes[character];
-          const code = punctuation?.[0] ??
-            (/[a-z]/i.test(character) ? `Key${upper}` : /[0-9]/.test(character) ? `Digit${character}` : character === ' ' ? 'Space' : '');
-          const keyCode = punctuation?.[1] ?? (character === ' ' ? 32 :
-            /[a-z0-9]/i.test(character) ? upper.charCodeAt(0) : character.charCodeAt(0));
-          const base = {
-            key:character, code, windowsVirtualKeyCode:keyCode, nativeVirtualKeyCode:keyCode,
-            ...(punctuation?.[2] && { modifiers:8 })
-          };
-          await this.#input('Input.dispatchKeyEvent', { type:'keyDown', ...base, text:character });
-          await this.#input('Input.dispatchKeyEvent', { type:'keyUp', ...base });
-          typed += 1;
-          index += 1;
-          await pace(character, index >= characters.length);
-        } else {
-          // A committed IME segment reaches the field as text, not as a virtual key code.
-          const cap = index + 2 + Math.floor(Math.random() * 5);
-          let end = index + 1;
-          while (end < characters.length && end < cap && !/^[\x20-\x7e]$/.test(characters[end])) end += 1;
-          const segment = characters.slice(index, end).join('');
-          await this.#input('Input.insertText', { text:segment });
-          typed += end - index;
-          index = end;
-          // Each IME commit ends a burst: the next segment starts after a beat.
-          await pace(segment[segment.length - 1], index >= characters.length, true);
-        }
-      }
+      typed = await this.#inputs.type(String(value));
       if (expected !== undefined) {
-        const current = await this.#callElement(entry, 'inspect', { kind: 'value' });
+        const current = await this.#callElement(entry, 'inspect', { kind:'value' });
         if (String(current?.value ?? '') !== String(expected)) return typed === 0 ? false : 'partial';
       }
       return true;
-    } catch {
-      return typed === 0 ? false : 'partial';
-    }
+    } catch (error) { return typed > 0 || error.typed > 0 ? 'partial' : false; }
   }
   async #toggleByClick(entry, normalized, args = {}) {
     const want = normalized === 'check';
@@ -1410,96 +1332,5 @@ export class NativePage {
       await this.#callElement(entry, normalized, args);
     await this.#verify(identity);
     return result;
-  }
-  async wait(identity, options = {}) {
-    const timeoutMs = bounded(options.timeoutMs, 5000, 0, 30000);
-    await new Promise(resolve => setTimeout(resolve, timeoutMs));
-    await this.#verify(identity);
-    return { ok: true, waitedMs: timeoutMs };
-  }
-  async #until(identity, description, check, options = {}, verifyIdentity = true) {
-    const timeoutMs = bounded(options.timeoutMs, 5000, 0, 30000);
-    const pollMs = bounded(options.pollMs, 100, 10, 1000);
-    const started = Date.now();
-    let last;
-    do {
-      last = await check();
-      if (last === true || last?.ok === true) {
-        if (verifyIdentity) await this.#verify(identity);
-        return last === true ? { ok: true, waitedMs: Date.now() - started } : { ...last, waitedMs: Date.now() - started };
-      }
-      if (Date.now() - started >= timeoutMs) break;
-      await new Promise(resolve => setTimeout(resolve, Math.min(pollMs, Math.max(0, timeoutMs - (Date.now() - started)))));
-    } while (true);
-    throw new Error(`Timed out waiting for ${description}`);
-  }
-  async waitForRef(identity, request, state = 'visible', options = {}) {
-    if (typeof request === 'string') request = { ref: request, state, ...options };
-    await this.#prepare(identity);
-    const wanted = request.state || 'visible';
-    return this.#until(identity, `ref ${wanted}`, async () => {
-      const current = await this.#probe(identity, request.ref);
-      if (!current.attached) {
-        if (['hidden', 'detached', 'absent'].includes(wanted)) return { ok: true };
-        if (current.stale) throw stale();
-        return false;
-      }
-      const passed = {
-        attached: true, present: true, visible: current.visible === true, hidden: current.visible !== true,
-        enabled: current.enabled === true, disabled: current.enabled !== true,
-        checked: current.checked === true, unchecked: current.checked !== true
-      }[wanted];
-      if (passed === undefined) throw new Error('Unknown ref state');
-      return passed;
-    }, request);
-  }
-  async waitForRefState(identity, request, state = 'visible', options = {}) {
-    return this.waitForRef(identity, request, state, options);
-  }
-  async waitForText(identity, request, options = {}) {
-    if (typeof request === 'string') request = { text: request, ...options };
-    await this.#prepare(identity);
-    return this.#until(identity, `text ${JSON.stringify(request.text)}`, async () => {
-      const info = await this.pageInfo(identity, { maxChars: 100000 });
-      return compareText(info.text, request.text, request.exact === true);
-    }, request);
-  }
-  async waitForLocator(identity, locator, options = {}) {
-    await this.#prepare(identity);
-    return this.#until(identity, `locator ${JSON.stringify(locator)}`, async () => {
-      const result = await this.find(identity, locator, { limit: 1 });
-      return result.count > 0;
-    }, options);
-  }
-  async waitForUrl(identity, request, options = {}) {
-    if (typeof request === 'string') request = { url: request, ...options };
-    await this.#prepare(identity);
-    return this.#until(identity, `URL ${JSON.stringify(request.url)}`, async () => {
-      const { frameTree } = await this.#send('Page.getFrameTree');
-      const current = safeUrl(frameTree?.frame?.url);
-      if (request.glob === true) return globMatches(current, request.url);
-      if (request.exact === true) return current === String(request.url);
-      return current.includes(String(request.url));
-    }, request, false);
-  }
-  async waitForLoad(identity, request = {}, options = {}) {
-    if (typeof request === 'string') request = { state: request, ...options };
-    await this.#prepare(identity);
-    const wanted = request.state || 'load';
-    if (!['load', 'domcontentloaded'].includes(wanted)) throw new Error('Unknown load state');
-    return this.#until(identity, `load state ${wanted}`, async () => {
-      const status = await this.#callGlobal(pageStatus, [], undefined);
-      return wanted === 'domcontentloaded' ? status.readyState !== 'loading' : status.readyState === 'complete';
-    }, request, false);
-  }
-  async waitFor(identity, condition = {}) {
-    if (condition.ref) return this.waitForRef(identity, condition);
-    if (condition.locator) return this.waitForLocator(identity, condition.locator, condition);
-    if (condition.text !== undefined) return this.waitForText(identity, condition);
-    if (condition.url !== undefined) return this.waitForUrl(identity, condition);
-    if (condition.loadState || condition.state === 'load' || condition.state === 'domcontentloaded')
-      return this.waitForLoad(identity, { ...condition, state: condition.loadState || condition.state });
-    if (condition.timeoutMs !== undefined) return this.wait(identity, condition);
-    throw new Error('Unknown wait condition');
   }
 }

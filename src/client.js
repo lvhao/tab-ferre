@@ -1,35 +1,55 @@
-import { base, fail, settings } from './config.js';
-import { lifecyclePolicy } from './lifecycle.js';
+import { randomUUID } from 'node:crypto';
+import { connect } from 'node:net';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { fail, hostSocketPath, protocolVersion, settings } from './config.js';
+import { codes } from './errors.js';
+import { createFrameDecoder, encodeFrame } from './framing.js';
+import { lifecyclePolicy } from './lifecycle.js';
 
-export function client(owner) {
-  const keys = settings();
-  const deadlineMs = lifecyclePolicy().commandMs + 6000;
-  async function once(action, session, args) {
-    let response;
-    try {
-      response = await fetch(`${base}/rpc`, { method: 'POST', signal: AbortSignal.timeout(deadlineMs),
-        headers: { authorization: `Bearer ${keys.client}`, 'x-tab-ferre-owner': owner || keys.cli, 'content-type': 'application/json' },
-        body: JSON.stringify({ action, session, args }) });
-    } catch (error) {
-      // A status probe has no side effects, so any connection failure means the daemon is not
-      // reachable (a daemon that just stopped can leave a stale keep-alive socket behind).
-      if (action === 'status' || error.cause?.code === 'ECONNREFUSED')
-        throw fail('Daemon offline', 503, 'DAEMON_OFFLINE');
-      throw fail(error.name === 'TimeoutError' ? 'Daemon timed out; inspect the page before retrying' : 'Daemon connection failed; inspect the page before retrying', 503, 'DAEMON_TIMEOUT');
-    }
-    const value = await response.json();
-    if (!response.ok) throw fail(value.error, response.status, value.code);
-    return value;
-  }
+function retrying(once) {
   return async (action, session, args = {}) => {
     const deadline = Date.now() + 3500;
     for (;;) {
       try { return await once(action, session, args); }
       catch (error) {
-        if (action !== 'snapshot' || error.code !== 'DOCUMENT_LOADING' || Date.now() >= deadline) throw error;
+        if (action !== 'snapshot' || error.code !== codes.DOCUMENT_LOADING || Date.now() >= deadline) throw error;
         await sleep(150);
       }
     }
   };
+}
+
+export function client(owner) {
+  const identity = () => owner || settings().cli;
+  const timeoutMs = lifecyclePolicy().commandMs + 6000;
+  const once = (action, session, args = {}) => new Promise((resolve, reject) => {
+    const socket = connect(hostSocketPath);
+    let settled = false;
+    const finish = (error, value) => {
+      if (settled) return;
+      settled = true;
+      socket.destroy();
+      if (error) reject(error); else resolve(value);
+    };
+    socket.setTimeout(timeoutMs, () => finish(fail('Host timed out; inspect the page before retrying', 503, codes.DAEMON_TIMEOUT)));
+    socket.on('error', error => {
+      if (error.code === 'ENOENT' || error.code === 'ECONNREFUSED' || error.code === 'EPIPE')
+        finish(fail('Chrome host offline', 503, codes.DAEMON_OFFLINE));
+      else finish(fail('Host connection failed; inspect the page before retrying', 503, codes.DAEMON_TIMEOUT));
+    });
+    socket.on('close', () => finish(fail('Host closed the connection; inspect the page before retrying', 503, codes.OUTCOME_UNKNOWN)));
+    socket.on('connect', () => {
+      try { socket.write(encodeFrame({ id: randomUUID(), protocol: protocolVersion, action, session, args, owner: identity() })); }
+      catch (error) { finish(fail(error.message, 503, codes.DAEMON_OFFLINE)); }
+    });
+    const decode = createFrameDecoder(message => {
+      if (message.error) finish(fail(message.error, message.status || 500, message.code || codes.ACTION_FAILED));
+      else finish(null, message.value);
+    });
+    socket.on('data', chunk => {
+      try { decode(chunk); }
+      catch (error) { finish(fail(`Invalid host response: ${error.message}`, 502, codes.INTERNAL_ERROR)); }
+    });
+  });
+  return retrying(once);
 }

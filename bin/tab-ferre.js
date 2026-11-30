@@ -1,21 +1,25 @@
 #!/usr/bin/env node
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { extname, join } from 'node:path';
+import { packageName, packageVersion, protocolVersion, root } from '../src/config.js';
 import { client } from '../src/client.js';
-import { ensureRunning, installResident, onDemand, residentStatus, startService, stopService, uninstallService, updateService } from '../src/service.js';
-import { installedDir, prepareExtension } from '../src/installation.js';
+import { ensureSocketHost, onDemand } from '../src/service.js';
+import { installedDir } from '../src/installation.js';
+import { dependenciesInstalled, installDependencies } from '../src/runtime.js';
 import { validateAction } from '../src/actions.js';
 import { runSteps } from '../src/batch.js';
-import { listSkills, runSkill } from '../src/skills.js';
 import { doctor } from '../src/doctor.js';
+import { setupReport, updateReport, doctorReport } from '../src/report.js';
 
 const [command = 'help', ...args] = process.argv.slice(2);
 const help = `TabFerre — An agent plugin to operate multiple browser tabs
 A lightweight MCP plugin that ferries agent commands to concurrent browser tabs.
 
-  tab-ferre setup | start | serve | status | stop | resident on|off|status
-  tab-ferre doctor
-  tab-ferre extension-path
+  tab-ferre setup [--json] [--client auto|none|codex|claude|codex,claude]
+                  [--extension auto|store|unpacked] [--extension-id ID] [--auto-update[=false]]
+  tab-ferre update [--json] | start | status | doctor [--json]
+  setup, update and doctor print a human summary; pass --json for the structured result.
+  tab-ferre guide | install-guide | extension-path | version
   tab-ferre open URL [NAME] [--new-round] | list | inspect SESSION [--sections LIST]
   tab-ferre snapshot SESSION [--interactive] [--compact] [--depth N] [--selector CSS] [--since ID]
   tab-ferre read SESSION | get SESSION KIND [REF|SELECTOR] [--attr NAME]
@@ -102,31 +106,59 @@ function screenshotOptions(values, output) {
 
 async function main() {
   if (['help', '--help', '-h'].includes(command)) return help;
+  if (command === 'verify-runtime') {
+    // Import the optional execution paths too: an incomplete dependency copy must
+    // fail before it can replace the working installation.
+    await import('../src/mcp.js');
+    await import('../src/host.js');
+  }
+  if (['version', '--version', 'verify-runtime'].includes(command))
+    return { name: packageName, version: packageVersion, protocol: protocolVersion };
+  if (command === 'install-guide') return readFileSync(join(root, 'INSTALL.md'), 'utf8');
+  if (command === 'guide') {
+    const path = join(root, 'skill', 'GUIDE.md');
+    if (!existsSync(path)) throw new Error('Guide not found; run npx tab-ferre setup');
+    return readFileSync(path, 'utf8');
+  }
   if (command === 'extension-path') {
-    if (!existsSync(join(installedDir, 'manifest.json'))) throw new Error('Run npm start to prepare the extension');
+    if (!existsSync(join(installedDir, 'manifest.json'))) throw new Error('Run tab-ferre setup to prepare the extension');
     return installedDir;
   }
-  if (command === 'serve') { await (await import('../src/daemon.js')).serve(); return; }
   if (command === 'mcp') { await (await import('../src/mcp.js')).mcp(); return; }
+  if (command === 'native-host') { await (await import('../src/host.js')).nativeHost(); return; }
   const raw = client(process.env.TAB_FERRE_OWNER), call = onDemand(raw);
-  if (command === 'start') return startService(raw);
+  if (command === 'start') return ensureSocketHost(raw);
   if (command === 'setup') {
-    const { note } = await updateService(raw);
-    return [note, await prepareExtension(await ensureRunning(raw))].filter(Boolean).join('\n');
+    const { positional, values } = options(args, ['json', 'auto-update']);
+    if (positional.length || Object.keys(values).some(key => !['json', 'client', 'extension', 'extension-id', 'auto-update'].includes(key)))
+      throw new Error('Invalid setup options; run tab-ferre help');
+    if (!dependenciesInstalled()) installDependencies();
+    const result = await (await import('../src/setup.js')).setup({
+      clients: values.client, extension: values.extension, id: values['extension-id'], autoUpdate: values['auto-update'], call: raw
+    });
+    return values.json ? result : setupReport(result);
   }
-  if (command === 'status') return raw(command);
+  if (command === 'update') {
+    const { positional, values } = options(args, ['json', 'automatic']);
+    if (positional.length || Object.keys(values).some(key => !['json', 'automatic'].includes(key)))
+      throw new Error('Invalid update options; run tab-ferre help');
+    const result = await (await import('../src/update.js')).update({ automatic: Boolean(values.automatic) });
+    return values.json ? result : updateReport(result);
+  }
+  if (command === 'status') {
+    try { return await raw(command); }
+    catch (error) {
+      if (error.code === 'DAEMON_OFFLINE')
+        throw Object.assign(new Error('Chrome host offline'), { code: 'CHROME_OFFLINE', status: 503 });
+      throw error;
+    }
+  }
   if (command === 'doctor') {
+    const { positional, values } = options(args, ['json']);
+    if (positional.length) throw new Error('Expected no arguments');
     const result = await doctor({ call: raw });
     if (!result.ok) process.exitCode = 1;
-    return result;
-  }
-  if (command === 'stop') return stopService(raw);
-  if (command === 'resident') {
-    if (args.length !== 1 || !['on', 'off', 'status'].includes(args[0]))
-      throw new Error('Expected resident on|off|status');
-    if (args[0] === 'status') return residentStatus();
-    if (args[0] === 'off') return uninstallService(raw);
-    return (await installResident(raw)) || { supported: false };
+    return values.json ? result : doctorReport(result);
   }
   if (command === 'list') return call(command);
   if (command === 'run') {
@@ -140,8 +172,9 @@ async function main() {
   }
   if (command === 'close' && args.length === 0) return call('release');
   if (command === 'round-end') return call('round_end');
-  if (command === 'skill' && args[0] === 'list') return listSkills();
-  if (command === 'skill' && args[0] === 'run' && args.length === 3) return runSkill(call, args[2], args[1]);
+  if (command === 'skill' && args[0] === 'list') return (await import('../src/skills.js')).listSkills();
+  if (command === 'skill' && args[0] === 'run' && args.length === 3)
+    return (await import('../src/skills.js')).runSkill(call, args[2], args[1]);
   if (command === 'open') {
     const newRound = args.includes('--new-round');
     const positional = args.filter(item => item !== '--new-round');
@@ -341,7 +374,7 @@ async function main() {
       ...(values[2] !== undefined ? { scale: number(values[2], 'scale') } : {})
     };
     else if (setting === 'geo') parsed = { setting, x: number(values[0], 'longitude'), y: number(values[1], 'latitude') };
-    else if (setting === 'credentials') parsed = { setting, username: values[0], [['pass', 'word'].join('')]: values[1] };
+    else if (setting === 'credentials') parsed = { setting, username: values[0], password: values[1] };
     else if (setting === 'media') parsed = {
       setting, media: values[0], ...(values.includes('reduced-motion') ? { reduced_motion: true } : {})
     };
@@ -360,6 +393,8 @@ try {
   const result = await main();
   if (result !== undefined) console.log(typeof result === 'string' ? result : JSON.stringify(result, null, 2));
 } catch (error) {
-  console.error(`tab-ferre: ${error.code ? `[${error.code}] ` : ''}${error.message}`);
+  if (args.includes('--json') || args.includes('--json=true'))
+    console.log(JSON.stringify({ ok: false, state: 'failed', code: error.code || 'INSTALL_FAILED', error: error.message }));
+  else console.error(`tab-ferre: ${error.code ? `[${error.code}] ` : ''}${error.message}`);
   process.exitCode = 1;
 }

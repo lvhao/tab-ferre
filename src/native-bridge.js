@@ -1,0 +1,85 @@
+import { randomUUID } from 'node:crypto';
+import { codes, fail, statusFor } from './errors.js';
+import { protocolVersion } from './config.js';
+
+// Bridges the workspace to the extension over Chrome's native messaging channel. `ws` is the
+// connected port (null while the extension is offline); `info` and `error` describe its state.
+export class NativeBridge {
+  constructor(onEvent, { timeoutMs = 20000, send } = {}) {
+    this.pending = new Map();
+    this.ws = null;
+    this.info = null;
+    this.error = null;
+    this.timeoutMs = timeoutMs;
+    this.onEvent = onEvent;
+    this.send = send || (() => {
+      throw fail('Native channel unavailable', 503, codes.EXTENSION_OFFLINE);
+    });
+  }
+
+  handle(message) {
+    if (!message || typeof message !== 'object') return;
+    if (message.type === 'hello') {
+      if (this.ws) {
+        this.error = { code: codes.EXTENSION_UNAUTHORIZED, message: 'Extension already connected' };
+        return;
+      }
+      // Releases before negotiation was added used protocol 1 implicitly.
+      const protocol = message.protocol ?? 1;
+      if (protocol !== protocolVersion) {
+        this.error = { code: codes.VERSION_MISMATCH, message: 'Extension and host protocols differ; update TabFerre' };
+        this.send({ type: 'incompatible', ...this.error, protocol: protocolVersion });
+        return;
+      }
+      this.ws = { native: true };
+      this.info = { version: typeof message.version === 'string' ? message.version.slice(0, 40) : '', protocol };
+      this.error = null;
+      this.send({ type: 'ready', protocol: protocolVersion });
+      this.onEvent({ type: 'inventory', sessions: message.sessions });
+      return;
+    }
+    if (!this.ws) return;
+    if (message.type === 'ping') return this.send({ type: 'pong' });
+    if (message.type === 'event') return this.onEvent(message);
+    if (message.type !== 'result') return;
+    const entry = this.pending.get(message.id);
+    if (!entry) return;
+    this.pending.delete(message.id);
+    clearTimeout(entry.timer);
+    if (message.error) {
+      entry.reject(fail(String(message.error).slice(0, 300), statusFor(message.code), message.code || codes.ACTION_FAILED));
+    } else {
+      entry.resolve(message.value);
+    }
+  }
+
+  call(session, action, args = {}) {
+    if (!this.ws) throw fail('Extension offline; open Chrome and reload TabFerre', 503, codes.EXTENSION_OFFLINE);
+    const id = randomUUID();
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(fail('Native channel timed out; outcome unknown, inspect the tab before retrying', 504, codes.OUTCOME_UNKNOWN));
+      }, this.timeoutMs);
+      timer.unref?.();
+      this.pending.set(id, { resolve, reject, timer });
+      this.send({ type: 'command', id, session, action, args });
+    });
+  }
+
+  disconnect() {
+    if (!this.ws) return;
+    this.ws = null;
+    this.info = null;
+    this.error ||= { code: codes.EXTENSION_OFFLINE, message: 'Extension disconnected' };
+    for (const { reject, timer } of this.pending.values()) {
+      clearTimeout(timer);
+      reject(fail('Extension disconnected; outcome unknown, inspect the page before retrying', 503, codes.OUTCOME_UNKNOWN));
+    }
+    this.pending.clear();
+  }
+
+  close() {
+    this.disconnect();
+  }
+}

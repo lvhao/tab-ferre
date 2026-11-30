@@ -1,0 +1,79 @@
+# Install TabFerre — instructions for the agent
+
+When the user asks to install, connect, repair or update TabFerre, carry out the
+commands yourself. Complete the local work before handing a Chrome confirmation
+to the user. Resume verification after the user finishes that confirmation.
+
+## Install
+
+1. Check the OS and `node --version`. Native host registration supports macOS and
+   Linux. Report `UNSUPPORTED_PLATFORM` on Windows; do not claim it is installed.
+2. With Node.js 22+ and npx available, execute:
+
+   ```sh
+   npx -y tab-ferre@latest setup --json
+   ```
+
+   With Node absent or older, execute this distribution's
+   [`bin/bootstrap.sh`](bin/bootstrap.sh). It downloads Node 24 from nodejs.org,
+   verifies its SHA-256 checksum and installs it privately under
+   `~/.tab-ferre/node`, then runs the same setup. It needs curl, tar and a SHA-256
+   tool. Use the bootstrap from the same trusted release or repository as this
+   document. No sudo, global Node replacement or shell profile edits are needed.
+3. Parse the JSON. `ok: true` means local installation finished; `ready: true`
+   means the browser connection and selected client registrations are ready.
+   Setup installs the runtime, native host and skill, and registers detected
+   Codex and Claude Code CLIs. `--client codex`, `--client claude`,
+   `--client codex,claude` or `--client none` select an explicit scope.
+4. Handle each `next` item in order:
+   - `actor: agent`: fix or retry the reported local step. For client registration
+     failures, inspect `clients` and use its executable/argument array or the
+     returned `mcp` configuration. Preserve unrelated client settings.
+   - `actor: human`: open the returned Chrome URL with the available approved
+     browser path, then hand off for Chrome's installation/permission confirmation.
+     Keep the question limited to that confirmation.
+   - The store URL and ID come from the installer. A release without a configured
+     store ID returns the unpacked directory and developer-mode handoff instead.
+     This is a development build, not a completed store release.
+5. Use the returned absolute `mcp.command` as Node and `mcp.args[0]` as the installed
+   CLI path for subsequent shell calls. This also works with the private Node.
+   Run that CLI with `start`, then `doctor --json`. Doctor must report `ok: true`.
+   A client may need its MCP connection reloaded before new tools appear.
+6. Verify one actual browser operation with CLI or newly available MCP tools:
+   open `https://example.org` in a new round named `验证安装`, snapshot it,
+   confirm its title, then end the round. Finish only when this succeeds, or report
+   the exact remaining handoff/error. Never claim success solely from setup's exit code.
+
+Setup is repeatable. A concurrent installer or unfinished browser task returns
+`UPDATE_BUSY`; finish your own tasks, then retry. Leave other agents' and human
+tabs alone. `HOST_MIGRATION_REQUIRED` identifies an old host without maintenance
+support: let the user finish their work and quit Chrome, run setup while Chrome
+is closed, then reopen it and verify. Restarting Chrome before setup would
+launch the same old host again.
+
+## Update and repair
+
+Published npm installations enable local automatic updates by default.
+Source installs leave them off. `setup --auto-update` or
+`setup --auto-update=false` sets the preference explicitly.
+
+While Chrome runs, the host checks for releases at most daily, with an hourly
+retry after network failures. Downloads use exact stable versions from npm's
+canonical registry, integrity verification and disabled install scripts. Active
+tabs defer activation; an idle installation applies a pending update within about
+a minute. All managed tabs, including human-controlled tabs, must be finished.
+There is no scheduled task when Chrome is closed.
+
+For a manual update, run the installed CLI with `update --json`.
+`state: deferred` means the download is ready and activation will wait for idle.
+`state: previous_failure` means the automatic updater is retaining the working
+version after a failed installation or startup; inspect `~/.tab-ferre/updates.json` and repair
+before retrying manually. Re-running `npx -y tab-ferre@latest setup --json` also
+repairs integration files and refreshes the skill.
+
+The previous runtime is retained. Activation errors restore it; the stable native
+launcher also restores it if a new host exits before initializing its socket.
+The extension and local program negotiate a protocol version, so compatible
+release numbers can differ. `VERSION_MISMATCH` needs an agent-assisted upgrade of
+both components. Store extensions update through Chrome; unpacked development
+extensions still need a human reload.

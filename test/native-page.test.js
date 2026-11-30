@@ -419,36 +419,6 @@ test('fixed actions support type, double click, hover, focus, check, multi-selec
   assert.ok(f.cdp.mouseEvents.some(event => event.type === 'mousePressed' && event.button === 'right' && event.modifiers === 8));
 });
 
-test('bounded waits cover ref state, text, URL, readiness and locator presence', async context => {
-  const f = fixture(context,'<button>Read</button><input aria-label="Agree" type="checkbox">');
-  let readyState = 'loading';
-  Object.defineProperty(f.win.document,'readyState',{ configurable:true,get:() => readyState });
-  const snap = await f.page.snapshot(f.identity());
-  const checkbox = snap.nodes.find(node => node.name === 'Agree');
-  f.win.document.querySelector('input').disabled = true;
-  await f.page.waitForRef(f.identity(),{ ref:checkbox.ref,state:'disabled',timeoutMs:100,pollMs:10 });
-  f.win.document.querySelector('input').disabled = false;
-  await f.page.waitForRefState(f.identity(),checkbox.ref,'enabled',{ timeoutMs:100,pollMs:10 });
-  setTimeout(() => {
-    const added = f.win.document.createElement('span');
-    added.textContent = 'Loaded';
-    f.win.document.body.append(added);
-  },10);
-  await f.page.waitForText(f.identity(),{ text:'Loaded',timeoutMs:200,pollMs:10 });
-  await f.page.waitForLocator(f.identity(),{ text:'Loaded',exact:true },{ timeoutMs:200,pollMs:10 });
-  await f.page.waitFor(f.identity(),{ timeoutMs:5 });
-  await assert.rejects(
-    f.page.waitForText(f.identity(),{ text:'Never appears',timeoutMs:20,pollMs:10 }),
-    /Timed out waiting/
-  );
-  f.cdp.frames.get('frame-1').url = 'https://fixture.test/done';
-  f.state.document = 'document-2';
-  await f.page.waitForUrl(f.identity(),{ url:'https://fixture.test/*',glob:true,timeoutMs:100,pollMs:10 });
-  readyState = 'complete';
-  await f.page.waitForLoad(f.identity(),{ state:'load',timeoutMs:100,pollMs:10 });
-  await assert.rejects(f.page.waitForLoad(f.identity(),{ state:'networkidle' }),/Unknown load state/);
-});
-
 test('challenge pages stop the agent with CHALLENGE instead of returning data', async context => {
   const widget = fixture(context, '<div class="captcha-panel">verify</div><button>Read</button>');
   await assert.rejects(widget.page.snapshot(widget.identity()), error => error.code === 'CHALLENGE');

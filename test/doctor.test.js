@@ -1,42 +1,57 @@
 import assert from 'node:assert/strict';
-import test from 'node:test';
-import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
+import test from 'node:test';
 import { doctor } from '../src/doctor.js';
 import { extensionFiles } from '../src/installation.js';
 import { root } from '../src/config.js';
 import { buildId } from '../src/runtime.js';
-
-const launchd = { supported: false, installed: () => false, file: '/tmp/none.plist' };
 
 function fixture() {
   const homeDir = mkdtempSync(join(tmpdir(), 'tab-ferre-doctor-'));
   const extensionDir = join(homeDir, 'chrome-extension');
   mkdirSync(extensionDir, { recursive: true });
   for (const name of extensionFiles) copyFileSync(join(root, 'extension', name), join(extensionDir, name));
-  writeFileSync(join(homeDir, 'keys.json'), JSON.stringify({ client: 'a', cli: 'c' }), { mode: 0o600 });
-  writeFileSync(join(homeDir, 'extension.json'), JSON.stringify({ origin: 'chrome-extension://x', key: 'k' }), { mode: 0o600 });
-  writeFileSync(join(extensionDir, 'setup.json'), JSON.stringify({ port: 17373, origin: 'chrome-extension://x' }));
+  writeFileSync(join(homeDir, 'keys.json'), JSON.stringify({ cli: 'c' }), { mode: 0o600 });
+
+  const id = 'a'.repeat(32), hostPath = join(homeDir, 'native-host'), runtime = join(homeDir, 'runtime');
+  writeFileSync(hostPath, '#!/bin/sh\n', { mode: 0o755 });
+  mkdirSync(join(runtime, 'bin'), { recursive: true });
+  writeFileSync(join(runtime, 'bin', 'tab-ferre.js'), '');
+  const manifestPath = join(homeDir, 'NativeMessagingHosts', 'com.tabferre.host.json');
+  mkdirSync(dirname(manifestPath), { recursive: true });
+  writeFileSync(manifestPath, JSON.stringify({
+    name: 'com.tabferre.host',
+    allowed_origins: [`chrome-extension://${id}/`]
+  }));
+  writeFileSync(join(homeDir, 'native.json'), JSON.stringify({
+    id, hostPath, runtime, node: process.execPath, manifests: [manifestPath]
+  }));
+  const skill = join(homeDir, '.agents', 'skills', 'tab-ferre', 'SKILL.md');
+  mkdirSync(dirname(skill), { recursive: true });
+  writeFileSync(skill, '---\nname: tab-ferre\n---\n');
+  process.env.TAB_FERRE_AGENT_HOME = homeDir;
   return { homeDir, extensionDir };
 }
 
-test('doctor reports a healthy install and names the fix for an offline extension', async () => {
+test('doctor reports a healthy native install and names the fix for an offline extension', async () => {
   const { homeDir, extensionDir } = fixture();
   try {
     const online = {
-      online: true, pid: 42, build: buildId(), draining: false,
+      online: true, pid: 42, build: buildId(), transport: 'native',
       extension: true, extensionVersion: '0.1.0', extensionError: null
     };
     const result = await doctor({ call: async action => {
       assert.equal(action, 'status');
       return online;
-    }, homeDir, extensionDir, launchd });
+    }, homeDir, extensionDir });
     assert.equal(result.ok, true, JSON.stringify(result.checks));
+    assert.equal(result.checks.find(item => item.name === 'native-host').ok, true);
     assert.equal(result.checks.find(item => item.name === 'extension').ok, true);
 
     const offline = { ...online, extension: false, extensionError: { code: 'EXTENSION_OFFLINE', message: 'Extension disconnected' } };
-    const failed = await doctor({ call: async () => offline, homeDir, extensionDir, launchd });
+    const failed = await doctor({ call: async () => offline, homeDir, extensionDir });
     assert.equal(failed.ok, false);
     const extension = failed.checks.find(item => item.name === 'extension');
     assert.equal(extension.ok, false);
@@ -44,4 +59,24 @@ test('doctor reports a healthy install and names the fix for an offline extensio
   } finally {
     rmSync(homeDir, { recursive: true, force: true });
   }
+});
+
+test('store installs check the installed build and protocol without requiring unpacked files', async () => {
+  const { homeDir, extensionDir } = fixture();
+  try {
+    const markerPath = join(homeDir, 'native.json');
+    const native = JSON.parse(readFileSync(markerPath));
+    writeFileSync(markerPath, JSON.stringify({ ...native, mode: 'store' }));
+    writeFileSync(join(native.runtime, 'runtime.json'), JSON.stringify({ build: 'installed-build' }));
+    rmSync(extensionDir, { recursive: true, force: true });
+    const result = await doctor({
+      homeDir, extensionDir, call: async () => ({
+        online: true, pid: 42, build: 'installed-build', extension: true,
+        extensionVersion: '8.0.0', extensionProtocol: 1
+      })
+    });
+    assert.equal(result.ok, true, JSON.stringify(result.checks));
+    assert.equal(result.checks.some(item => item.name === 'extension-files'), false);
+    assert.equal(result.checks.find(item => item.name === 'extension-protocol').ok, true);
+  } finally { rmSync(homeDir, { recursive: true, force: true }); }
 });

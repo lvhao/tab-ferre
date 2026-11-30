@@ -1,6 +1,7 @@
-import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { home } from './config.js';
+import { writePrivate } from './files.js';
 
 const dir = join(home, 'sessions');
 const idPattern = /^[a-f0-9-]{36}$/;
@@ -11,10 +12,6 @@ function persisted(session) {
   const state = { ...session };
   for (const key of volatile) delete state[key];
   return state;
-}
-function persist(path, data) {
-  writeFileSync(`${path}.tmp`, data, { mode: 0o600 });
-  renameSync(`${path}.tmp`, path);
 }
 export class Archive {
   #sessions = new Map();
@@ -27,7 +24,7 @@ export class Archive {
         if (!session || typeof session !== 'object' || session.id !== id) throw new Error('Invalid session state');
         this.#sessions.set(id, session);
       } catch (error) {
-        // One unreadable record must not keep the whole daemon from starting. Keep it aside
+        // One unreadable record must not keep the whole host from starting. Keep it aside
         // instead of retrying the same parse on every boot.
         try { renameSync(path, join(dir, id, 'state.corrupt.json')); } catch {}
         console.error(`tab-ferre: skipped unreadable session ${id}: ${error.message}`);
@@ -43,7 +40,7 @@ export class Archive {
   save(session) {
     const path = join(dir, session.id);
     mkdirSync(path, { recursive: true, mode: 0o700 });
-    persist(join(path, 'state.json'), JSON.stringify(persisted(session)));
+    writePrivate(join(path, 'state.json'), JSON.stringify(persisted(session)));
     this.#sessions.set(session.id, session);
   }
   log(session, action, outcome = 'ok') {

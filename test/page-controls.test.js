@@ -106,14 +106,14 @@ test('switching shows progress, rejects duplicate and synthetic clicks, then res
 
 test('a failed switch keeps the current controller and leaves a clear retry action', async context => {
   let failed = true;
-  const ui = page(context, async () => failed ? { error:'Daemon is offline' } : { mode:'human' });
+  const ui = page(context, async () => failed ? { error:'Host is offline' } : { mode:'human' });
   await ui.click();
   const error = ui.shadow.querySelector('[role=alert]');
   assert.equal(ui.dock.dataset.mode, 'agent');
   assert.equal(ui.button.textContent, '人工接管');
   assert.equal(ui.button.disabled, false);
   assert.equal(error.hidden, false);
-  assert.match(error.textContent, /Daemon is offline/);
+  assert.match(error.textContent, /Host is offline/);
   failed = false;
   await ui.click();
   assert.equal(error.hidden, true);
@@ -257,7 +257,10 @@ test('agent input windows let native input through, then close again', async con
   ui.command('input-start', { ms:1000 });
   assert.equal(blocked('keydown'), false, 'the agent command may type');
   assert.equal(blocked('wheel'), false, 'the agent command may scroll');
+  ui.command('input-start', { ms:1000, input:'next' });
   ui.command('input-end');
+  assert.equal(ui.trusted('keydown').defaultPrevented, false, 'old cleanup cannot close a newer input window');
+  ui.command('input-end', { input:'next' });
   assert.equal(blocked('keydown'), true, 'the window closes when the command finishes');
   ui.command('input-start', { ms:1 });
   await new Promise(resolve => setTimeout(resolve, 20));

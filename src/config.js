@@ -1,22 +1,25 @@
 import { chmodSync, existsSync, linkSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
 export const root = fileURLToPath(new URL('../', import.meta.url));
+const packageInfo = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
+export const packageName = packageInfo.name;
+export const packageVersion = packageInfo.version;
+export const protocolVersion = packageInfo.tabFerre.protocol;
 export const home = process.env.TAB_FERRE_HOME || join(homedir(), '.tab-ferre');
-export const port = Number(process.env.TAB_FERRE_PORT || 17373);
-if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Invalid TAB_FERRE_PORT');
-export const address = `127.0.0.1:${port}`;
-export const base = `http://${address}`;
+export const nativeHostName = 'com.tabferre.host';
+export const nativeMarkerPath = join(home, 'native.json');
+// Chrome hands native messaging hosts a stdio channel; the CLI and MCP clients attach over this
+// user-only socket.
+export const hostSocketPath = process.env.TAB_FERRE_HOST_SOCKET || (process.platform === 'win32'
+  ? `\\\\.\\pipe\\tab-ferre-${createHash('sha256').update(home).digest('hex').slice(0, 16)}`
+  : join(home, 'host.sock'));
 export const secret = () => randomBytes(32).toString('base64url');
 export { fail } from './errors.js';
-export function equal(left, right) {
-  if (typeof left !== 'string' || typeof right !== 'string') return false;
-  const first = Buffer.from(left), second = Buffer.from(right);
-  return first.length === second.length && timingSafeEqual(first, second);
-}
+
 export function settings() {
   mkdirSync(home, { recursive: true, mode: 0o700 });
   chmodSync(home, 0o700);
@@ -24,7 +27,7 @@ export function settings() {
   if (!existsSync(path)) {
     const temp = join(home, `.keys-${secret()}`);
     try {
-      writeFileSync(temp, JSON.stringify({ client: secret(), cli: secret() }), { flag: 'wx', mode: 0o600 });
+      writeFileSync(temp, JSON.stringify({ cli: secret() }), { flag: 'wx', mode: 0o600 });
       try { linkSync(temp, path); } catch (error) { if (error.code !== 'EEXIST') throw error; }
     } finally { rmSync(temp, { force: true }); }
   }

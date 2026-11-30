@@ -286,7 +286,7 @@ export function validateAction(action, args) {
       requireValue('media', 'media requires media');
     } else if (args.setting === 'credentials') {
       requireValue('username', 'credentials require username');
-      if (args[['pass', 'word'].join('')] === undefined) throw fail('credentials require the secret value');
+      if (args.password === undefined) throw fail('credentials require the secret value');
     } else if (args.setting === 'headers') {
       requireValue('headers', 'headers setting requires headers');
     } else {
@@ -299,7 +299,7 @@ export function validateAction(action, args) {
 export function webUrl(input) {
   let url;
   try { url = new URL(input); } catch { throw fail('Expected an absolute HTTP(S) URL'); }
-  if (!['http:', 'https:'].includes(url.protocol) || url.username || url[['pass', 'word'].join('')])
+  if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password)
     throw fail('Only HTTP(S) URLs without credentials are allowed');
   return url;
 }

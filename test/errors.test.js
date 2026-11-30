@@ -3,13 +3,13 @@ import test from 'node:test';
 import { codes, fail, statusFor } from '../src/errors.js';
 import { codes as extensionCodes, codeFor, TabError } from '../extension/errors.js';
 
-test('the extension and daemon agree on every shared error code', () => {
+test('the extension and host agree on every shared error code', () => {
   for (const [name, value] of Object.entries(extensionCodes)) {
-    assert.equal(codes[name], value, `missing or mismatched daemon code: ${name}`);
+    assert.equal(codes[name], value, `missing or mismatched host code: ${name}`);
   }
 });
 
-test('fail assigns a stable code from the HTTP status when none is given', () => {
+test('fail assigns a stable code from the status when none is given', () => {
   assert.equal(fail('bad').code, 'INVALID_REQUEST');
   assert.equal(fail('missing', 404).code, 'NOT_FOUND');
   assert.equal(fail('busy', 409).code, 'CONFLICT');
@@ -18,7 +18,7 @@ test('fail assigns a stable code from the HTTP status when none is given', () =>
   assert.equal(fail('quota', 409, codes.QUOTA_EXCEEDED).code, 'QUOTA_EXCEEDED');
 });
 
-test('statusFor maps extension codes onto the HTTP surface', () => {
+test('statusFor maps extension codes onto the response status', () => {
   assert.equal(statusFor('DOCUMENT_LOADING'), 409);
   assert.equal(statusFor('NO_SUCH_TAB'), 404);
   assert.equal(statusFor('EXTENSION_OFFLINE'), 503);

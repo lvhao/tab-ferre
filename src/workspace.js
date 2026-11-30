@@ -1,6 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { inputs, newRoundSpec, validate, validateAction, webUrl } from './actions.js';
-import { base } from './config.js';
 import { codes, fail } from './errors.js';
 
 const summary = ({ id, origin, name, mode, created, roundId, roundName, roundEnded, closedReason, axAt }) =>
@@ -51,8 +50,8 @@ function snapshotDelta(previous, current, snapshotId) {
   };
 }
 
-// Owns rounds, sessions, leases, quotas and control transitions. The HTTP layer only maps
-// requests onto this interface; tests can drive it with a fake bridge and session store.
+// Owns rounds, sessions, leases, quotas and control transitions. The socket/native layer only
+// maps requests onto this interface; tests can drive it with a fake bridge and session store.
 export function createWorkspace({ archive, bridge, policy, now = () => Date.now() }) {
   const busy = new Set(), ending = new Set(), leases = new Map();
   let reaping = false;
@@ -62,7 +61,11 @@ export function createWorkspace({ archive, bridge, policy, now = () => Date.now(
   const status = () => ({
     extension: Boolean(bridge.ws),
     extensionVersion: bridge.info?.version || null,
-    extensionError: bridge.error || null
+    extensionProtocol: bridge.info?.protocol || null,
+    extensionError: bridge.error || null,
+    activeSessions: active().length,
+    busySessions: busy.size,
+    endingRounds: ending.size
   });
 
   async function closeSession(session, reason) {
@@ -189,7 +192,6 @@ export function createWorkspace({ archive, bridge, policy, now = () => Date.now(
       throw fail(`This round already has ${policy.maxTabsPerRound} active tabs; close one or end the round`, 409, codes.QUOTA_EXCEEDED);
     if (active().length >= policy.globalTabs)
       throw fail('Close an existing session first', 409, codes.QUOTA_EXCEEDED);
-    if (url.origin === base) throw fail('The TabFerre service URL cannot be a sandbox tab', 400, codes.INVALID_REQUEST);
     const session = {
       id: randomUUID(), origin: url.origin, name,
       roundId: round.id, roundName: round.name, roundWindowId: round.windowId, roundEnded: false,
@@ -368,7 +370,7 @@ export function createWorkspace({ archive, bridge, policy, now = () => Date.now(
         const session = archive.get(event.session);
         if (!session || session.mode === 'closed' || !['agent', 'human', 'closed'].includes(event.mode)) return;
         session.mode = event.mode;
-        // The extension only reports this when Chrome removed the tab; daemon-initiated closes
+        // The extension only reports this when Chrome removed the tab; host-initiated closes
         // record their own reason in closeSession.
         if (session.mode === 'closed' && !session.closedReason) session.closedReason = 'external';
         archive.log(session, 'control', event.mode);

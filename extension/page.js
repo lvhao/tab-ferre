@@ -3,7 +3,7 @@
   globalThis.__tabFerrePage = true;
   const epoch = crypto.randomUUID?.() || Array.from(crypto.getRandomValues(new Uint32Array(4))).join('-');
   let sequence = 0, mode = 'locked', session, host, button, buttonLabel, buttonIcon, panel, statusTitle, statusHint, feedback, modeIcon, switching = false, pendingMode, announceTimer, announcePending = false, agentInputUntil = 0;
-  let position, placedByUser = false, dragging, placementTimer, capture, captureTimer, annotation, annotationTimer;
+  let position, placedByUser = false, dragging, placementTimer, capture, captureTimer, annotation, annotationTimer, agentInputId;
   // Keep in sync with the drain animation on .copy in the dock stylesheet.
   const ANNOUNCE_MS = 6000;
   const trim = value => String(value || '').replace(/\s+/g, ' ').trim().slice(0, 240);
@@ -253,7 +253,7 @@
     if (!['agent','human'].includes(next)) throw new Error('Invalid controller');
     const previous = mode;
     mode = next;
-    if (mode === 'human') { agentInputUntil = 0; hideAnnotations(); }
+    if (mode === 'human') { agentInputUntil = 0; agentInputId = undefined; hideAnnotations(); }
     if (!host?.isConnected) {
       host = document.createElement('div');
       host.style.cssText = 'all:initial!important;position:fixed!important;inset:0!important;z-index:2147483647!important';
@@ -393,11 +393,12 @@
       }
       if (mode !== 'agent') throw new Error('Page not under agent control');
       if (msg.action === 'input-start') {
+        agentInputId = msg.args?.input;
         agentInputUntil = Date.now() + Math.min(Math.max(Number(msg.args?.ms) || 60000, 1), 60000);
         respond({ value:{ document:epoch } }); return;
       }
       if (msg.action === 'input-end') {
-        agentInputUntil = 0;
+        if (msg.args?.input === agentInputId) agentInputUntil = 0;
         respond({ value:{ document:epoch } }); return;
       }
       if (msg.action === 'capture-start') {

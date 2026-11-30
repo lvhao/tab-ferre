@@ -63,7 +63,7 @@ test('opens join one round and the round quota is enforced', async () => {
 test('new_round supersedes the previous round and ungroups a human-held tab', async () => {
   const { workspace, bridge, now, advance } = fixture();
   const first = await workspace.open(owner, { url: 'https://fixture.test/one', name: '第一轮', new_round: true }, now());
-  // The page dock switches control without the daemon; the extension reports the new mode.
+  // The page dock switches control without the host; the extension reports the new mode.
   workspace.bridgeEvent({ type: 'event', session: first.id, mode: 'human' });
   assert.equal((await workspace.inspect({ owner }, first.id)).mode, 'human');
   advance(1);

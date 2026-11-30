@@ -6,7 +6,7 @@ import { onDemand } from './service.js';
 import { descriptions, inputs, newRoundSpec, roundNameSpec, schema, validateAction, validateSchema } from './actions.js';
 import { listSkills, runSkill } from './skills.js';
 import { maxSteps, runSteps } from './batch.js';
-import { secret } from './config.js';
+import { packageVersion, secret } from './config.js';
 import { lifecyclePolicy } from './lifecycle.js';
 
 const session = { type: 'string', minLength: 36, maxLength: 36 };
@@ -65,7 +65,7 @@ export async function mcp() {
   if (!['core', 'full'].includes(profile))
     console.error(`tab-ferre: unknown TAB_FERRE_MCP_PROFILE "${profile}", using full`);
   const tools = toolList(profile === 'core' ? 'core' : 'full');
-  const server = new Server({ name: 'tab-ferre', version: '0.1.0' }, {
+  const server = new Server({ name: 'tab-ferre', version: packageVersion }, {
     capabilities: { tools: {} }, instructions
   });
   const owner = secret(), raw = client(owner), call = onDemand(raw), policy = lifecyclePolicy();

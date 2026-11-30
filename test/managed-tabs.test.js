@@ -5,7 +5,7 @@ import { NativePage } from '../extension/native-page.js';
 import { chromeFixture } from './chrome-fixture.js';
 
 async function fixture(context, options = {}) {
-  const host = chromeFixture({ connect:false }), events = [], connection = { online:true };
+  const host = chromeFixture(), events = [], connection = { online:true };
   await host.chrome.storage.local.set({ config:{ port:17373 } });
   const tabs = new ManagedTabs(host.chrome,{ notify:event => events.push(event), connected:() => connection.online }, options);
   context.after(async () => {
@@ -243,7 +243,7 @@ test('navigation history, reload and keep-live stay background-safe', async cont
   assert.deepEqual(host.focus,[]);
 });
 
-test('input, locator, inspection and wait actions route through the native page boundary', async context => {
+test('input, locator, inspection and wait actions route through the native page seam', async context => {
   const { tabs,host,browserTab } = await fixture(context);
   const originalAct = NativePage.prototype.act, originalGet = NativePage.prototype.get;
   const originalRead = NativePage.prototype.read, originalIs = NativePage.prototype.is;
@@ -362,6 +362,123 @@ test('a hung Chrome command times out without wedging later actions', async cont
   }
   assert.equal((await tabs.execute('first','press',{ key:'Tab' })).ok,true);
   assert.ok((await tabs.execute('first','snapshot')).nodes.length);
+});
+
+test('a timed-out command cannot send late input or clean up a later input window', async context => {
+  const { tabs,host } = await fixture(context, { timeouts:{ normal:120, heavy:1000 } });
+  const send = host.chrome.debugger.sendCommand, sendMessage = host.chrome.tabs.sendMessage;
+  const trace = [];
+  let release;
+  const held = new Promise(resolve => { release = resolve; });
+  context.after(release);
+  host.chrome.debugger.sendCommand = async (target,method,args) => {
+    if (method === 'Input.dispatchKeyEvent') {
+      trace.push(`${args.key}:${args.type}`);
+      if (args.key === 'Tab' && args.type === 'keyDown') await held;
+    }
+    return send(target,method,args);
+  };
+  host.chrome.tabs.sendMessage = async (id,message,options) => {
+    if (message.action === 'input-end') trace.push('input-end');
+    return sendMessage(id,message,options);
+  };
+  await assert.rejects(tabs.execute('first','press',{ key:'Tab' }), error => error.code === 'COMMAND_TIMEOUT');
+  await tabs.execute('first','press',{ key:'Enter' });
+  trace.push('next-completed');
+  release();
+  await new Promise(resolve => setTimeout(resolve,20));
+  assert.deepEqual(trace.slice(trace.indexOf('next-completed') + 1), [],
+    'the expired execution must settle before the next command owns the tab');
+  assert.equal(trace.includes('Tab:keyUp'), false);
+  assert.equal(trace.filter(item => item === 'input-end').length, 2);
+});
+
+test('an open that completes after its deadline does not orphan an unmanaged tab', async context => {
+  const { tabs,host } = await fixture(context, { timeouts:{ heavy:120 } });
+  const create = host.chrome.tabs.create;
+  let release;
+  const held = new Promise(resolve => { release = resolve; });
+  context.after(release);
+  host.chrome.tabs.create = async args => {
+    const tab = await create(args);
+    await held;
+    return tab;
+  };
+  await assert.rejects(tabs.execute('late','open',{ url:'https://fixture.test/late' }),
+    error => error.code === 'COMMAND_TIMEOUT');
+  release();
+  await until(() => host.tabs.size === 1);
+  assert.deepEqual(await tabs.inventory(), [{ id:'first',mode:'agent' }]);
+});
+
+test('a debugger attachment acknowledged after timeout is released before reattachment', async context => {
+  const { tabs,host } = await fixture(context, { timeouts:{ heavy:120 } });
+  const attach = host.chrome.debugger.attach;
+  let release;
+  const held = new Promise(resolve => { release = resolve; });
+  context.after(release);
+  host.chrome.debugger.attach = async (...args) => {
+    await attach(...args);
+    await held;
+  };
+  await assert.rejects(tabs.execute('first','snapshot'), error => error.code === 'COMMAND_TIMEOUT');
+  release();
+  await until(() => host.attached.size === 0);
+  host.chrome.debugger.attach = attach;
+  assert.ok((await tabs.execute('first','snapshot')).nodes.length);
+});
+
+test('wait preserves challenge errors instead of retrying them as a timeout', async context => {
+  const { tabs,browserTab } = await fixture(context);
+  const challenge = browserTab.dom.window.document.createElement('div');
+  challenge.className = 'captcha-panel';
+  challenge.textContent = 'verify';
+  browserTab.dom.window.document.body.append(challenge);
+  for (const args of [
+    { condition:'text',value:'Never',timeout:100 },
+    { condition:'url',value:'*/done',timeout:100 },
+    { condition:'load',timeout:100 }
+  ]) await assert.rejects(tabs.execute('first','wait',args), error => error.code === 'CHALLENGE');
+});
+
+test('wait observes element states, changing text, URL and readiness through the tab interface', async context => {
+  const { tabs,browserTab } = await fixture(context);
+  const ref = field(await tabs.execute('first','snapshot'));
+  const { document } = browserTab.dom.window;
+  const input = document.querySelector('input');
+  input.disabled = true;
+  assert.equal((await tabs.execute('first','wait',{ condition:'ref',value:ref,state:'disabled' })).ok, true);
+  input.disabled = false;
+  assert.equal((await tabs.execute('first','wait',{ condition:'ref',value:ref,state:'enabled' })).ok, true);
+  input.remove();
+  assert.equal((await tabs.execute('first','wait',{ condition:'ref',value:ref,state:'detached' })).ok, true);
+  setTimeout(() => { document.querySelector('p').textContent = 'Loaded'; }, 10);
+  assert.equal((await tabs.execute('first','wait',{ condition:'text',value:'Loaded',timeout:1000 })).ok, true);
+  await assert.rejects(tabs.execute('first','wait',{ condition:'text',value:'Never',timeout:100 }),
+    error => error.code === 'WAIT_TIMEOUT');
+  assert.equal((await tabs.execute('first','wait',{ condition:'url',value:'https://fixture.test/*' })).ok, true);
+  let ready = 'loading';
+  Object.defineProperty(document,'readyState',{ configurable:true,get:() => ready });
+  setTimeout(() => { ready = 'complete'; }, 10);
+  assert.equal((await tabs.execute('first','wait',{ condition:'load',timeout:1000 })).ok, true);
+});
+
+test('focused and ref-based typing share IME segments and shifted punctuation', async context => {
+  const { tabs,host } = await fixture(context);
+  const ref = field(await tabs.execute('first','snapshot'));
+  for (const [action,args] of [
+    ['type',{ ref,text:'你好:',humanize:true }],
+    ['keyboard',{ mode:'type',text:'你好:',humanize:true }]
+  ]) {
+    host.inputs.length = 0;
+    await tabs.execute('first',action,args);
+    assert.deepEqual(host.inputs.filter(call => call.method === 'Input.insertText').map(call => call.args.text), ['你好']);
+    const punctuation = host.inputs.filter(call =>
+      call.method === 'Input.dispatchKeyEvent' && call.args.key === ':');
+    assert.deepEqual(punctuation.map(call => [call.args.type,call.args.code,call.args.modifiers]), [
+      ['keyDown','Semicolon',8], ['keyUp','Semicolon',8]
+    ]);
+  }
 });
 
 test('background input runs with focus emulation inside an explicit agent input window', async context => {

@@ -4,7 +4,7 @@
   "description": "A lightweight MCP plugin that ferries agent commands to concurrent browser tabs.",
   "version": "0.1.0",
   "minimum_chrome_version": "120",
-  "permissions": ["debugger", "scripting", "storage", "tabGroups", "tabs", "alarms"],
+  "permissions": ["debugger", "scripting", "storage", "tabGroups", "tabs", "alarms", "nativeMessaging"],
   "host_permissions": ["http://*/*", "https://*/*"],
   "background": { "service_worker": "worker.js", "type": "module" },
   "icons": { "16": "icon-16.png", "32": "icon-32.png", "48": "icon-48.png", "128": "icon-128.png" },

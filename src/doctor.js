@@ -1,17 +1,15 @@
 import { createHash } from 'node:crypto';
 import { closeSync, existsSync, openSync, readFileSync, readSync, statSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { home, port, root } from './config.js';
-import { installedDir, extensionFiles } from './installation.js';
+import { home, protocolVersion, root } from './config.js';
+import { installedDir, extensionFiles, nativeHostDir } from './installation.js';
 import { buildId, runtimeDir } from './runtime.js';
-import { residentStatus } from './service.js';
+import { readJson } from './files.js';
 
 const check = (name, ok, detail, fix) => ({ name, ok, detail, ...(fix ? { fix } : {}) });
 const digest = path => {
   try { return createHash('sha256').update(readFileSync(path)).digest('hex'); } catch { return null; }
-};
-const readJson = path => {
-  try { return JSON.parse(readFileSync(path)); } catch { return null; }
 };
 const tail = (path, lines = 20) => {
   let descriptor;
@@ -26,15 +24,15 @@ const tail = (path, lines = 20) => {
   }
 };
 
-// Read-only self-check for the local install: build skew, pairing, extension files, resident
-// state and the last daemon errors. It never starts or repairs anything; each failed check names
-// the command that does.
-export async function doctor({ call, homeDir = home, source = root, extensionDir = installedDir, launchd } = {}) {
+// Read-only self-check for the local install: build skew, extension files, native host and the
+// last host errors. It never starts or repairs anything; each failed check names the command that does.
+export async function doctor({ call, homeDir = home, source = root, extensionDir = installedDir } = {}) {
   const checks = [];
   const [major] = process.versions.node.split('.').map(Number);
   checks.push(check('node', major >= 22, `Node.js ${process.versions.node}`,
     major >= 22 ? undefined : '安装 Node.js 22 或更高版本'));
 
+  const native = readJson(join(homeDir, 'native.json'));
   const keysPath = join(homeDir, 'keys.json');
   const keys = readJson(keysPath);
   let stateOk = Boolean(keys), stateDetail = keys ? `状态目录 ${homeDir}` : `缺少 ${keysPath}`;
@@ -44,50 +42,70 @@ export async function doctor({ call, homeDir = home, source = root, extensionDir
     stateDetail = `状态目录 ${homeDir}（keys.json ${mode.toString(8)}）`;
   }
   checks.push(check('state', stateOk, stateDetail,
-    stateOk ? undefined : keys ? `chmod 600 ${keysPath}` : '运行 npm start'));
+    stateOk ? undefined : keys ? `chmod 600 ${keysPath}` : '运行 tab-ferre setup'));
 
   let status;
   try { status = await call('status'); }
   catch (error) {
-    checks.push(check('daemon', false, `本机服务不可用：${error.message}`, '运行 npm start（或 tab-ferre start）'));
+    checks.push(check('host', false, `本机 host 不可用：${error.message}`,
+      '打开 Chrome，或运行 tab-ferre open URL 启动 Chrome'));
   }
   if (status) {
-    checks.push(check('daemon', true,
-      `pid ${status.pid}，构建 ${status.build || '未知'}${status.draining ? '（正在更新）' : ''}`));
-    const expected = buildId({ source });
+    checks.push(check('host', true, `pid ${status.pid}，构建 ${status.build || '未知'}`));
+    const expected = (native?.runtime && readJson(join(native.runtime, 'runtime.json'))?.build) || buildId({ source });
     checks.push(check('build', status.build === expected,
       status.build === expected ? `构建 ${expected}` : `运行中的构建 ${status.build || '未知'} 与当前 ${expected} 不一致`,
-      status.build === expected ? undefined : '重新运行 npm start 更新并重启服务'));
+      status.build === expected ? undefined : '重新运行 tab-ferre setup，然后重新加载扩展'));
     const extensionOk = status.extension === true;
     checks.push(check('extension', extensionOk,
       status.extension
         ? `扩展 ${status.extensionVersion || '未知版本'}`
         : `扩展未连接${status.extensionError?.message ? `：${status.extensionError.message}` : ''}`,
-      extensionOk ? undefined : '打开 Chrome，运行 npm start，然后在 chrome://extensions 重新加载 TabFerre'));
+      extensionOk ? undefined : '打开 Chrome，在 chrome://extensions 重新加载 TabFerre；确认扩展装在当前 Chrome 配置文件'));
   }
 
-  const stale = extensionFiles.filter(name => digest(join(source, 'extension', name)) !== digest(join(extensionDir, name)));
-  checks.push(check('extension-files', stale.length === 0,
-    stale.length ? `扩展目录有 ${stale.length} 个文件与源码不一致：${stale.slice(0, 4).join('、')}${stale.length > 4 ? '…' : ''}` : '扩展文件与本机源码一致',
-    stale.length ? '运行 npm start，然后在 chrome://extensions 重新加载 TabFerre' : undefined));
+  if (native?.mode === 'store') {
+    const compatible = !status?.extensionProtocol || status.extensionProtocol === protocolVersion;
+    checks.push(check('extension-protocol', compatible,
+      compatible ? '商店版扩展按协议兼容性检查，发布版本号可以不同' : '扩展与本地程序的协议不兼容',
+      compatible ? undefined : '让 Agent 更新扩展与本地程序'));
+  } else {
+    const stale = extensionFiles.filter(name => digest(join(source, 'extension', name)) !== digest(join(extensionDir, name)));
+    checks.push(check('extension-files', stale.length === 0,
+      stale.length ? `扩展目录有 ${stale.length} 个文件与源码不一致：${stale.slice(0, 4).join('、')}${stale.length > 4 ? '…' : ''}` : '扩展文件与本机源码一致',
+      stale.length ? '运行 tab-ferre setup，然后在 chrome://extensions 重新加载 TabFerre' : undefined));
+  }
 
-  const ticket = readJson(join(extensionDir, 'setup.json'));
-  const paired = existsSync(join(homeDir, 'extension.json'));
-  const expired = Boolean(ticket?.code && ticket.until && Date.now() >= ticket.until);
-  const pairingOk = paired || Boolean(ticket?.code && !expired && ticket.port === port);
-  checks.push(check('pairing', pairingOk,
-    paired ? '扩展已配对' : ticket ? (expired ? '配对码已过期' : `等待扩展连接（端口 ${ticket.port}）`) : '尚未准备扩展',
-    pairingOk ? undefined : '运行 npm start'));
+  if (!native) {
+    checks.push(check('native-host', false, '尚未运行 tab-ferre setup',
+      '运行 tab-ferre setup 安装 native host'));
+  } else {
+    const manifestPath = native.manifests?.[0] ||
+      (nativeHostDir({ homeDir }) ? join(nativeHostDir({ homeDir }), 'com.tabferre.host.json') : null);
+    const manifest = manifestPath ? readJson(manifestPath) : null;
+    const originOk = Boolean(manifest?.allowed_origins?.includes(`chrome-extension://${native.id}/`));
+    const wrapperOk = Boolean(native.hostPath && existsSync(native.hostPath));
+    const runtimeOk = Boolean(native.runtime && existsSync(join(native.runtime, 'bin', 'tab-ferre.js')));
+    const nodeOk = Boolean(native.node && existsSync(native.node));
+    const ok = Boolean(manifest) && originOk && wrapperOk && runtimeOk && nodeOk;
+    const reason = !manifest ? 'manifest 缺失'
+      : !originOk ? 'allowed_origins 与扩展 ID 不匹配'
+        : !wrapperOk ? 'wrapper 缺失'
+          : !runtimeOk ? '运行时目录缺失'
+            : !nodeOk ? `Node 路径失效：${native.node}` : '';
+    checks.push(check('native-host', ok,
+      ok ? `native host ${native.hostPath}` : `native host 不可用：${reason}`,
+      ok ? undefined : '运行 tab-ferre setup 重新安装 native host'));
+  }
 
-  const resident = residentStatus({ launchd });
-  checks.push(check('resident', true,
-    resident.supported
-      ? (resident.installed ? `常驻服务已安装（${resident.file}）` : '未安装常驻服务，按需启动')
-      : '当前平台按需启动'));
+  const skill = join(process.env.TAB_FERRE_AGENT_HOME || homedir(), '.agents', 'skills', 'tab-ferre', 'SKILL.md');
+  checks.push(check('skill', existsSync(skill),
+    existsSync(skill) ? `agent skill ${skill}` : `缺少 ${skill}`,
+    existsSync(skill) ? undefined : '运行 tab-ferre setup'));
 
   const ok = checks.every(item => item.ok);
   return {
-    ok, port, home: homeDir, runtime: runtimeDir, checks,
-    ...(!ok && { logTail: tail(join(homeDir, 'daemon.log')) })
+    ok, home: homeDir, runtime: runtimeDir, checks,
+    ...(!ok && { logTail: tail(join(homeDir, 'host.log')) })
   };
 }

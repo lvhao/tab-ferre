@@ -1,19 +1,15 @@
 import { createHash, generateKeyPairSync, randomUUID } from 'node:crypto';
-import { chmodSync, existsSync, linkSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
-import { equal, home, port, root, secret } from './config.js';
+import { chmodSync, existsSync, linkSync, mkdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { home, nativeHostName, nativeMarkerPath, root } from './config.js';
+import { runtimeDir } from './runtime.js';
+import { writePrivate } from './files.js';
 
 export const installedDir = join(home, 'chrome-extension');
-const ticketPath = join(installedDir, 'setup.json');
-export const extensionFiles = ['worker.js','connection.js','errors.js','managed-tabs.js','native-page.js','policy.js','page.js','options.js','options.css','options.html',
+export const extensionFiles = ['worker.js','connection.js','errors.js','input.js','command.js','managed-tabs.js','native-page.js','policy.js','page.js','options.js','options.css','options.html',
   'icon-16.png','icon-32.png','icon-48.png','icon-128.png'];
-function writePrivate(path, bytes) {
-  const temp = `${path}.${randomUUID()}.tmp`;
-  try {
-    writeFileSync(temp, bytes, { mode: 0o600, flag: 'wx' });
-    renameSync(temp, path);
-  } finally { rmSync(temp, { force: true }); }
-}
+
 function publicKey() {
   const path = join(home, 'extension-public.der');
   if (!existsSync(path)) {
@@ -26,36 +22,117 @@ function publicKey() {
   }
   return readFileSync(path);
 }
-function readTicket() {
-  try { return JSON.parse(readFileSync(ticketPath)); }
-  catch (error) { if (error.code !== 'ENOENT') throw error; return null; }
+
+export function extensionId() {
+  const key = publicKey();
+  return createHash('sha256').update(key).digest('hex').slice(0, 32)
+    .replace(/./g, digit => String.fromCharCode(97 + parseInt(digit, 16)));
 }
-function clearTicket() {
-  const data = readTicket();
-  // Keep the connection coordinates for reconnects; only the one-shot enrollment code and its
-  // deadline are consumed.
-  if (data?.code) {
-    const { code, until, ...rest } = data;
-    writePrivate(ticketPath, JSON.stringify(rest));
-  }
-}
-export function redeemTicket(origin, code) {
-  const data = readTicket();
-  if (!data || data.port !== port || data.origin !== origin || !(Date.now() < data.until) || !equal(code, data.code)) return false;
-  clearTicket();
-  return true;
-}
-export async function prepareExtension(status) {
+
+export function prepareExtension({ source: packageRoot = root } = {}) {
   mkdirSync(installedDir, { recursive: true, mode: 0o700 });
   chmodSync(installedDir, 0o700);
-  const key = publicKey();
-  const id = createHash('sha256').update(key).digest('hex').slice(0, 32).replace(/./g, digit => String.fromCharCode(97 + parseInt(digit, 16)));
-  const origin = `chrome-extension://${id}`, source = join(root, 'extension');
+  const key = publicKey(), source = join(packageRoot, 'extension');
   for (const name of extensionFiles)
     writePrivate(join(installedDir, name), readFileSync(join(source, name)));
   const manifest = JSON.parse(readFileSync(join(source, 'manifest.json')));
   writePrivate(join(installedDir, 'manifest.json'), JSON.stringify({ ...manifest, key: key.toString('base64') }, null, 2));
-  writePrivate(ticketPath, JSON.stringify({ port, origin, code: secret(), until: Date.now() + 86400000 }));
-  if (status.extension) return `后台服务已就绪，扩展已连接，无需重新配对。\n本机扩展目录：${installedDir}\n更新后请在 chrome://extensions 点「重新加载」。`;
-  return `后台服务已就绪。请在 chrome://extensions 选择「加载已解压的扩展程序」，加载此目录（若已加载则重新加载）：\n${installedDir}\n加载后自动连接，即可使用 CLI 或 MCP 浏览网页。`;
+}
+
+// The canonical copy lives under ~/.agents/skills, which the skills CLI understands. Existing
+// Claude Code and Codex installations get a symlink to it, so `npx tab-ferre setup` is enough
+// even when the user has not run `npx skills add`.
+export function installAgentSkill({
+  source = join(root, 'skill', 'SKILL.md'),
+  homeDir = process.env.TAB_FERRE_AGENT_HOME || homedir(), agents
+} = {}) {
+  const bytes = readFileSync(source);
+  const canonical = join(homeDir, '.agents', 'skills', 'tab-ferre');
+  mkdirSync(canonical, { recursive: true, mode: 0o700 });
+  writePrivate(join(canonical, 'SKILL.md'), bytes);
+  const installGuide = join(dirname(source), '..', 'INSTALL.md');
+  if (existsSync(installGuide)) writePrivate(join(canonical, 'INSTALL.md'), readFileSync(installGuide));
+  const bootstrap = join(dirname(source), '..', 'bin', 'bootstrap.sh');
+  const copyBootstrap = directory => {
+    if (!existsSync(bootstrap)) return;
+    mkdirSync(join(directory, 'bin'), { recursive: true, mode: 0o700 });
+    writePrivate(join(directory, 'bin', 'bootstrap.sh'), readFileSync(bootstrap));
+  };
+  copyBootstrap(canonical);
+  const targets = agents || [
+    join(homeDir, '.claude', 'skills', 'tab-ferre'),
+    join(homeDir, '.codex', 'skills', 'tab-ferre')
+  ];
+  const installed = [];
+  for (const target of targets) {
+    if (!existsSync(dirname(target))) continue;
+    if (!existsSync(target)) {
+      try { symlinkSync(canonical, target, 'dir'); installed.push(target); continue; } catch {}
+    }
+    mkdirSync(target, { recursive: true });
+    writePrivate(join(target, 'SKILL.md'), bytes);
+    if (existsSync(installGuide)) writePrivate(join(target, 'INSTALL.md'), readFileSync(installGuide));
+    copyBootstrap(target);
+    installed.push(target);
+  }
+  return { canonical, installed };
+}
+
+const shellQuote = value => `'${String(value).replaceAll("'", "'\\''")}'`;
+
+export function nativeHostManifest({ id = extensionId(), hostPath } = {}) {
+  return {
+    name: nativeHostName,
+    description: 'TabFerre native messaging host',
+    path: hostPath,
+    type: 'stdio',
+    allowed_origins: [`chrome-extension://${id}/`]
+  };
+}
+
+export function nativeHostDir({ platform = process.platform, homeDir = homedir() } = {}) {
+  if (platform === 'darwin')
+    return join(homeDir, 'Library', 'Application Support', 'Google', 'Chrome', 'NativeMessagingHosts');
+  if (platform === 'linux')
+    return join(homeDir, '.config', 'google-chrome', 'NativeMessagingHosts');
+  return null;
+}
+
+// Install Chrome's per-user host manifest and the wrapper it executes. Nothing here needs
+// administrator rights: macOS and Linux use directories under the user's home, and the wrapper
+// is a plain executable script.
+export function installNativeHost({
+  id = extensionId(), platform = process.platform, homeDir = homedir(), stateHome = home,
+  node = process.execPath, runtime = runtimeDir, hostPath = join(stateHome, 'native-host'),
+  browserDirs, mode = 'unpacked', npmCli, source = root
+} = {}) {
+  if (platform === 'win32')
+    throw new Error('Native messaging host registration on Windows is not implemented yet');
+  mkdirSync(stateHome, { recursive: true, mode: 0o700 });
+  const absoluteHost = resolve(hostPath);
+  const launcher = join(stateHome, 'native-launcher.cjs');
+  // The stable launcher works even when runtime's package.json or imports are broken.
+  writePrivate(launcher, readFileSync(join(source, 'src', 'native-launcher.cjs')));
+  const temporary = `${absoluteHost}.${randomUUID()}.tmp`;
+  try {
+    writeFileSync(temporary,
+      `#!/bin/sh\nexec ${shellQuote(node)} ${shellQuote(launcher)} "$@"\n`,
+      { mode: 0o755, flag: 'wx' });
+    chmodSync(temporary, 0o755);
+    renameSync(temporary, absoluteHost);
+  } finally { rmSync(temporary, { force: true }); }
+  const dirs = browserDirs ||
+    (process.env.TAB_FERRE_NATIVE_DIR ? [process.env.TAB_FERRE_NATIVE_DIR] : [nativeHostDir({ platform, homeDir })]).filter(Boolean);
+  const manifests = [];
+  for (const dir of dirs) {
+    mkdirSync(dir, { recursive: true });
+    const manifestPath = join(dir, `${nativeHostName}.json`);
+    writePrivate(manifestPath, JSON.stringify(nativeHostManifest({ id, hostPath: absoluteHost }), null, 2));
+    manifests.push(manifestPath);
+  }
+  writePrivate(nativeMarkerPath, JSON.stringify({
+    transport: 'native', host: nativeHostName, id, hostPath: absoluteHost,
+    runtime, node, npmCli, mode, manifests, installedAt: Date.now()
+  }, null, 2));
+  return { id, hostPath: absoluteHost, manifests, marker: nativeMarkerPath };
 }

@@ -1,7 +1,5 @@
 import { readFileSync } from 'node:fs';
 import { JSDOM } from 'jsdom';
-import WS from 'ws';
-import { connectExtension } from '../extension/connection.js';
 import { cdpFixture } from './cdp-fixture.js';
 
 const page = readFileSync(new URL('../extension/page.js', import.meta.url), 'utf8');
@@ -16,14 +14,13 @@ function message(bus, msg, sender) {
     if (!results.includes(true)) queueMicrotask(() => reject(new Error('No receiver')));
   });
 }
-export function chromeFixture({ origin = extensionOrigin, fetchResource, connect = true, configWriteDelay = 0, commandTimeouts } = {}) {
-  const tabs = new Map(), captures = [], focus = [], sockets = [], intervals = new Set(), timers = new Set(), attached = new Set();
+export function chromeFixture({ origin = extensionOrigin } = {}) {
+  const tabs = new Map(), captures = [], focus = [], attached = new Set();
   const commands = [], inputs = [], emulation = [], pdfs = [], groups = [], groupState = new Map(), press = new Map();
   const runtime = { id: new URL(origin).hostname, onMessage: event(), getURL: path => `${origin}/${path}` };
   const local = {}, session = {};
   function storage(bag) {
     return { setAccessLevel: async () => {}, get: async () => structuredClone(bag), set: async value => {
-      if (bag === local && value.config && configWriteDelay) await new Promise(resolve => setTimeout(resolve,configWriteDelay));
       Object.assign(bag, structuredClone(value));
     } };
   }
@@ -165,21 +162,9 @@ export function chromeFixture({ origin = extensionOrigin, fetchResource, connect
       } }
   };
   let next = 20, nextGroup = 14;
-  class Socket extends WS {
-    constructor(url) { super(url, { origin }); sockets.push(this); }
-  }
-  const worker = connect ? connectExtension(chrome, { WebSocket: Socket, fetch: fetchResource, commandTimeouts, timers: {
-    clearTimeout, clearInterval,
-    setInterval: (...args) => { const timer = setInterval(...args); intervals.add(timer); return timer; },
-    setTimeout: (...args) => { const timer = setTimeout(...args); timers.add(timer); return timer; }
-  } }) : null;
-  return { chrome, captures, focus, tabs, sockets, attached, commands, inputs, emulation, pdfs, groups,
+  return { chrome, captures, focus, tabs, attached, commands, inputs, emulation, pdfs, groups,
     async close() {
       for (const tab of tabs.values()) tab.cdp?.resumeAction?.();
-      await worker?.close();
-      for (const peer of sockets) { peer.onclose = null; peer.terminate(); }
-      for (const timer of timers) clearTimeout(timer);
-      for (const timer of intervals) clearInterval(timer);
       for (const tab of tabs.values()) tab.dom?.window.close();
     } };
 }
