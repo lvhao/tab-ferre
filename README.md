@@ -8,8 +8,6 @@
 
 TabFerre 是一个 MCP 插件与 Agent skill：Chrome 扩展在你日常的 Chrome 中创建后台标签并分组，本地 native host 负责路由、日志与控制权，CLI 与 stdio MCP 共用同一个 host。不含模型，不导出 Cookie，也不接管已有标签。
 
-> **发布准备中**：npm 与 Chrome 商店尚未上线，当前用源码安装；发布后入口为 `npx -y tab-ferre@latest setup`。
-
 ## 优势
 
 - **用你已登录的 Chrome**：复用现有配置文件、插件和登录态，不用另起一个干净的 Chromium。
@@ -27,16 +25,15 @@ TabFerre 不是独立沙箱浏览器、远程浏览器服务或带模型的浏�
 
 **交给 Agent**：把 [INSTALL.md](INSTALL.md) 发给它，或直接说「帮我安装 TabFerre，需要 Chrome 授权时交给我」。
 
-**源码安装**：
+**手动安装**：
 
 ```sh
-npm ci
-node bin/tab-ferre.js setup
+npx -y tab-ferre@latest setup
 ```
 
 setup 会安装本地运行时、native host 和 skill，并自动注册检测到的 Codex / Claude Code；其他 MCP 客户端见 [docs/reference.md](docs/reference.md)。
 
-然后在 `chrome://extensions` 开启「开发者模式」，加载 `~/.tab-ferre/chrome-extension`。私有 Node、客户端注册失败与 `UPDATE_BUSY` 等处理见 [INSTALL.md](INSTALL.md)；更新用 `tab-ferre update --json`。
+Chrome 扩展商店尚未上线，setup 会返回本地扩展目录（默认 `~/.tab-ferre/chrome-extension`）：在 `chrome://extensions` 开启「开发者模式」并加载该目录。私有 Node、客户端注册失败与 `UPDATE_BUSY` 等处理见 [INSTALL.md](INSTALL.md)；更新用 `tab-ferre update --json`。
 
 ## 使用
 
