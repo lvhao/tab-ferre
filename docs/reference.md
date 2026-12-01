@@ -2,7 +2,7 @@
 
 README 讲定位与快速开始；安装、修复与升级见 [INSTALL.md](../INSTALL.md)；领域词汇见 [CONTEXT.md](../CONTEXT.md)。
 
-下文 `tab-ferre` 指已安装 CLI；源码目录可用 `node bin/tab-ferre.js`；npm 发布后也可用 `npx -y tab-ferre`。
+下文 `tab-ferre` 指已安装 CLI；源码目录可用 `node bin/tab-ferre.js`；也可用 `npx -y tab-ferre`。
 
 ## 命令
 
@@ -101,7 +101,7 @@ claude mcp add --scope user --transport stdio tab-ferre -- "/绝对路径/node" 
 
 用 setup 返回的真实路径替换示例；不要依赖客户端展开 `~`。路径包含空格时保持为一个 JSON 字符串。
 
-npm 发布后，能继承终端 `PATH` 的客户端也可使用 npx：
+能继承终端 `PATH` 的客户端也可使用 npx：
 
 ```json
 {"mcpServers":{"tab-ferre":{"command":"npx","args":["-y","tab-ferre","mcp"]}}}
