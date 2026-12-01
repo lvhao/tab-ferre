@@ -58,7 +58,7 @@ MCP 进程会定时发送 owner 心跳，并在 stdin 结束或进程正常退�
 | `TAB_FERRE_NO_LAUNCH` | 未设 | 设为 `1` 禁止自动拉起 Chrome |
 | `TAB_FERRE_CHROME_PATH` | 自动查找 | Chrome 可执行文件路径 |
 | `TAB_FERRE_AGENT_HOME` | 用户家目录 | 定位 Agent skill 安装位置的家目录 |
-| `TAB_FERRE_NATIVE_DIR` | 按平台与状态目录推导 | native host 注册目录 |
+| `TAB_FERRE_NATIVE_DIR` | 按平台与家目录推导 | native host 注册目录 |
 | `TAB_FERRE_MCP_PROFILE` | 全量 | 设 `core` 只暴露日常 MCP 工具 |
 | `TAB_FERRE_MAX_TABS_PER_ROUND` | 10 | 每轮并发标签上限（浏览器全局上限自动推导，最少 12） |
 | `TAB_FERRE_LEASE_MS` / `TAB_FERRE_HEARTBEAT_MS` | 45000 / 15000 | 异常退出租约 / MCP 心跳间隔 |
