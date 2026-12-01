@@ -1,0 +1,88 @@
+{
+  "extDescription": {
+    "message": "轻量 MCP 插件，把 Agent 命令投递到并发浏览器标签。"
+  },
+  "actionTitle": {
+    "message": "TabFerre 设置"
+  },
+  "optionsConnecting": {
+    "message": "正在连接本机服务…"
+  },
+  "optionsConnected": {
+    "message": "已连接本机服务"
+  },
+  "optionsDisconnected": {
+    "message": "使用 CLI 或 MCP 时会自动连接。"
+  },
+  "optionsReload": {
+    "message": "请关闭面板后重新打开；更新后请重新加载扩展。"
+  },
+  "optionsIntro": {
+    "message": "使用 CLI 或 MCP 即可在新后台标签中浏览网页。"
+  },
+  "connectionConnecting": {
+    "message": "正在连接本机服务；若未安装 native host，请运行 tab-ferre setup。"
+  },
+  "connectionIncompatible": {
+    "message": "扩展与本地程序不兼容；请让 Agent 更新 TabFerre。"
+  },
+  "connectionMissingHost": {
+    "message": "native host 未安装或未授权；运行 npx tab-ferre setup 并重新加载扩展。"
+  },
+  "connectionDisconnected": {
+    "message": "本机服务已断开，正在重连。"
+  },
+  "connectionConnected": {
+    "message": "已连接本机服务"
+  },
+  "permissionSiteAccess": {
+    "message": "请在 Chrome 的扩展详情中将「网站访问权限」设为「在所有网站上」，然后重试。"
+  },
+  "dockAria": {
+    "message": "TabFerre 控制权"
+  },
+  "dockHumanTag": {
+    "message": "人工接管"
+  },
+  "dockMoveHint": {
+    "message": "拖动右侧手柄，可移动到空白处"
+  },
+  "dockMoveAria": {
+    "message": "移动控制条，方向键调整位置，Home 自动避让"
+  },
+  "dockMoveTitle": {
+    "message": "拖动移动 · 方向键微调 · Home 自动避让"
+  },
+  "dockAgentTitle": {
+    "message": "Agent 正在操作"
+  },
+  "dockAgentHint": {
+    "message": "接管后暂停 Agent，由你操作这个页面。"
+  },
+  "dockHumanTitle": {
+    "message": "你正在控制页面"
+  },
+  "dockHumanHint": {
+    "message": "Agent 与画面采集已暂停，完成后交还。"
+  },
+  "dockTakeOver": {
+    "message": "人工接管"
+  },
+  "dockHandBack": {
+    "message": "交还 Agent"
+  },
+  "dockTakingOver": {
+    "message": "正在接管…"
+  },
+  "dockHandingBack": {
+    "message": "正在交还…"
+  },
+  "dockSwitchFailed": {
+    "message": "切换失败：$ERROR$。请重试；若持续失败，刷新页面后再试。",
+    "placeholders": {
+      "error": {
+        "content": "$1"
+      }
+    }
+  }
+}

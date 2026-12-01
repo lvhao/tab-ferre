@@ -1,10 +1,20 @@
+const message = (key, fallback) => {
+  try { return chrome.i18n?.getMessage(key) || fallback; } catch { return fallback; }
+};
+
+const state = document.getElementById('state');
+const intro = document.getElementById('intro');
+if (intro) intro.textContent = message('optionsIntro', intro.textContent);
+try { document.documentElement.lang = chrome.i18n?.getUILanguage?.() || 'en'; } catch {}
+
 async function refresh() {
-  const el = document.getElementById('state');
   try {
-    const state = await chrome.runtime.sendMessage({ type: 'status' });
-    el.textContent = state.connected ? '已连接本机服务' : state.hint || '使用 CLI 或 MCP 时会自动连接。';
+    const value = await chrome.runtime.sendMessage({ type: 'status' });
+    state.textContent = value.connected
+      ? message('optionsConnected', 'Connected to the local service')
+      : value.hint || message('optionsDisconnected', 'Connecting when you use the CLI or MCP.');
   } catch {
-    el.textContent = '请关闭面板后重新打开；更新后请重新加载扩展。';
+    state.textContent = message('optionsReload', 'Close and reopen this panel; reload the extension after an update.');
   }
 }
 refresh();

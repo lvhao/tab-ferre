@@ -9,7 +9,7 @@ import { dependenciesInstalled, installDependencies } from '../src/runtime.js';
 import { validateAction } from '../src/actions.js';
 import { runSteps } from '../src/batch.js';
 import { doctor } from '../src/doctor.js';
-import { setupReport, updateReport, doctorReport } from '../src/report.js';
+import { setupReport, updateReport, doctorReport, uninstallReport } from '../src/report.js';
 
 const [command = 'help', ...args] = process.argv.slice(2);
 const help = `TabFerre — An agent plugin to operate multiple browser tabs
@@ -19,8 +19,9 @@ A lightweight MCP plugin that ferries agent commands to concurrent browser tabs.
                   [--extension auto|store|unpacked] [--extension-id ID] [--auto-update[=false]]
                   [--open-extension-page]
   tab-ferre update [--json] | start | status | doctor [--json]
+  tab-ferre uninstall [--json] [--keep-state]
   setup, update and doctor print a human summary; pass --json for the structured result.
-  tab-ferre guide | install-guide | extension-path | version
+  tab-ferre guide | install-guide [--zh-CN] | extension-path | version
   tab-ferre open URL [NAME] [--new-round] | list | inspect SESSION [--sections LIST]
   tab-ferre snapshot SESSION [--interactive] [--compact] [--depth N] [--selector CSS] [--since ID]
   tab-ferre read SESSION | get SESSION KIND [REF|SELECTOR] [--attr NAME]
@@ -115,7 +116,10 @@ async function main() {
   }
   if (['version', '--version', 'verify-runtime'].includes(command))
     return { name: packageName, version: packageVersion, protocol: protocolVersion };
-  if (command === 'install-guide') return readFileSync(join(root, 'INSTALL.md'), 'utf8');
+  if (command === 'install-guide') {
+    const chinese = args.includes('--zh-CN') || args.includes('--zh');
+    return readFileSync(join(root, chinese ? 'INSTALL.zh-CN.md' : 'INSTALL.md'), 'utf8');
+  }
   if (command === 'guide') {
     const path = join(root, 'skill', 'GUIDE.md');
     if (!existsSync(path)) throw new Error('Guide not found; run npx tab-ferre setup');
@@ -146,6 +150,15 @@ async function main() {
       throw new Error('Invalid update options; run tab-ferre help');
     const result = await (await import('../src/update.js')).update({ automatic: Boolean(values.automatic) });
     return values.json ? result : updateReport(result);
+  }
+  if (command === 'uninstall') {
+    const { positional, values } = options(args, ['json', 'keep-state']);
+    if (positional.length || Object.keys(values).some(key => !['json', 'keep-state'].includes(key)))
+      throw new Error('Invalid uninstall options; run tab-ferre help');
+    const result = await (await import('../src/uninstall.js')).uninstall({
+      keepState: Boolean(values['keep-state']), call: raw
+    });
+    return values.json ? result : uninstallReport(result);
   }
   if (command === 'status') {
     try { return await raw(command); }

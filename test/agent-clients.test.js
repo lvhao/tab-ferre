@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { parse as parseJsonc } from 'jsonc-parser';
 import { parse as parseYaml } from 'yaml';
-import { clientSelection, installClients, supported } from '../src/agent-clients.js';
+import { clientSelection, installClients, removeClients, supported } from '../src/agent-clients.js';
 
 const node = '/node/bin/node';
 const runtime = '/runtime';
@@ -123,8 +123,66 @@ test('an explicitly selected client that is not installed reports CLIENT_NOT_FOU
   } finally { box.cleanup(); }
 });
 
+test('CLI client results carry the display labels used in the setup report', async () => {
+  const box = sandbox();
+  try {
+    const results = await installClients({
+      selection: 'auto', home: box.home, platform: 'linux',
+      node: process.execPath, runtime, find: () => '/agents/client', run: async () => {}
+    });
+    const labels = Object.fromEntries(results.map(item => [item.client, item.label]));
+    assert.equal(labels.codex, 'Codex');
+    assert.equal(labels.claude, 'Claude Code');
+  } finally { box.cleanup(); }
+});
+
+test('a missing CLI client still reports its display label', async () => {
+  const box = sandbox();
+  try {
+    const [result] = await install('codex', box.home);
+    assert.equal(result.ok, false);
+    assert.equal(result.code, 'CLIENT_NOT_FOUND');
+    assert.equal(result.label, 'Codex');
+  } finally { box.cleanup(); }
+});
+
 test('client selection accepts only known ids', () => {
   assert.ok(supported.includes('cursor'));
   assert.ok(supported.includes('qoder-cn'));
   assert.throws(() => clientSelection('unknown-client'), /--client must be/);
+});
+
+test('removeClients removes CLI registrations and config entries without touching other servers', async () => {
+  const box = sandbox();
+  try {
+    mkdirSync(join(box.home, '.cursor'), { recursive: true });
+    const cursor = join(box.home, '.cursor', 'mcp.json');
+    writeFileSync(cursor, JSON.stringify({ mcpServers: { other: { command: 'x' }, 'tab-ferre': { command: 'node' } } }));
+    mkdirSync(join(box.home, '.continue'), { recursive: true });
+    const continueConfig = join(box.home, '.continue', 'config.yaml');
+    writeFileSync(continueConfig, 'mcpServers:\n  - name: tab-ferre\n    command: node\n  - name: other\n    command: other\n');
+    mkdirSync(join(box.home, '.config', 'opencode'), { recursive: true });
+    const opencode = join(box.home, '.config', 'opencode', 'opencode.json');
+    writeFileSync(opencode, JSON.stringify({ mcp: { other: { type: 'local' }, 'tab-ferre': { type: 'local' } } }));
+    mkdirSync(join(box.home, '.config', 'goose'), { recursive: true });
+    const goose = join(box.home, '.config', 'goose', 'config.yaml');
+    writeFileSync(goose, 'extensions:\n  other:\n    enabled: true\n  tab-ferre:\n    enabled: true\n');
+    const runs = [];
+    const results = await removeClients({
+      selection: 'auto', home: box.home, platform: 'linux',
+      find: name => name === 'codex' ? '/agents/codex' : null,
+      run: async (executable, args) => { runs.push([executable, args]); return {}; }
+    });
+    assert.ok(runs.some(([executable, args]) =>
+      executable === '/agents/codex' && args.join(' ') === 'mcp remove tab-ferre'));
+    assert.ok(results.some(item => item.client === 'codex' && item.removed));
+    assert.deepEqual(Object.keys(JSON.parse(readFileSync(cursor, 'utf8')).mcpServers), ['other']);
+    assert.deepEqual(Object.keys(JSON.parse(readFileSync(opencode, 'utf8')).mcp), ['other']);
+    const yaml = readFileSync(continueConfig, 'utf8');
+    assert.match(yaml, /name: other/);
+    assert.doesNotMatch(yaml, /tab-ferre/);
+    const gooseYaml = readFileSync(goose, 'utf8');
+    assert.match(gooseYaml, /other:/);
+    assert.doesNotMatch(gooseYaml, /tab-ferre/);
+  } finally { box.cleanup(); }
 });

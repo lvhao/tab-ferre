@@ -23,7 +23,10 @@ export function connectExtension(chrome, {
   hostName = 'com.tabferre.host', commandTimeouts, timers = globalThis
 } = {}) {
   let port, connected = false, closed = false, opening, ping, retryTimer, retryStep = 0;
-  let hint = '正在连接本机服务；若未安装 native host，请运行 tab-ferre setup。';
+  const localized = (key, fallback) => {
+    try { return chrome.i18n?.getMessage(key) || fallback; } catch { return fallback; }
+  };
+  let hint = localized('connectionConnecting', 'Connecting to the local service; if the native host is missing, run tab-ferre setup.');
   const version = chrome.runtime.getManifest?.()?.version || '0.0.0';
   const emit = value => {
     try { port?.postMessage(value); } catch {}
@@ -53,7 +56,7 @@ export function connectExtension(chrome, {
     if (message.type === 'incompatible' || (message.type === 'ready' && (message.protocol ?? 1) !== 1)) {
       connected = false;
       timers.clearTimeout(opening);
-      hint = '扩展与本地程序不兼容；请让 Agent 更新 TabFerre。';
+      hint = localized('connectionIncompatible', 'The extension and local program are incompatible; ask your agent to update TabFerre.');
       return;
     }
     if (message.type === 'ready') {
@@ -63,7 +66,7 @@ export function connectExtension(chrome, {
       timers.clearTimeout(retryTimer);
       timers.clearInterval(ping);
       ping = timers.setInterval(() => emit({ type: 'ping' }), 18000);
-      hint = '已连接本机服务';
+      hint = localized('connectionConnected', 'Connected to the local service');
       return;
     }
     if (message.type !== 'command') return;
@@ -93,8 +96,8 @@ export function connectExtension(chrome, {
       const error = chrome.runtime.lastError;
       tabs.handoffAll().catch(() => {});
       hint = error && missingHost.test(error.message)
-        ? 'native host 未安装或未授权；运行 npx tab-ferre setup 并重新加载扩展。'
-        : '本机服务已断开，正在重连。';
+        ? localized('connectionMissingHost', 'Native host missing or unauthorized; run npx tab-ferre setup and reload the extension.')
+        : localized('connectionDisconnected', 'The local service disconnected; reconnecting.');
       retry();
     });
     let inventory = [];

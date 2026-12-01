@@ -36,7 +36,7 @@ function summary(result) {
   const clients = result.clients || [];
   if (clients.length)
     lines.push(`客户端：${clients.map(item =>
-      `${item.label || item.client} ${item.ok ? (item.existing ? '已注册' : '已接入') : '未接入'}`).join('，')}`);
+      `${item.label || item.client} ${item.ok ? '已接入' : '未接入'}`).join('，')}`);
   return lines;
 }
 
@@ -97,5 +97,20 @@ export function doctorReport(result) {
     if (!item.ok && item.fix) lines.push(`    ${' '.repeat(width)}  → ${item.fix}`);
   });
   if (result.logTail) lines.push('', '最近的 host 日志：', result.logTail);
+  return lines.join('\n');
+}
+
+export function uninstallReport(result) {
+  const lines = ['TabFerre — 已卸载', ''];
+  if (result.removed?.nativeHost?.length) lines.push(`native host：移除 ${result.removed.nativeHost.length} 个文件`);
+  if (result.removed?.extension) lines.push('扩展目录：已移除');
+  if (result.removed?.skill?.length) lines.push(`Agent skill：移除 ${result.removed.skill.length} 个目录`);
+  if (result.removed?.state) lines.push(`本地状态：已移除 ${result.home}`);
+  else if (result.keepState) lines.push(`本地状态：保留 ${result.home}`);
+  const clients = result.clients || [];
+  if (clients.length) lines.push(`客户端：${clients.map(item =>
+    `${item.label || item.client || 'client'} ${item.ok ? (item.removed ? '已移除' : '未注册') : '需手动处理'}`).join('，')}`);
+  const todo = result.next || [];
+  if (todo.length) lines.push('', '还需要你操作：', ...todo.map((item, index) => `  ${index + 1}. ${item}`));
   return lines.join('\n');
 }

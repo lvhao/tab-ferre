@@ -1,14 +1,32 @@
 import { createHash, generateKeyPairSync, randomUUID } from 'node:crypto';
-import { chmodSync, existsSync, linkSync, mkdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, linkSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join, relative, resolve } from 'node:path';
 import { home, nativeHostName, nativeMarkerPath, root } from './config.js';
 import { runtimeDir } from './runtime.js';
 import { writePrivate } from './files.js';
 
 export const installedDir = join(home, 'chrome-extension');
-export const extensionFiles = ['worker.js','connection.js','errors.js','input.js','command.js','managed-tabs.js','native-page.js','policy.js','page.js','options.js','options.css','options.html',
-  'icon-16.png','icon-32.png','icon-48.png','icon-128.png'];
+
+// Copy every file in the extension directory except the source manifest, which
+// setup rewrites with the locally generated key. Walking the directory keeps
+// new assets such as _locales from being silently left out of an install.
+export function extensionSourceFiles(source = root) {
+  const base = join(source, 'extension');
+  const files = [];
+  const walk = directory => {
+    for (const entry of readdirSync(directory, { withFileTypes: true })) {
+      if (entry.name.startsWith('.')) continue;
+      const path = join(directory, entry.name);
+      if (entry.isDirectory()) walk(path);
+      else if (entry.isFile() && entry.name !== 'manifest.json') files.push(relative(base, path));
+    }
+  };
+  walk(base);
+  return files.sort();
+}
+
+export const extensionFiles = extensionSourceFiles();
 
 function publicKey() {
   const path = join(home, 'extension-public.der');
@@ -33,8 +51,11 @@ export function prepareExtension({ source: packageRoot = root } = {}) {
   mkdirSync(installedDir, { recursive: true, mode: 0o700 });
   chmodSync(installedDir, 0o700);
   const key = publicKey(), source = join(packageRoot, 'extension');
-  for (const name of extensionFiles)
-    writePrivate(join(installedDir, name), readFileSync(join(source, name)));
+  for (const name of extensionSourceFiles(packageRoot)) {
+    const destination = join(installedDir, name);
+    mkdirSync(dirname(destination), { recursive: true, mode: 0o700 });
+    writePrivate(destination, readFileSync(join(source, name)));
+  }
   const manifest = JSON.parse(readFileSync(join(source, 'manifest.json')));
   writePrivate(join(installedDir, 'manifest.json'), JSON.stringify({ ...manifest, key: key.toString('base64') }, null, 2));
 }

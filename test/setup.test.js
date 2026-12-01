@@ -87,6 +87,7 @@ test('a matching existing client registration makes repeated setup successful', 
   });
   assert.equal(result[0].ok, true);
   assert.equal(result[0].existing, true);
+  assert.equal(result[0].label, 'Claude Code');
 });
 
 test('a live installation owns the shared lock and unlock is repeatable', () => {

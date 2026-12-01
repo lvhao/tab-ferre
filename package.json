@@ -1,6 +1,6 @@
 {
   "name": "tab-ferre",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "A lightweight MCP plugin that ferries agent commands to concurrent browser tabs.",
   "type": "module",
   "keywords": [
@@ -22,20 +22,27 @@
     "skill",
     "docs",
     "INSTALL.md",
+    "INSTALL.zh-CN.md",
     "assets/logo.png",
     "README.md",
+    "README.zh-CN.md",
     "CONTEXT.md"
   ],
   "engines": {
     "node": ">=22"
   },
+  "os": [
+    "darwin",
+    "linux"
+  ],
   "tabFerre": {
     "protocol": 1
   },
   "scripts": {
     "start": "node bin/tab-ferre.js setup",
     "test": "node --test test/*.test.js",
-    "prepublishOnly": "npm test"
+    "check-package": "node scripts/check-package.js",
+    "prepublishOnly": "npm test && npm run check-package"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",

@@ -12,7 +12,10 @@ function fixture() {
   const homeDir = mkdtempSync(join(tmpdir(), 'tab-ferre-doctor-'));
   const extensionDir = join(homeDir, 'chrome-extension');
   mkdirSync(extensionDir, { recursive: true });
-  for (const name of extensionFiles) copyFileSync(join(root, 'extension', name), join(extensionDir, name));
+  for (const name of extensionFiles) {
+    mkdirSync(dirname(join(extensionDir, name)), { recursive: true });
+    copyFileSync(join(root, 'extension', name), join(extensionDir, name));
+  }
   writeFileSync(join(homeDir, 'keys.json'), JSON.stringify({ cli: 'c' }), { mode: 0o600 });
 
   const id = 'a'.repeat(32), hostPath = join(homeDir, 'native-host'), runtime = join(homeDir, 'runtime');

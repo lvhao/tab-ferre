@@ -13,6 +13,7 @@ process.env.TAB_FERRE_NATIVE_DIR = join(directory, 'NativeMessagingHosts');
 const { setup } = await import('../src/setup.js');
 const { client } = await import('../src/client.js');
 const { encodeFrame } = await import('../src/framing.js');
+const { packageVersion } = await import('../src/config.js');
 
 test('an installed native host switches builds at idle and reconnects without reloading the extension', {
   timeout: 30000
@@ -45,16 +46,16 @@ test('an installed native host switches builds at idle and reconnects without re
     const source = join(directory, 'next-release');
     cpSync(first.runtime, source, { recursive: true });
     const info = JSON.parse(readFileSync(join(source, 'package.json')));
-    info.version = '0.1.1';
+    info.version = '0.1.2';
     writeFileSync(join(source, 'package.json'), JSON.stringify(info));
     const second = await setup({ source, clients: 'none', call });
     assert.equal(second.ready, true, `${JSON.stringify(second)} ${errors}`);
-    assert.equal(second.version, '0.1.1');
+    assert.equal(second.version, '0.1.2');
     assert.equal(second.extension.connected, true);
     assert.equal((await call('status')).extensionVersion, '9.9.9');
     assert.notEqual((await call('status')).build, old.build);
     assert.equal(existsSync(`${first.runtime}.previous`), true);
-    assert.equal(JSON.parse(readFileSync(join(`${first.runtime}.previous`, 'package.json'))).version, '0.1.0');
+    assert.equal(JSON.parse(readFileSync(join(`${first.runtime}.previous`, 'package.json'))).version, packageVersion);
     assert.equal(launches, 2);
   } finally {
     stopping = true;

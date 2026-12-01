@@ -1,8 +1,9 @@
 {
   "manifest_version": 3,
   "name": "TabFerre",
-  "description": "A lightweight MCP plugin that ferries agent commands to concurrent browser tabs.",
-  "version": "0.1.0",
+  "description": "__MSG_extDescription__",
+  "version": "0.1.1",
+  "default_locale": "en",
   "minimum_chrome_version": "120",
   "permissions": ["debugger", "scripting", "storage", "tabGroups", "tabs", "alarms", "nativeMessaging"],
   "host_permissions": ["http://*/*", "https://*/*"],

@@ -82,7 +82,9 @@ export async function setup({
   if (Number(process.versions.node.split('.')[0]) < 22)
     throw Object.assign(new Error('Node.js 22+ is required; run the agent bootstrap'), { code: 'NODE_TOO_OLD' });
   if (!['darwin', 'linux'].includes(process.platform))
-    throw Object.assign(new Error('Native host installation currently supports macOS and Linux'), { code: 'UNSUPPORTED_PLATFORM' });
+    throw Object.assign(new Error('TabFerre supports macOS and Linux only. Windows native messaging is not implemented yet; see INSTALL.md for platform support.'), {
+      code: 'UNSUPPORTED_PLATFORM'
+    });
   const selection = clientSelection(clients);
   const choice = extensionChoice({ source, extension, id });
   const unlock = locked ? () => {} : installationLock();

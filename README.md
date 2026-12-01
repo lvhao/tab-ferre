@@ -4,144 +4,150 @@
 
 # TabFerre
 
-### 让 Agent 用你日常的 Chrome，而不是再开一个浏览器
+### Let your agent use your everyday Chrome, not another browser
 
-**浏览在新后台标签里完成，按轮次收进一个分组，登录和验证码随时人工接管。**<br>
-Agent 打开、读取、点击、填表、截图，都不抢你的窗口焦点；<br>
-本机 host 只走本地 socket——不监听端口、不导出 Cookie。
+**Browsing happens in new background tabs, grouped by request, with human takeover for sign-in and verification.**<br>
+Your agent can open, read, click, fill and capture pages without stealing focus;<br>
+the local host uses a local socket only — no listening port and no cookie export.
 
 ![macOS](https://img.shields.io/badge/macOS-000000?logo=apple&logoColor=white)
 ![Linux](https://img.shields.io/badge/Linux-FCC624?logo=linux&logoColor=black)
 ![Chrome](https://img.shields.io/badge/Chrome-120%2B-111111)
 ![MCP](https://img.shields.io/badge/MCP-stdio-111111)
-![npm](https://img.shields.io/badge/npm-0.1.0-CB3837?logo=npm&logoColor=white)
+![npm](https://img.shields.io/badge/npm-0.1.1-CB3837?logo=npm&logoColor=white)
 
-[快速开始](#快速开始) · [核心能力](#核心能力) · [MCP 客户端](#mcp-客户端) · [CLI 参考](#cli-参考) · [更新与维护](#更新与维护) · [故障排查](#故障排查) · [文档](#文档链接)
+[Quick start](#quick-start) · [Capabilities](#capabilities) · [MCP clients](#mcp-clients) · [CLI reference](#cli-reference) · [Updates](#updates-and-maintenance) · [Troubleshooting](#troubleshooting) · [Docs](#documentation)
 
 </div>
 
-> **发布状态**：npm 已发布 0.1.0；Chrome Web Store 尚未发布，扩展需按第 2 步用开发者模式加载。
+[English](README.md) · [简体中文](README.zh-CN.md)
 
-## TabFerre 是什么
+> **Release status:** npm 0.1.1 is published. The Chrome Web Store listing is not published yet, so the extension is loaded as an unpacked build in developer mode (step 2).
 
-TabFerre 是一个 MCP 插件：Agent 的浏览命令经 CLI 或 stdio MCP 投递到**你日常 Chrome 的新后台标签**里执行，不另起浏览器实例。
+## What is TabFerre?
 
-- **不另起浏览器**：不启动独立 Chromium、不聚焦窗口、不动你已打开的标签；所有操作都发生在扩展创建的后台标签里。
-- **每个请求一个「轮次」**：同一条用户消息打开的标签自动收进同一个 `✨️` Chrome 标签组（默认折叠，每轮最多 10 个并发标签），处理完 `round-end` 一键关闭并移除分组。
-- **语义快照，而不是裸 DOM**：扩展通过 `chrome.debugger` 读取 Chrome 原生无障碍树，快照给出角色、名称和控件状态；点击、填表、等待都基于快照引用并在操作前重新校验，不开放任意 JavaScript。
-- **人机边界清晰**：登录、验证码、高危写入，在页面边缘点「人工接管」交给用户，用完点「交还 Agent」，Agent 重新快照继续；接管期间 Agent 不能操作该标签，其他标签不受影响。
+TabFerre is an MCP plugin: your agent's browser commands travel through the CLI or a stdio MCP server into **new background tabs in your everyday Chrome**, instead of launching a separate browser.
 
-**适合你**：常驻的 AI Agent（Claude Code、Codex 等 MCP 客户端）需要查资料、读页面、填表单，而你不想让它另开一个浏览器实例或抢你的前台。
-**不适合**：无头批量抓取、绕过站点风控、纯 CI 场景——TabFerre 跑在真人日常 Chrome 里，验证码和登录本来就要交给人。
+- **No separate browser:** no bundled Chromium, no window focus, no touching your existing tabs. Every action happens in tabs created by the extension.
+- **One round per request:** tabs opened for one user message join a single `✨️` Chrome tab group (collapsed by default, at most 10 concurrent tabs). `round-end` closes the agent tabs and removes the group.
+- **Semantic snapshots, not raw DOM:** the extension reads Chrome's native accessibility tree through `chrome.debugger`. Snapshots expose roles, names and control states; clicks, fills and waits use snapshot references that are revalidated before each action. Arbitrary JavaScript is not exposed.
+- **A clear human boundary:** for sign-in, CAPTCHAs or high-risk writes, hand the tab to the person with the in-page **Take over** control. The agent resumes after **Hand back to agent** and takes a fresh snapshot. A human-controlled tab cannot be operated by the agent; other tabs keep working.
 
-支持 **macOS 与 Linux + 桌面 Chrome 120+**（Windows 的 native host 注册尚未实现），需要 **Node.js ≥22**。
+**Good fit:** a resident AI agent (Claude Code, Codex and other MCP clients) that needs to research, read pages or fill forms, without opening another browser or taking over your foreground.
+**Not a fit:** headless bulk scraping, bypassing site risk controls, or pure CI use. TabFerre runs in a real person's Chrome, and sign-in/CAPTCHA flows are meant to be handed to that person.
 
-## 快速开始
+Supported: **macOS and Linux with desktop Chrome 120+**; **Windows is not supported yet** (native host registration and an executable launcher are not implemented). Requires **Node.js ≥22**. The extension UI follows Chrome's UI language, and the documentation is available in English and Chinese.
 
-**1 · 选择安装方式。**
+## Quick start
 
-**自动安装（推荐）**：一条命令从 npm 获取最新版，自动准备依赖并完成本地安装配置：
+**1 · Install.**
+
+**Automatic (recommended):** fetch the latest release from npm, prepare dependencies and configure the local installation:
 
 ```sh
 npx -y tab-ferre@latest setup
 ```
 
-**手动从源码安装（开发或修改代码时）**：取得本仓库源码，在含 `package.json` 的目录依次执行：
+**From source (development or code changes):** get this repository, then from the directory containing `package.json`:
 
 ```sh
 npm ci
 node bin/tab-ferre.js setup
 ```
 
-`npm ci` 按 `package-lock.json` 安装项目依赖；`node bin/tab-ferre.js setup` 再用当前源码执行安装配置。
+`npm ci` installs dependencies from `package-lock.json`; `node bin/tab-ferre.js setup` then installs from the current source.
 
-两种方式都会安装运行时、Chrome native host 和 skill，并自动注册/配置检测到的主流 MCP 客户端（Codex、Claude Code、Cursor、Windsurf、Gemini CLI、VS Code、Zed 等）。需要指定客户端时，在 `setup` 后加 `--client auto|none|id[,id]`（例如 `--client codex,claude`，跳过注册用 `--client none`）；Agent 执行安装时加 `--json` 读取结构化结果。
+Both paths install the runtime, the Chrome native host and the agent skill, and register/configure detected MCP clients (Codex, Claude Code, Cursor, Windsurf, Gemini CLI, VS Code, Zed and others). To choose clients, add `--client auto|none|id[,id]` to `setup` (for example `--client codex,claude`; use `--client none` to skip registration). Agents should add `--json` for a structured result.
 
-setup 安装完成后退出，按下一步加载并启用扩展即可使用。
+Setup exits when the local work is done. Continue with the next step to load and enable the extension.
 
-**2 · 加载 Chrome 扩展。** 打开 `chrome://extensions`，开启「开发者模式」→「加载已解压的扩展程序」，选择 setup 返回的目录（默认 `~/.tab-ferre/chrome-extension`）。setup 加 `--open-extension-page` 可代劳这一步：它会打开 `chrome://extensions`、尝试开启开发者模式，并尝试把扩展目录复制到剪贴板。
+**2 · Load the Chrome extension.** Open `chrome://extensions`, enable **Developer mode**, choose **Load unpacked**, and select the directory returned by setup (default `~/.tab-ferre/chrome-extension`). `setup --open-extension-page` can open the page, try to enable developer mode, and copy the extension directory to the clipboard.
 
-**3 · 验证浏览器操作。** 不用自己敲命令：对已连接 MCP 的 Agent 说一句话即可，例如：
+**3 · Verify a browser action.** Do not type commands by hand; ask the connected agent, for example:
 
-> 用 TabFerre 打开 https://example.org 并快照，验证安装是否正常
+> Use TabFerre to open https://example.org and take a snapshot, to verify the installation.
 
-Agent 会按轮次完成 `open` → `snapshot` → `round-end`。snapshot 能读到页面标题、round-end 正常收尾，即完成基本验收。
+The agent runs `open` → `snapshot` → `round-end`. A successful snapshot of the page title and a clean `round-end` complete the basic check.
 
-如果 Agent 会话是在安装前开的，先重载 MCP 连接或重开会话，工具列表出现 `tab_ferre_*` 后再试（见 [MCP 客户端](#mcp-客户端)）。
+If the agent session existed before installation, reload the MCP connection or restart the session until `tab_ferre_*` tools appear (see [MCP clients](#mcp-clients)).
 
-两种安装方式都一样：setup 已把 MCP 入口指向安装好的运行时，直接对 Agent 说上面这句话即可。Chrome 未运行时，`open`/`start` 会自动启动 Chrome 并等待扩展连接（默认 30 秒，`TAB_FERRE_CHROME_WAIT_MS` 可调）；`status`、`list`、`doctor` 不会启动浏览器。
+Both installation paths behave the same: setup points the MCP entry at the installed runtime, so the sentence above works directly. When Chrome is not running, `open`/`start` launches Chrome and waits for the extension (30 seconds by default; `TAB_FERRE_CHROME_WAIT_MS` changes it). `status`, `list` and `doctor` do not launch Chrome.
 
-## 核心能力
+## Capabilities
 
-### 轮次：带分组的后台标签
+### Rounds: grouped background tabs
 
-| 做什么 | 怎么做 |
+| Goal | How |
 | :-- | :-- |
-| 新开一轮 | `open URL "轮次名" --new-round`，标签组标题为 `✨️ 轮次名`（默认折叠） |
-| 并入当前轮 | 继续 `open URL "名字"`；同轮最多 10 个并发标签 |
-| 结束一轮 | `round-end`：关闭本轮 Agent 标签并移除分组；人工接管的标签只解除分组、不关闭 |
+| Start a round | `open URL "round name" --new-round`; the group title is `✨️ round name` (collapsed by default) |
+| Join the current round | Keep calling `open URL "name"`; at most 10 concurrent tabs per round |
+| End a round | `round-end`: close this round's agent tabs and remove the group; human-controlled tabs are ungrouped, not closed |
 
-### 快照与语义操作
+### Snapshots and semantic actions
 
-Agent 每次操作都基于显式快照，只有 `snapshot` 发布可操作引用；导航、接管或页面变化后重新快照，不会拿旧引用误操作。
+Every agent action is based on an explicit snapshot. Only `snapshot` publishes actionable references; after navigation, takeover or page changes, take a fresh snapshot instead of reusing stale refs.
 
-### 人工接管
+### Human takeover
 
-| 场景 | 做法 |
+| Situation | How |
 | :-- | :-- |
-| 登录、验证码、高危写入 | `handoff SESSION`，或在页面边缘点「人工接管」 |
-| 交还 | 用户在页面边缘点「交还 Agent」，Agent 重新 `snapshot` |
+| Sign-in, CAPTCHA, high-risk writes | `handoff SESSION`, or click **Take over** on the page edge |
+| Return control | The person clicks **Hand back to agent**; the agent takes a fresh `snapshot` |
 
-页面边缘有一个紧凑浮动入口：蓝色为 Agent 控制，琥珀色为人工接管，可拖动位置并避让文字。接管发生在每个标签的操作边界：已执行的动作不撤销，排队的动作执行前先检查控制权。只有用户点「交还 Agent」才能继续。
+A compact floating control sits at the page edge: blue for agent control, amber for human control. It can be dragged and avoids text. Takeover happens at each tab's operation boundary: completed actions are not undone, and queued actions check control before running. Only the person can hand control back.
 
-### 高危站点拟人输入
+### Human-like input on high-risk sites
 
-对默认名单里的 60 余个国内站点，TabFerre 默认启用拟人输入，让输入节奏落在真人分布内；验证码、滑块和登录仍需人工接管，不承诺绕过站点风控。
+For 60+ high-risk sites in the default list, TabFerre enables human-like input so keystroke and pointer timing falls inside a human distribution. CAPTCHAs, sliders and sign-in still require human takeover; TabFerre does not promise to bypass site risk controls.
 
-### 截图、PDF 与诊断
+### Screenshots, PDFs and diagnostics
 
-截图、PDF、动作日志与 AX 树、console / 未捕获错误、设备与网络仿真、对话框，都按会话操作。截图与 PDF 不覆盖已有文件；TabFerre 不自动录屏，需要核对 Agent 做过什么时看 `inspect --sections logs`（不含填入的参数值）。
+Screenshots, PDFs, action logs and the AX tree, console/uncaught errors, device and network emulation, and dialogs are all session-scoped. Screenshots and PDFs never overwrite existing files. TabFerre does not record video; use `inspect --sections logs` to review what the agent did (fill values are not stored).
 
-### 信任边界与数据留存
+### Trust boundary and data retention
 
-- 只走本机 socket（`~/.tab-ferre/host.sock`），不监听网络端口；不导出 Cookie，动作日志不上传远程服务。
-- 只操作扩展创建的标签：不接受任意 tab ID、CDP 命令、Cookie 读取或 JS 求值；每个会话绑定单一来源。
-- `keys.json` 等价于 CLI 身份，可代表客户端操作标签，不要外传；动作日志不保存填入的参数，但**标题与 AX 名称可能含敏感信息**。
-- 使用日常普通窗口；不支持隐身模式，Arc / Brave 等 Chromium 分支未经认证。
+- Local socket only (`~/.tab-ferre/host.sock`); no network listening port, no cookie export, and action logs are not uploaded to a remote service.
+- Only extension-created tabs are operated; arbitrary tab IDs, CDP commands, cookie reads and JS evaluation are not accepted. Each session is bound to one origin.
+- `keys.json` is equivalent to the CLI identity and can operate tabs on behalf of the client; do not share it. Action logs omit fill values, but **titles and AX names may contain sensitive information**.
+- Use a normal everyday Chrome window. Incognito is not supported, and Chromium variants such as Arc or Brave are not certified.
 
-## MCP 客户端
+## MCP clients
 
-setup 自动注册/配置检测到的主流 MCP 客户端（范围见[快速开始](#快速开始)），通常无需手动配置。自动注册未覆盖或失败时，用 setup 返回的 `mcp.command`（Node 绝对路径）与 `mcp.args[0]`（CLI 绝对路径）接入，JSON 示例与 Codex / Claude Code 命令见 [docs/reference.md](https://github.com/lvhao/tab-ferre/blob/main/docs/reference.md) 的「MCP 客户端」一节。配置后重载 MCP 连接（没有该入口就重启客户端），工具列表出现 `tab_ferre_*` 即接入成功；Agent 侧轮次约定见 reference.md 的「MCP 操作约定」一节。
+Setup registers/configured detected mainstream MCP clients (see [Quick start](#quick-start)). Usually no manual configuration is needed. If automatic registration is unavailable or fails, use the `mcp.command` (absolute Node path) and `mcp.args[0]` (absolute CLI path) returned by setup. JSON examples and Codex / Claude Code commands are in the **MCP clients** section of [docs/reference.md](https://github.com/lvhao/tab-ferre/blob/main/docs/reference.md). Reload the MCP connection after configuring (restart the client if it has no reload action); `tab_ferre_*` tools appearing in the tool list means the connection is ready. The agent-side round convention is in the **MCP operation conventions** section of the same reference.
 
-## CLI 参考
+## CLI reference
 
-完整命令参考见 [docs/reference.md](https://github.com/lvhao/tab-ferre/blob/main/docs/reference.md)：「命令」一节按用途列出 CLI 与 MCP 入口，「YAML 流程」一节说明内置流程；源码目录用 `node bin/tab-ferre.js` 代替 `npx -y tab-ferre`。
+See [docs/reference.md](https://github.com/lvhao/tab-ferre/blob/main/docs/reference.md): the **Commands** section groups CLI and MCP entry points by task, and **YAML workflows** describes built-in workflows. In a source checkout, replace `npx -y tab-ferre` with `node bin/tab-ferre.js`.
 
-## 更新与维护
+## Updates and maintenance
 
-- **源码更新**：依赖未变时重跑 `node bin/tab-ferre.js setup`；依赖变了先 `npm ci`；改了扩展代码再在 `chrome://extensions` 重载扩展。
-- **npm 安装（0.1.0 已发布）**：运行 `npx -y tab-ferre@latest update` 更新，或重跑 `npx -y tab-ferre@latest setup` 修复安装与重新接入客户端。npm 安装默认开启本地自动更新（Chrome 运行时每天最多检查一次），源码安装默认关闭，可用 `setup --auto-update[=false]` 设置。
-- **自检**：`doctor` 做只读自检并给出修复命令，详见 [docs/reference.md](https://github.com/lvhao/tab-ferre/blob/main/docs/reference.md)。
+- **Source updates:** rerun `node bin/tab-ferre.js setup` when dependencies are unchanged; run `npm ci` first if dependencies changed; reload the extension in `chrome://extensions` after extension code changes.
+- **npm installation (0.1.1 published):** run `npx -y tab-ferre@latest update` to update, or rerun `npx -y tab-ferre@latest setup` to repair the installation and reconnect clients. npm installations enable local automatic updates by default (at most once a day while Chrome runs); source installations leave them off. Use `setup --auto-update[=false]` to set it explicitly.
+- **Self-check:** `doctor` runs a read-only check and prints repair commands. See [docs/reference.md](https://github.com/lvhao/tab-ferre/blob/main/docs/reference.md).
+- **Uninstall:** run `npx -y tab-ferre uninstall` to remove the native host, extension directory, skill and MCP client entries. Then remove TabFerre in `chrome://extensions` and restart Chrome. Add `--keep-state` to preserve logs, sessions and the runtime under `~/.tab-ferre`.
 
-## 故障排查
+## Troubleshooting
 
-| 现象 | 处理 |
+| Symptom | What to do |
 | :-- | :-- |
-| `doctor` 有未通过项 | 按它给出的命令处理；它检查 Node、state、host、构建、扩展、native host 和 skill |
-| 扩展未连接，或提示需要更新连接信息 | 确认正确 Chrome 配置文件里已安装并启用扩展；开发版在 `chrome://extensions` 重载；仍失败时运行 setup 修复 native host。只启用一个 TabFerre 扩展实例 |
-| 安装提示 `UPDATE_BUSY` | 等其他安装结束或当前浏览器任务完成后重试；不强制关闭其他 Agent 或人工接管的标签 |
-| 升级旧版提示 `HOST_MIGRATION_REQUIRED` | 任务结束后退出 Chrome，在 Chrome 关闭时运行 setup，完成后再打开验证 |
-| Chrome 限制了网页访问 | 在 Chrome 的扩展详情里把「网站访问权限」设为「在所有网站上」 |
-| 服务无法启动 | 查看 `~/.tab-ferre/host.log`（自定义状态目录时看 `TAB_FERRE_HOME` 下的同名文件） |
-| MCP 找不到命令 | 使用 [MCP 客户端](#mcp-客户端)小节里的绝对路径配置 |
+| `doctor` has failing checks | Follow the commands it prints; it checks Node, state, host, build, extension, native host and skill |
+| Extension not connected, or asks to update connection info | Confirm the extension is installed and enabled in the correct Chrome profile; reload the development build in `chrome://extensions`; if it still fails, rerun setup to repair the native host. Keep only one TabFerre extension instance enabled |
+| Installation reports `UPDATE_BUSY` | Wait for another installation or the current browser task to finish, then retry. Do not force-close other agents or human-controlled tabs |
+| Upgrade reports `HOST_MIGRATION_REQUIRED` | Finish your work and quit Chrome; run setup while Chrome is closed, then reopen Chrome and verify |
+| Chrome restricts page access | In the extension details, set **Site access** to **On all sites** |
+| Service will not start | Check `~/.tab-ferre/host.log` (or the same file under `TAB_FERRE_HOME` if you use a custom state directory) |
+| MCP cannot find the command | Use the absolute paths from the [MCP clients](#mcp-clients) section |
 
-## 文档链接
+## Documentation
 
-| 文档 | 内容 |
+| Document | Contents |
 | :-- | :-- |
-| [INSTALL.md](https://github.com/lvhao/tab-ferre/blob/main/INSTALL.md) | 给 Agent 的安装、修复与更新说明 |
-| [docs/reference.md](https://github.com/lvhao/tab-ferre/blob/main/docs/reference.md) | 命令参考：命令分组、MCP 客户端接入、操作约定与常见问题 |
+| [INSTALL.md](https://github.com/lvhao/tab-ferre/blob/main/INSTALL.md) | Agent instructions for installation, repair, updates and uninstall |
+| [docs/reference.md](https://github.com/lvhao/tab-ferre/blob/main/docs/reference.md) | Command reference: command groups, MCP client setup, operation conventions and FAQ |
+| [README.zh-CN.md](https://github.com/lvhao/tab-ferre/blob/main/README.zh-CN.md) | 简体中文 README |
+| [INSTALL.zh-CN.md](https://github.com/lvhao/tab-ferre/blob/main/INSTALL.zh-CN.md) | 中文安装说明 |
+| [docs/reference.zh-CN.md](https://github.com/lvhao/tab-ferre/blob/main/docs/reference.zh-CN.md) | 中文命令参考 |
 
 ## License
 
-本仓库暂未包含 LICENSE 文件或许可声明；分发或引用前请与作者确认。
+This repository does not include a LICENSE file or license statement yet. Contact the author before redistributing or reusing it.

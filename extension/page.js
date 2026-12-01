@@ -6,6 +6,12 @@
   let position, placedByUser = false, dragging, placementTimer, capture, captureTimer, annotation, annotationTimer, agentInputId;
   // Keep in sync with the drain animation on .copy in the dock stylesheet.
   const ANNOUNCE_MS = 6000;
+  const message = (key, fallback, substitutions = []) => {
+    try { return chrome.i18n?.getMessage(key, substitutions) || fallback; } catch { return fallback; }
+  };
+  const escapeHtml = value => String(value).replace(/[&<>"']/g, character => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+  })[character]);
   const trim = value => String(value || '').replace(/\s+/g, ' ').trim().slice(0, 240);
   function hidden(node) {
     return node.hidden || node.inert || node.getAttribute('aria-hidden') === 'true' || getComputedStyle(node).display === 'none' || getComputedStyle(node).visibility === 'hidden';
@@ -228,9 +234,19 @@
       buttonIcon.innerHTML = icons[human ? 'agent' : 'human'];
       panel.dataset.icon = mode;
     }
-    statusTitle.textContent = human ? '你正在控制页面' : 'Agent 正在操作';
-    statusHint.textContent = human ? 'Agent 与画面采集已暂停，完成后交还。' : '接管后暂停 Agent，由你操作这个页面。';
-    buttonLabel.textContent = switching ? pendingMode === 'human' ? '正在接管…' : '正在交还…' : human ? '交还 Agent' : '人工接管';
+    statusTitle.textContent = human
+      ? message('dockHumanTitle', 'You are controlling the page')
+      : message('dockAgentTitle', 'Agent is operating');
+    statusHint.textContent = human
+      ? message('dockHumanHint', 'The agent and screen capture are paused; hand back when finished.')
+      : message('dockAgentHint', 'Take over to pause the agent and control this page yourself.');
+    buttonLabel.textContent = switching
+      ? pendingMode === 'human'
+        ? message('dockTakingOver', 'Taking over…')
+        : message('dockHandingBack', 'Handing back…')
+      : human
+        ? message('dockHandBack', 'Hand back to agent')
+        : message('dockTakeOver', 'Take over');
     button.disabled = switching;
   }
   async function switchControl(event) {
@@ -245,7 +261,11 @@
       if (result.error) throw new Error(result.error);
       control(result.mode);
     } catch (error) {
-      feedback.textContent = `切换失败：${error.message}。请重试；若持续失败，刷新页面后再试。`;
+      feedback.textContent = message(
+        'dockSwitchFailed',
+        `Switch failed: ${error.message}. Retry; if it keeps failing, reload the page and try again.`,
+        [error.message]
+      );
       feedback.hidden = false;
     } finally { switching = false; renderControl(); schedulePlacement(); }
   }
@@ -329,12 +349,12 @@
           @media(prefers-reduced-motion:reduce){button{transition:none}.dock{transition:none}.dock[data-announce=true]{animation:none}.dock[data-announce=true]::before{display:none}.dock[data-announce=true] .copy,.dock[data-announce=true] .copy::after{animation:none}.dock[data-announce=true] .copy::after{opacity:0}.dock[data-mode=human] .switch,.dock[data-mode=human] .icon::after,.tag i,.dock[data-announce=true]~.viewport-edge::after{animation:none}.dock[aria-busy=true] .button-icon::after{animation:none}}
           @media(forced-colors:active){.dock{border:2px solid CanvasText}button{border:2px solid ButtonText}.viewport-edge{border:3px solid Highlight}.viewport-edge::before,.viewport-edge::after{display:none}}
         </style>
-        <section class="dock" aria-label="TabFerre 控制权">
+        <section class="dock" aria-label="${escapeHtml(message('dockAria', 'TabFerre control'))}">
           <div class="row">
             <div class="icon" aria-hidden="true"></div>
-            <div class="copy"><div class="meta"><span class="brand">TabFerre</span><span class="tag" aria-hidden="true"><i></i>人工接管</span></div><div role="status" aria-live="polite"><strong></strong><p class="hint" id="control-hint"></p></div><p class="move-hint">拖动右侧手柄，可移动到空白处</p><p class="error" role="alert" hidden></p></div>
+            <div class="copy"><div class="meta"><span class="brand">TabFerre</span><span class="tag" aria-hidden="true"><i></i>${escapeHtml(message('dockHumanTag', 'Human control'))}</span></div><div role="status" aria-live="polite"><strong></strong><p class="hint" id="control-hint"></p></div><p class="move-hint">${escapeHtml(message('dockMoveHint', 'Drag the handle on the right to move this panel'))}</p><p class="error" role="alert" hidden></p></div>
             <button class="switch" type="button" aria-describedby="control-hint"><span class="button-icon" aria-hidden="true"></span><span class="button-label"></span></button>
-            <button class="move" type="button" aria-label="移动控制条，方向键调整位置，Home 自动避让" title="拖动移动 · 方向键微调 · Home 自动避让"><svg viewBox="0 0 16 20" fill="currentColor" aria-hidden="true"><circle cx="5" cy="5" r="1.3"/><circle cx="11" cy="5" r="1.3"/><circle cx="5" cy="10" r="1.3"/><circle cx="11" cy="10" r="1.3"/><circle cx="5" cy="15" r="1.3"/><circle cx="11" cy="15" r="1.3"/></svg></button>
+            <button class="move" type="button" aria-label="${escapeHtml(message('dockMoveAria', 'Move control panel; arrow keys adjust position; Home auto-places'))}" title="${escapeHtml(message('dockMoveTitle', 'Drag to move · arrow keys to adjust · Home to auto-place'))}"><svg viewBox="0 0 16 20" fill="currentColor" aria-hidden="true"><circle cx="5" cy="5" r="1.3"/><circle cx="11" cy="5" r="1.3"/><circle cx="5" cy="10" r="1.3"/><circle cx="11" cy="10" r="1.3"/><circle cx="5" cy="15" r="1.3"/><circle cx="11" cy="15" r="1.3"/></svg></button>
           </div>
         </section>
         <div class="viewport-edge" aria-hidden="true"></div>`;

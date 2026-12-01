@@ -144,6 +144,31 @@ function updateYaml(text, key, entry, list) {
   return { text: doc.toString() };
 }
 
+function removeJson(text, key) {
+  const errors = [];
+  const value = text.trim() ? parseJsonc(text, errors, { allowTrailingComma: true }) : undefined;
+  if (errors.length) throw new Error('existing config is not valid JSON');
+  if (getIn(value, key) === undefined) return { text, removed: false };
+  const edits = modify(text, key, undefined, { formattingOptions: { insertSpaces: true, tabSize: 2 } });
+  return { text: applyEdits(text, edits), removed: true };
+}
+
+function removeYaml(text, key, list) {
+  const doc = parseDocument(text || '');
+  if (doc.errors.length) throw new Error(`existing config is not valid YAML: ${doc.errors[0].message}`);
+  if (list) {
+    const current = doc.getIn(key)?.toJSON?.();
+    if (!Array.isArray(current)) return { text, removed: false };
+    const items = current.filter(item => !item || item.name !== 'tab-ferre');
+    if (items.length === current.length) return { text, removed: false };
+    doc.setIn(key, items);
+  } else {
+    if (doc.getIn(key) === undefined) return { text, removed: false };
+    doc.deleteIn(key);
+  }
+  return { text: doc.toString(), removed: true };
+}
+
 export function detectedConfigClients({ home, platform }) {
   const ctx = { home, platform };
   return clientConfigs.filter(client => client.targets.some(item => item.detect(ctx))).map(client => client.id);
@@ -175,6 +200,38 @@ export function installClientConfigs({ ids, home, platform, node, cli }) {
         paths.push(path);
       }
       results.push({ client: id, label: client.label, ok: true, existing, path: paths[0], paths });
+    } catch (error) {
+      results.push({
+        client: id, label: client.label, ok: false, code: 'CLIENT_CONFIGURATION_FAILED',
+        message: String(error.message).slice(0, 500), path: targets[0].path(ctx)
+      });
+    }
+  }
+  return results;
+}
+
+export function removeClientConfigs({ ids = clientConfigs.map(client => client.id), home, platform } = {}) {
+  const ctx = { home, platform };
+  const results = [];
+  for (const id of ids) {
+    const client = clientConfigs.find(item => item.id === id);
+    if (!client) continue;
+    const targets = client.targets.filter(item => existsSync(item.path(ctx)));
+    if (!targets.length) continue;
+    const paths = [];
+    try {
+      for (const item of targets) {
+        const path = item.path(ctx), text = readText(path);
+        if (!text.trim()) continue;
+        const update = item.format === 'yaml-list' ? removeYaml(text, item.key, true)
+          : item.format === 'yaml-map' ? removeYaml(text, item.key, false)
+            : removeJson(text, item.key);
+        if (!update.removed) continue;
+        writeText(path, update.text.endsWith('\n') ? update.text : `${update.text}\n`);
+        paths.push(path);
+      }
+      if (paths.length)
+        results.push({ client: id, label: client.label, ok: true, removed: true, path: paths[0], paths });
     } catch (error) {
       results.push({
         client: id, label: client.label, ok: false, code: 'CLIENT_CONFIGURATION_FAILED',

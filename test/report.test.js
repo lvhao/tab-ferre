@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { setupReport, updateReport, doctorReport } from '../src/report.js';
+import { setupReport, updateReport, doctorReport, uninstallReport } from '../src/report.js';
 
 const mcp = { command: '/opt/node', args: ['/home/u/.tab-ferre/runtime/bin/tab-ferre.js'] };
 
@@ -10,7 +10,7 @@ test('setup report turns the human handoff into a readable next step', () => {
     runtime: '/home/u/.tab-ferre/runtime',
     extension: { mode: 'unpacked', id: 'a'.repeat(32), connected: false },
     skill: { canonical: '/home/u/.agents/skills/tab-ferre/SKILL.md', installed: [] },
-    clients: [{ client: 'claude', ok: true }],
+    clients: [{ client: 'claude', label: 'Claude Code', ok: true }],
     next: [{
       actor: 'human', code: 'LOAD_UNPACKED_EXTENSION', url: 'chrome://extensions',
       directory: '/home/u/.tab-ferre/chrome-extension',
@@ -23,7 +23,8 @@ test('setup report turns the human handoff into a readable next step', () => {
   assert.match(text, /需要你操作：\n {2}1\. 打开 chrome:\/\/extensions/);
   assert.match(text, /扩展目录：\/home\/u\/\.tab-ferre\/chrome-extension/);
   assert.match(text, /"\/opt\/node" "\/home\/u\/\.tab-ferre\/runtime\/bin\/tab-ferre\.js" doctor/);
-  assert.match(text, /claude 已接入/);
+  assert.match(text, /Claude Code 已接入/);
+  assert.doesNotMatch(text, /已注册/);
   assert.doesNotMatch(text, /"ok": true/);
 });
 
@@ -75,4 +76,20 @@ test('doctor report shows each check and the fix for a failed one', () => {
   assert.match(text, /✗ host  本机 host 不可用：Chrome host offline/);
   assert.match(text, /→ 打开 Chrome/);
   assert.match(doctorReport({ ok: true, checks: [] }), /全部通过/);
+});
+
+test('uninstall report lists removed integration and remaining manual steps', () => {
+  const text = uninstallReport({
+    ok: true, state: 'uninstalled', home: '/home/u/.tab-ferre',
+    removed: { nativeHost: ['/home/u/.tab-ferre/native.json'], extension: true, skill: ['/home/u/.agents/skills/tab-ferre'], state: true },
+    clients: [{ client: 'cursor', label: 'Cursor', ok: true, removed: true }],
+    next: ['Remove TabFerre from chrome://extensions and restart Chrome.']
+  });
+  assert.match(text, /^TabFerre — 已卸载/);
+  assert.match(text, /native host：移除 1 个文件/);
+  assert.match(text, /扩展目录：已移除/);
+  assert.match(text, /Agent skill：移除 1 个目录/);
+  assert.match(text, /本地状态：已移除 \/home\/u\/\.tab-ferre/);
+  assert.match(text, /Cursor 已移除/);
+  assert.match(text, /chrome:\/\/extensions/);
 });

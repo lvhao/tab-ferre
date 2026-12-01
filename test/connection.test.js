@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { connectExtension } from '../extension/connection.js';
 import { protocolVersion } from '../src/config.js';
+import { i18n } from './i18n-fixture.js';
 
 const delay = (ms = 0) => new Promise(resolve => setTimeout(resolve, ms));
 const listener = () => {
@@ -37,7 +38,7 @@ function fixture() {
     connectNative: () => port
   };
   const chrome = {
-    runtime,
+    runtime, i18n: i18n('zh_CN'),
     storage: { local: storage(local), session: storage(session) },
     tabs: {
       onUpdated: listener(), onRemoved: listener(),

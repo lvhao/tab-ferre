@@ -31,6 +31,10 @@ export async function doctor({ call, homeDir = home, source = root, extensionDir
   const [major] = process.versions.node.split('.').map(Number);
   checks.push(check('node', major >= 22, `Node.js ${process.versions.node}`,
     major >= 22 ? undefined : '安装 Node.js 22 或更高版本'));
+  const supported = ['darwin', 'linux'].includes(process.platform);
+  checks.push(check('platform', supported,
+    supported ? (process.platform === 'darwin' ? 'macOS' : 'Linux') : `${process.platform}（不支持）`,
+    supported ? undefined : 'TabFerre 目前只支持 macOS 与 Linux；Windows native host 尚未实现'));
 
   const native = readJson(join(homeDir, 'native.json'));
   const keysPath = join(homeDir, 'keys.json');

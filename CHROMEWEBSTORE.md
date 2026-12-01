@@ -1,6 +1,6 @@
 # Chrome Web Store Listing — TabFerre
 
-> Last updated: 2026-11-30. Not submitted. Store publishing is deferred for now;
+> Last updated: 2026-12-01. Not submitted. Store publishing is deferred for now;
 > the extension is distributed as an unpacked build produced by `npx tab-ferre setup`.
 
 ## Store listing
@@ -100,6 +100,7 @@ including retention, deletion, the connected client's role and publisher contact
 
 | Version | Date | Changes | Status |
 | --- | --- | --- | --- |
+| 0.1.1 | 2026-12-01 | Bilingual documentation and extension UI, uninstall command, package-content hygiene, dependency fix and explicit Windows-unsupported messaging | Draft |
 | 0.1.0 | 2026-11-30 | Agent-driven installation, store-ID support, local automatic updates and protocol compatibility | Draft |
 
 ## Review notes

@@ -2,9 +2,10 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { JSDOM } from 'jsdom';
+import { i18n } from './i18n-fixture.js';
 
 const source = readFileSync(new URL('../extension/page.js', import.meta.url), 'utf8');
-function page(context, sendMessage) {
+function page(context, sendMessage, locale = 'zh_CN') {
   const dom = new JSDOM('<main><h1>Research desk</h1><button>Read</button></main>', {
     url:'https://fixture.test', runScripts:'outside-only'
   });
@@ -24,7 +25,10 @@ function page(context, sendMessage) {
   };
   win.HTMLElement.prototype.getClientRects = () => [{}];
   Object.defineProperty(win.HTMLElement.prototype, 'innerText', { get() { return this.textContent; } });
-  win.chrome = { runtime:{ id:'fixture', onMessage:{ addListener(handler) { receive = handler; } }, sendMessage } };
+  win.chrome = {
+    runtime:{ id:'fixture', onMessage:{ addListener(handler) { receive = handler; } }, sendMessage },
+    i18n: i18n(locale)
+  };
   win.eval(source);
   function command(action, args = {}) {
     let result;
@@ -269,4 +273,12 @@ test('agent input windows let native input through, then close again', async con
   ui.command('control', { mode:'human' });
   ui.command('control', { mode:'agent' });
   assert.equal(blocked('keydown'), true, 'handing control back clears the window');
+});
+
+test('page control dock follows the extension locale', context => {
+  const ui = page(context, async () => {}, 'en');
+  assert.equal(ui.shadow.querySelector('strong').textContent, 'Agent is operating');
+  assert.equal(ui.button.textContent, 'Take over');
+  assert.equal(ui.shadow.querySelector('.tag').textContent, 'Human control');
+  assert.match(ui.shadow.querySelector('.hint').textContent, /Take over to pause/);
 });

@@ -1,8 +1,21 @@
 # Install TabFerre — instructions for the agent
 
-When the user asks to install, connect, repair or update TabFerre, carry out the
-commands yourself. Complete the local work before handing a Chrome confirmation
-to the user. Resume verification after the user finishes that confirmation.
+[English](INSTALL.md) · [简体中文](INSTALL.zh-CN.md)
+
+When the user asks to install, connect, repair, update or uninstall TabFerre,
+carry out the commands yourself. Complete the local work before handing a Chrome
+confirmation to the user. Resume verification after the user finishes that
+confirmation.
+
+## Platform support
+
+TabFerre supports macOS and Linux with desktop Chrome 120+. Windows is not
+supported yet: Chrome native messaging on Windows needs registry registration
+and an executable launcher, which this release does not provide. The npm package
+declares `os: ["darwin", "linux"]`, and setup reports `UNSUPPORTED_PLATFORM` on
+Windows. Do not claim a Windows installation succeeded. The extension UI follows
+Chrome's UI language; this guide is available in English and Chinese
+(`tab-ferre install-guide --zh-CN`).
 
 ## Install
 
@@ -44,7 +57,7 @@ to the user. Resume verification after the user finishes that confirmation.
    Run that CLI with `start`, then `doctor --json`. Doctor must report `ok: true`.
    A client may need its MCP connection reloaded before new tools appear.
 6. Verify one actual browser operation with CLI or newly available MCP tools:
-   open `https://example.org` in a new round named `验证安装`, snapshot it,
+   open `https://example.org` in a new round named `verify install`, snapshot it,
    confirm its title, then end the round. Finish only when this succeeds, or report
    the exact remaining handoff/error. Never claim success solely from setup's exit code.
 
@@ -81,3 +94,17 @@ The extension and local program negotiate a protocol version, so compatible
 release numbers can differ. `VERSION_MISMATCH` needs an agent-assisted upgrade of
 both components. Store extensions update through Chrome; unpacked development
 extensions still need a human reload.
+
+## Uninstall
+
+When the user asks to remove TabFerre, run the installed CLI with
+`uninstall --json` (or `npx -y tab-ferre@latest uninstall --json`). The command
+removes the native host manifests and wrapper, the unpacked extension directory,
+the agent skill and the `tab-ferre` entries from detected MCP clients. It refuses
+to run while managed browser tasks are active (`UPDATE_BUSY`). Add `--keep-state`
+to preserve `~/.tab-ferre` logs, sessions and runtime.
+
+After it finishes, tell the user to remove TabFerre in `chrome://extensions` and
+restart Chrome; the CLI cannot remove an extension loaded in a running browser.
+If the package was installed globally, also run `npm uninstall -g tab-ferre`.
+Do not delete unrelated MCP client settings.

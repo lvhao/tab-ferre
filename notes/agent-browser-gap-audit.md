@@ -89,11 +89,11 @@ Network interception, cookie/storage access, file transfer, dialog automation, a
 
 ## Version and source basis
 
-- **Primary agent-browser baseline:** npm `agent-browser@0.45.0`. The extracted package declares the version in `/tmp/agent-browser-0.45.0-audit.iy2LrA/package/package.json:1-18`; the matching native CLI returned `agent-browser 0.45.0`.
+- **Primary agent-browser baseline:** npm `agent-browser@0.45.0`. The extracted package declares the version in `<audit>/package/package.json:1-18`; the matching native CLI returned `agent-browser 0.45.0`.
 - **Publication date:** `npm view agent-browser@0.45.0 version dist.tarball time --json` reports `2026-11-25T20:46:43.289Z`.
 - **Current npm tag:** `npm view agent-browser dist-tags.latest` returned `0.45.0`.
 - **Package README:** the extracted `README.md` independently lists the same navigation, interaction, wait, capture, state, tab/dialog, debug, session/auth, MCP/WebMCP, streaming, and setup groups. (`AB-README:84-102`)
-- **Installed local note:** `agent-browser --version` in the ambient environment still returns `agent-browser 0.27.3` from `/Users/lvhao/.local/share/mise/installs/node/26.3.0/lib/node_modules/agent-browser`. Its registry publication date is `2026-06-12T23:22:02.092Z`; local package mtime is `2026-06-14T01:32:21+08:00`. It is not the comparison baseline.
+- **Installed local note:** `agent-browser --version` in the ambient environment still returns `agent-browser 0.27.3` from `<node>/lib/node_modules/agent-browser`. Its registry publication date is `2026-06-12T23:22:02.092Z`; local package mtime is `2026-06-14T01:32:21+08:00`. It is not the comparison baseline.
 - **agent-browser source limits:** the 0.45.0 npm tarball contains the launcher, bundled skill data, and optional platform-package metadata; the runnable native CLI is in `@agent-browser/cli-darwin-arm64@0.45.0`. The package does not contain the full Rust implementation. Implementation claims therefore use the extracted binary's exact help output plus version-matched skill data.
 - **TabFerre version:** `package.json:1-7` declares `tab-ferre 0.1.0`; `git rev-parse HEAD` returned `b02db0480efdf283f0fdbd3360da623a3a7e07f8`; commit date is `2026-11-27T16:18:58+08:00`.
 
@@ -102,12 +102,12 @@ Relevant additions between installed `0.27.3` and baseline `0.45.0` include `rea
 Exact command sources:
 
 ```text
-npm pack agent-browser@0.45.0 --pack-destination /tmp/agent-browser-0.45.0-audit.iy2LrA
-npm pack @agent-browser/cli-darwin-arm64@0.45.0 --pack-destination /tmp/agent-browser-0.45.0-audit.iy2LrA/native
-/tmp/agent-browser-0.45.0-audit.iy2LrA/native/package/bin/agent-browser --version
-/tmp/agent-browser-0.45.0-audit.iy2LrA/native/package/bin/agent-browser --help
-AGENT_BROWSER_SKILLS_DIR=/tmp/agent-browser-0.45.0-audit.iy2LrA/package/skill-data /tmp/agent-browser-0.45.0-audit.iy2LrA/native/package/bin/agent-browser skills list
-AGENT_BROWSER_SKILLS_DIR=/tmp/agent-browser-0.45.0-audit.iy2LrA/package/skill-data /tmp/agent-browser-0.45.0-audit.iy2LrA/native/package/bin/agent-browser skills get core --full
+npm pack agent-browser@0.45.0 --pack-destination <audit>
+npm pack @agent-browser/cli-darwin-arm64@0.45.0 --pack-destination <audit>/native
+<audit>/native/package/bin/agent-browser --version
+<audit>/native/package/bin/agent-browser --help
+AGENT_BROWSER_SKILLS_DIR=<audit>/package/skill-data <audit>/native/package/bin/agent-browser skills list
+AGENT_BROWSER_SKILLS_DIR=<audit>/package/skill-data <audit>/native/package/bin/agent-browser skills get core --full
 npm view agent-browser@0.45.0 version dist.tarball time --json
 npm view agent-browser dist-tags.latest
 agent-browser --version
@@ -120,21 +120,21 @@ Primary source aliases used above:
 
 | Alias | Concrete local path |
 | --- | --- |
-| `AB-HELP` | `/tmp/agent-browser-0.45.0-audit.iy2LrA/help-0.45.0.txt`, produced by the extracted 0.45.0 native binary's `--help` |
-| `AB-SKILL-LIST` | `/tmp/agent-browser-0.45.0-audit.iy2LrA/skills-list-with-env.txt`, produced by version-matched `skills list` |
-| `AB-README` | `/tmp/agent-browser-0.45.0-audit.iy2LrA/package/README.md` |
-| `AB-CORE` | `/tmp/agent-browser-0.45.0-audit.iy2LrA/package/skill-data/core/SKILL.md` |
-| `AB-CMD` | `/tmp/agent-browser-0.45.0-audit.iy2LrA/package/skill-data/core/references/commands.md` |
-| `AB-AUTH` | `/tmp/agent-browser-0.45.0-audit.iy2LrA/package/skill-data/core/references/authentication.md` |
-| `AB-SESSION` | `/tmp/agent-browser-0.45.0-audit.iy2LrA/package/skill-data/core/references/session-management.md` |
-| `AB-ELECTRON` | `/tmp/agent-browser-0.45.0-audit.iy2LrA/package/skill-data/electron/SKILL.md` |
-| `AB-AGENTCORE` | `/tmp/agent-browser-0.45.0-audit.iy2LrA/package/skill-data/agentcore/SKILL.md` |
-| `T-BIN` | `/Users/lvhao/orca/workspaces/tab-ferre/main/bin/tab-ferre.js` |
-| `T-ACTIONS` | `/Users/lvhao/orca/workspaces/tab-ferre/main/src/actions.js` |
-| `T-MCP` | `/Users/lvhao/orca/workspaces/tab-ferre/main/src/mcp.js` |
-| `T-DAEMON` | `/Users/lvhao/orca/workspaces/tab-ferre/main/src/daemon.js` |
-| `T-BRIDGE` | `/Users/lvhao/orca/workspaces/tab-ferre/main/src/bridge.js` |
-| `T-SKILLS` | `/Users/lvhao/orca/workspaces/tab-ferre/main/src/skills.js` |
-| `T-MANAGED` | `/Users/lvhao/orca/workspaces/tab-ferre/main/extension/managed-tabs.js` |
-| `T-NATIVE` | `/Users/lvhao/orca/workspaces/tab-ferre/main/extension/native-page.js` |
-| `T-README` | `/Users/lvhao/orca/workspaces/tab-ferre/main/README.md` |
+| `AB-HELP` | `<audit>/help-0.45.0.txt`, produced by the extracted 0.45.0 native binary's `--help` |
+| `AB-SKILL-LIST` | `<audit>/skills-list-with-env.txt`, produced by version-matched `skills list` |
+| `AB-README` | `<audit>/package/README.md` |
+| `AB-CORE` | `<audit>/package/skill-data/core/SKILL.md` |
+| `AB-CMD` | `<audit>/package/skill-data/core/references/commands.md` |
+| `AB-AUTH` | `<audit>/package/skill-data/core/references/authentication.md` |
+| `AB-SESSION` | `<audit>/package/skill-data/core/references/session-management.md` |
+| `AB-ELECTRON` | `<audit>/package/skill-data/electron/SKILL.md` |
+| `AB-AGENTCORE` | `<audit>/package/skill-data/agentcore/SKILL.md` |
+| `T-BIN` | `<repo>/bin/tab-ferre.js` |
+| `T-ACTIONS` | `<repo>/src/actions.js` |
+| `T-MCP` | `<repo>/src/mcp.js` |
+| `T-DAEMON` | `<repo>/src/daemon.js` |
+| `T-BRIDGE` | `<repo>/src/bridge.js` |
+| `T-SKILLS` | `<repo>/src/skills.js` |
+| `T-MANAGED` | `<repo>/extension/managed-tabs.js` |
+| `T-NATIVE` | `<repo>/extension/native-page.js` |
+| `T-README` | `<repo>/README.md` |

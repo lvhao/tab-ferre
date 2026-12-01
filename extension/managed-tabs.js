@@ -252,8 +252,11 @@ export class ManagedTabs {
   }
   async #allowed(origin, chrome = this.#chrome) {
     const url = new URL(origin);
-    if (!await chrome.permissions.contains({ origins: [`${url.protocol}//${url.hostname}/*`] }))
-      throw new TabError(codes.PERMISSION_REQUIRED, '请在 Chrome 的扩展详情中将「网站访问权限」设为「在所有网站上」，然后重试。');
+    if (!await chrome.permissions.contains({ origins: [`${url.protocol}//${url.hostname}/*`] })) {
+      let hint = 'Set Site access to "On all sites" in the Chrome extension details, then retry.';
+      try { hint = chrome.i18n?.getMessage('permissionSiteAccess') || hint; } catch {}
+      throw new TabError(codes.PERMISSION_REQUIRED, hint);
+    }
   }
   async #scope(entry) {
     await this.#allowed(entry.origin, this.#browser(entry));

@@ -1,0 +1,88 @@
+{
+  "extDescription": {
+    "message": "A lightweight MCP plugin that ferries agent commands to concurrent browser tabs."
+  },
+  "actionTitle": {
+    "message": "TabFerre settings"
+  },
+  "optionsConnecting": {
+    "message": "Connecting to the local service…"
+  },
+  "optionsConnected": {
+    "message": "Connected to the local service"
+  },
+  "optionsDisconnected": {
+    "message": "Connecting when you use the CLI or MCP."
+  },
+  "optionsReload": {
+    "message": "Close and reopen this panel; reload the extension after an update."
+  },
+  "optionsIntro": {
+    "message": "Use the CLI or MCP to browse in new background tabs."
+  },
+  "connectionConnecting": {
+    "message": "Connecting to the local service; if the native host is missing, run tab-ferre setup."
+  },
+  "connectionIncompatible": {
+    "message": "The extension and local program are incompatible; ask your agent to update TabFerre."
+  },
+  "connectionMissingHost": {
+    "message": "Native host missing or unauthorized; run npx tab-ferre setup and reload the extension."
+  },
+  "connectionDisconnected": {
+    "message": "The local service disconnected; reconnecting."
+  },
+  "connectionConnected": {
+    "message": "Connected to the local service"
+  },
+  "permissionSiteAccess": {
+    "message": "Set Site access to \"On all sites\" in the Chrome extension details, then retry."
+  },
+  "dockAria": {
+    "message": "TabFerre control"
+  },
+  "dockHumanTag": {
+    "message": "Human control"
+  },
+  "dockMoveHint": {
+    "message": "Drag the handle on the right to move this panel"
+  },
+  "dockMoveAria": {
+    "message": "Move control panel; arrow keys adjust position; Home auto-places"
+  },
+  "dockMoveTitle": {
+    "message": "Drag to move · arrow keys to adjust · Home to auto-place"
+  },
+  "dockAgentTitle": {
+    "message": "Agent is operating"
+  },
+  "dockAgentHint": {
+    "message": "Take over to pause the agent and control this page yourself."
+  },
+  "dockHumanTitle": {
+    "message": "You are controlling the page"
+  },
+  "dockHumanHint": {
+    "message": "The agent and screen capture are paused; hand back when finished."
+  },
+  "dockTakeOver": {
+    "message": "Take over"
+  },
+  "dockHandBack": {
+    "message": "Hand back to agent"
+  },
+  "dockTakingOver": {
+    "message": "Taking over…"
+  },
+  "dockHandingBack": {
+    "message": "Handing back…"
+  },
+  "dockSwitchFailed": {
+    "message": "Switch failed: $ERROR$. Retry; if it keeps failing, reload the page and try again.",
+    "placeholders": {
+      "error": {
+        "content": "$1"
+      }
+    }
+  }
+}

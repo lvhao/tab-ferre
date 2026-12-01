@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { JSDOM } from 'jsdom';
 import { cdpFixture } from './cdp-fixture.js';
+import { i18n } from './i18n-fixture.js';
 
 const page = readFileSync(new URL('../extension/page.js', import.meta.url), 'utf8');
 export const extensionOrigin = `chrome-extension://${'a'.repeat(32)}`;
@@ -25,7 +26,7 @@ export function chromeFixture({ origin = extensionOrigin } = {}) {
     } };
   }
   const chrome = {
-    runtime, storage: { local: storage(local), session: storage(session), onChanged: event() },
+    runtime, i18n: i18n('zh_CN'), storage: { local: storage(local), session: storage(session), onChanged: event() },
     windows: {
       getLastFocused: async () => ({ id: 1 }),
       get: async id => { if (id !== 1) throw new Error('No such window'); return { id }; },
@@ -68,7 +69,8 @@ export function chromeFixture({ origin = extensionOrigin } = {}) {
           window.scrollBy = () => {};
           tab.channel = event();
           window.chrome = { runtime: { id: runtime.id, onMessage: tab.channel,
-            sendMessage: msg => message(runtime.onMessage, msg, { id: runtime.id, tab, url: tab.url, frameId: 0 }) } };
+            sendMessage: msg => message(runtime.onMessage, msg, { id: runtime.id, tab, url: tab.url, frameId: 0 }) },
+            i18n: i18n('zh_CN') };
           window.document.querySelector('button').onclick = () => { window.document.querySelector('p').textContent = window.document.querySelector('input').value || 'Read'; };
           chrome.tabs.onUpdated.fire(id, { status: 'complete', url: tab.url });
         }
