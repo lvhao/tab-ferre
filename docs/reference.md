@@ -47,6 +47,27 @@ MCP 进程会定时发送 owner 心跳，并在 stdin 结束或进程正常退�
 
 生命周期可通过环境变量调整：`TAB_FERRE_LEASE_MS`（异常退出租约，默认 45000）、`TAB_FERRE_HEARTBEAT_MS`（MCP 心跳间隔，默认 15000）、`TAB_FERRE_SESSION_IDLE_MS`（单标签闲置时间，默认 600000）、`TAB_FERRE_ROUND_IDLE_MS`（一轮无操作后的兜底关闭，默认 300000）、`TAB_FERRE_CLI_ROUND_IDLE_MS`（无租约 CLI 轮次的兜底关闭，默认 1800000）、`TAB_FERRE_MAX_TABS_PER_ROUND`（每轮并发上限，默认 10）和 `TAB_FERRE_COMMAND_TIMEOUT_MS`（单条桥接命令超时，默认 20000）。浏览器全局上限按每轮上限自动推导（默认 20，最少 12），不需要额外配置。
 
+## 环境变量
+
+| 变量 | 默认 | 作用 |
+| :-- | :-- | :-- |
+| `TAB_FERRE_HOME` | `~/.tab-ferre` | 状态目录 |
+| `TAB_FERRE_OWNER` | 自动生成 | CLI Agent 各自的 32 字节租户 key（多个 CLI Agent 共用一台机器时各自设置） |
+| `TAB_FERRE_HOST_SOCKET` | 状态目录下 `host.sock` | host 与 CLI/MCP 之间的本机 socket 路径 |
+| `TAB_FERRE_CHROME_WAIT_MS` | 30000 | 启动 Chrome 后等待扩展连接的时长 |
+| `TAB_FERRE_NO_LAUNCH` | 未设 | 设为 `1` 禁止自动拉起 Chrome |
+| `TAB_FERRE_CHROME_PATH` | 自动查找 | Chrome 可执行文件路径 |
+| `TAB_FERRE_AGENT_HOME` | 用户家目录 | 定位 Agent skill 安装位置的家目录 |
+| `TAB_FERRE_NATIVE_DIR` | 按平台与状态目录推导 | native host 注册目录 |
+| `TAB_FERRE_MCP_PROFILE` | 全量 | 设 `core` 只暴露日常 MCP 工具 |
+| `TAB_FERRE_MAX_TABS_PER_ROUND` | 10 | 每轮并发标签上限（浏览器全局上限自动推导，最少 12） |
+| `TAB_FERRE_LEASE_MS` / `TAB_FERRE_HEARTBEAT_MS` | 45000 / 15000 | 异常退出租约 / MCP 心跳间隔 |
+| `TAB_FERRE_SESSION_IDLE_MS` | 600000 | 单标签闲置关闭 |
+| `TAB_FERRE_ROUND_IDLE_MS` | 300000 | 一轮无操作的兜底关闭 |
+| `TAB_FERRE_CLI_ROUND_IDLE_MS` | 1800000 | 无租约 CLI 轮次的兜底关闭 |
+| `TAB_FERRE_COMMAND_TIMEOUT_MS` | 20000 | 单条桥接命令超时 |
+| `TAB_FERRE_AUTO_UPDATE` | 按安装方式 | 当前 host 进程禁用自动更新设为 `0` |
+
 ## MCP 客户端
 
 setup 会自动注册检测到的客户端，通常无需手动编辑配置：
