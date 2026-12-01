@@ -38,20 +38,26 @@ TabFerre 是一个 MCP 插件：Agent 的浏览命令经 CLI 或 stdio MCP 投�
 
 ## 快速开始
 
-**1 · 安装。** 有 Node.js 22+ 的环境，直接执行（npm 0.1.0 已发布）：
+**1 · 选择安装方式。** 两种方式都需要 Node.js 22+。
+
+**自动安装（推荐）**：一条命令从 npm 获取最新版，自动准备依赖并完成本地安装配置：
 
 ```sh
 npx -y tab-ferre@latest setup
 ```
 
-setup 安装运行时、Chrome native host 和 skill，并自动注册检测到的 Codex / Claude Code。需要指定客户端时加 `--client none|codex|claude|codex,claude`；Agent 执行安装时加 `--json` 读取结构化结果（`ok`、`ready`、`next`、`mcp`）。
-
-开发、改代码或需要从源码固定版本时用源码路径：取得本仓库源码，在含 `package.json` 的目录执行：
+**手动从源码安装（开发或修改代码时）**：取得本仓库源码，在含 `package.json` 的目录依次执行：
 
 ```sh
 npm ci
 node bin/tab-ferre.js setup
 ```
+
+`npm ci` 按 `package-lock.json` 安装项目依赖；`node bin/tab-ferre.js setup` 再用当前源码执行安装配置。
+
+两种方式都会安装运行时、Chrome native host 和 skill，并自动注册检测到的 Codex / Claude Code。需要指定客户端时，在 `setup` 后加 `--client none|codex|claude|codex,claude`；Agent 执行安装时加 `--json` 读取结构化结果（`ok`、`ready`、`next`、`mcp`）。
+
+setup 安装完成后退出。加载并启用 Chrome 扩展后，本机 host 由 Chrome 自动启动；已有 host 在运行时，setup 更新会安排它重启。
 
 **2 · 加载 Chrome 扩展。** 打开 `chrome://extensions`，开启「开发者模式」→「加载已解压的扩展程序」，选择 setup 返回的目录（默认 `~/.tab-ferre/chrome-extension`）。
 
@@ -70,7 +76,6 @@ snapshot 能读到页面标题、round-end 正常收尾，即完成基本验收�
 
 <br>
 
-- 首次源码安装：推荐先 `npm ci`；只跑 `node bin/tab-ferre.js setup` 时，setup 也会在依赖缺失时自动从 lockfile 执行 `npm ci`。
 - **依赖未变的源码更新：重跑 `node bin/tab-ferre.js setup` 即可**（`npm start` 等价），它会刷新 `~/.tab-ferre/runtime` 并重装 skill。
 - **改了扩展代码时**：除 setup 外，还要在 `chrome://extensions` 里点 TabFerre 的「重新加载」。
 - npm 安装的更新运行 `npx -y tab-ferre@latest update --json`，或重跑 `npx -y tab-ferre@latest setup`，见 [更新与维护](#更新与维护)。
