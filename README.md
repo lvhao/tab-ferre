@@ -61,15 +61,13 @@ setup 安装完成后退出。加载并启用 Chrome 扩展后，本机 host 由
 
 **2 · 加载 Chrome 扩展。** 打开 `chrome://extensions`，开启「开发者模式」→「加载已解压的扩展程序」，选择 setup 返回的目录（默认 `~/.tab-ferre/chrome-extension`）。setup 加 `--open-extension-page` 可代劳这一步：它会打开 `chrome://extensions`、尝试开启开发者模式，并尝试把扩展目录复制到剪贴板。
 
-**3 · 验证浏览器操作。** npm 安装直接可用；源码安装把下方的 `npx -y tab-ferre` 换成 `node bin/tab-ferre.js`：
+**3 · 验证浏览器操作。** 不用自己敲命令：对已连接 MCP 的 Agent 说一句话即可，例如：
 
-```sh
-npx -y tab-ferre open https://example.org "验证安装" --new-round
-npx -y tab-ferre snapshot SESSION    # SESSION 用 open 输出的会话 ID
-npx -y tab-ferre round-end
-```
+> 用 TabFerre 打开 https://example.org 并快照，验证安装是否正常
 
-snapshot 能读到页面标题、round-end 正常收尾，即完成基本验收。Chrome 未运行时，`open`/`start` 会自动启动 Chrome 并等待扩展连接（默认 30 秒，`TAB_FERRE_CHROME_WAIT_MS` 可调）；`status`、`list`、`doctor` 不会启动浏览器。
+Agent 会按轮次完成 `open` → `snapshot` → `round-end`。snapshot 能读到页面标题、round-end 正常收尾，即完成基本验收。
+
+npm 安装直接可用；源码安装时，让 Agent 用 `node bin/tab-ferre.js` 执行同样的操作，而不是 `npx -y tab-ferre`。Chrome 未运行时，`open`/`start` 会自动启动 Chrome 并等待扩展连接（默认 30 秒，`TAB_FERRE_CHROME_WAIT_MS` 可调）；`status`、`list`、`doctor` 不会启动浏览器。
 
 <details>
 <summary><b>安装路径与更新</b></summary>
