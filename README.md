@@ -67,7 +67,9 @@ setup 安装完成后退出。加载并启用 Chrome 扩展后，本机 host 由
 
 Agent 会按轮次完成 `open` → `snapshot` → `round-end`。snapshot 能读到页面标题、round-end 正常收尾，即完成基本验收。
 
-npm 安装直接可用；源码安装时，让 Agent 用 `node bin/tab-ferre.js` 执行同样的操作，而不是 `npx -y tab-ferre`。Chrome 未运行时，`open`/`start` 会自动启动 Chrome 并等待扩展连接（默认 30 秒，`TAB_FERRE_CHROME_WAIT_MS` 可调）；`status`、`list`、`doctor` 不会启动浏览器。
+如果 Agent 会话是在安装前开的，先重载 MCP 连接或重开会话，工具列表出现 `tab_ferre_*` 后再试（见 [MCP 客户端](#mcp-客户端)）。
+
+两种安装方式都一样：setup 已把 MCP 入口指向安装好的运行时，直接对 Agent 说上面这句话即可。Chrome 未运行时，`open`/`start` 会自动启动 Chrome 并等待扩展连接（默认 30 秒，`TAB_FERRE_CHROME_WAIT_MS` 可调）；`status`、`list`、`doctor` 不会启动浏览器。
 
 <details>
 <summary><b>安装路径与更新</b></summary>
