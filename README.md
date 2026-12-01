@@ -55,11 +55,11 @@ node bin/tab-ferre.js setup
 
 `npm ci` 按 `package-lock.json` 安装项目依赖；`node bin/tab-ferre.js setup` 再用当前源码执行安装配置。
 
-两种方式都会安装运行时、Chrome native host 和 skill，并自动注册检测到的 Codex / Claude Code。需要指定客户端时，在 `setup` 后加 `--client none|codex|claude|codex,claude`；Agent 执行安装时加 `--json` 读取结构化结果（`ok`、`ready`、`next`、`mcp`）。
+两种方式都会安装运行时、Chrome native host 和 skill，并自动注册/配置检测到的主流 MCP 客户端（Codex、Claude Code、Cursor、Windsurf、Gemini CLI、VS Code、Zed 等；完整 id 列表见 `src/agent-clients.js` 与 `src/client-config.js`）。需要指定客户端时，在 `setup` 后加 `--client auto|none|id[,id]`（例如 `--client codex,claude`，跳过注册用 `--client none`）；Agent 执行安装时加 `--json` 读取结构化结果（`ok`、`ready`、`next`、`mcp`）。
 
 setup 安装完成后退出。加载并启用 Chrome 扩展后，本机 host 由 Chrome 自动启动；已有 host 在运行时，setup 更新会安排它重启。
 
-**2 · 加载 Chrome 扩展。** 打开 `chrome://extensions`，开启「开发者模式」→「加载已解压的扩展程序」，选择 setup 返回的目录（默认 `~/.tab-ferre/chrome-extension`）。
+**2 · 加载 Chrome 扩展。** 打开 `chrome://extensions`，开启「开发者模式」→「加载已解压的扩展程序」，选择 setup 返回的目录（默认 `~/.tab-ferre/chrome-extension`）。setup 加 `--open-extension-page` 可代劳这一步：它会打开 `chrome://extensions`、尝试开启开发者模式，并尝试把扩展目录复制到剪贴板。
 
 **3 · 验证浏览器操作。** npm 安装直接可用；源码安装把下方的 `npx -y tab-ferre` 换成 `node bin/tab-ferre.js`：
 
@@ -138,7 +138,7 @@ snapshot 能读到页面标题、round-end 正常收尾，即完成基本验收�
 
 ## MCP 客户端
 
-setup 自动注册检测到的 Codex / Claude Code，通常无需手动配置。其他客户端用 setup 返回的 `mcp.command`（Node 绝对路径）与 `mcp.args[0]`（CLI 绝对路径）：
+setup 自动注册/配置检测到的主流 MCP 客户端（范围见[快速开始](#快速开始)），通常无需手动配置。自动注册未覆盖或失败的客户端，用 setup 返回的 `mcp.command`（Node 绝对路径）与 `mcp.args[0]`（CLI 绝对路径）手动接入：
 
 ```json
 {
@@ -171,6 +171,8 @@ Claude Code：
 ```sh
 claude mcp add --scope user --transport stdio tab-ferre -- "/绝对路径/node" "/绝对路径/.tab-ferre/runtime/bin/tab-ferre.js" mcp
 ```
+
+其他客户端手动接入：同样用 setup 返回的 `mcp.command` / `mcp.args[0]` 按上方 JSON 示例写配置，或按 [docs/reference.md](https://github.com/lvhao/tab-ferre/blob/main/docs/reference.md) 的「其他 MCP 客户端」一节操作。
 
 </details>
 
@@ -271,6 +273,7 @@ Agent 的操作说明用 `npx -y tab-ferre guide` 获取（随安装版本更新
 | 文档 | 内容 |
 | :-- | :-- |
 | [INSTALL.md](https://github.com/lvhao/tab-ferre/blob/main/INSTALL.md) | 给 Agent 的安装、修复与更新说明 |
+| [docs/reference.md](https://github.com/lvhao/tab-ferre/blob/main/docs/reference.md) | 命令参考：命令分组、MCP 客户端接入、操作约定与常见问题 |
 | [skill/SKILL.md](https://github.com/lvhao/tab-ferre/blob/main/skill/SKILL.md) | Agent 侧发现与转交入口 |
 | [skill/GUIDE.md](https://github.com/lvhao/tab-ferre/blob/main/skill/GUIDE.md) | `tab-ferre guide` 输出的操作说明全文 |
 | [CONTEXT.md](https://github.com/lvhao/tab-ferre/blob/main/CONTEXT.md) | 领域词汇：owner、轮次、后台标签、会话、控制权、快照 |
