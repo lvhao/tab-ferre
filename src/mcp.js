@@ -19,7 +19,7 @@ const tool = (name, description, properties) => ({
 });
 const runTool = {
   name: 'tab_ferre_run',
-  description: 'Run up to 20 sequential actions in one session, stopping at the first failure and returning the partial results. Use it for fill/click/wait sequences; screenshot and pdf remain separate tools.',
+  description: 'Run up to 20 sequential actions in one session, stopping at the first failure and returning the partial results. Use it for fill/click/wait sequences; screenshot and pdf remain separate tools. A for_each step processes a list in one call: {"action":"for_each","args":{"role":"button","name":"职位*","selector":".job-list","limit":10,"skip":0,"steps":[{"action":"click"},{"action":"get","args":{"kind":"text","selector":".job-detail-box"}}]}}. It snapshots once, matches role/name (exact=false is a case-insensitive substring, * is a wildcard), and runs steps per item with the item ref injected into any selector action that omits ref. Add a wait step after click when the detail pane loads asynchronously. Each inner action still uses the normal humanized path on high-risk sites.',
   inputSchema: schema({
     session,
     steps: {
@@ -58,7 +58,7 @@ export function toolList(profile = 'full') {
   return profile === 'core' ? allTools.filter(item => coreNames.has(item.name)) : allTools;
 }
 
-const instructions = `TabFerre manages background tabs in rounds. A round is one user request. On the first tab of each request, call tab_ferre_open with name set to a short summary of the user's overall intent and new_round=true; further opens in the same request join the same round automatically. When the request is fully handled, before your final response, call tab_ferre_round_end once to close the round's tabs and remove its Chrome group. Never use a subtask name as the round name, and do not call round_end between subtasks. For a short sequence of actions, tab_ferre_run executes them in one call and stops at the first failure.`;
+const instructions = `TabFerre manages background tabs in rounds. A round is one user request. On the first tab of each request, call tab_ferre_open with name set to a short summary of the user's overall intent and new_round=true; further opens in the same request join the same round automatically. When the request is fully handled, before your final response, call tab_ferre_round_end once to close the round's tabs and remove its Chrome group. Never use a subtask name as the round name, and do not call round_end between subtasks. For a short sequence of actions, tab_ferre_run executes them in one call and stops at the first failure. For list work, never spend one turn per item: use a for_each step inside tab_ferre_run (role/name + per-item steps) to process a whole page of results in one call, with skip/limit to continue. Prefer snapshot, get text and read over a screenshot per action.`;
 
 export async function mcp() {
   const profile = process.env.TAB_FERRE_MCP_PROFILE || 'full';

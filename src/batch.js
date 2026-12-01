@@ -1,23 +1,121 @@
-import { inputs, validateAction } from './actions.js';
+import { inputs, selectorActions, validate, validateAction } from './actions.js';
 import { fail } from './config.js';
 
 export const maxSteps = 20;
 // Binary deliverables are returned through their own tools so a batch result stays JSON-sized.
 const binary = new Set(['screenshot', 'pdf']);
+// A loop is a turn-saving device, not a scripting engine: keep one call short enough that a
+// partial failure still leaves the agent with useful, token-sized results. Every inner action
+// still goes through the normal action path, so high-risk sites keep their humanized pacing.
+export const forEachMaxItems = 20;
+export const forEachMaxSteps = 10;
+export const forEachMaxActions = 100;
+const forEachDefaultItems = 10;
+
+const optional = spec => ({ ...spec, optional: true });
+const forEachStepSpec = {
+  type: 'object', additionalProperties: false, required: ['action'],
+  properties: {
+    action: { type: 'string', minLength: 1, maxLength: 40 },
+    args: { type: 'object', additionalProperties: true, optional: true }
+  }
+};
+const forEachProperties = {
+  selector: optional({ type: 'string', minLength: 1, maxLength: 2048 }),
+  role: optional({ type: 'string', minLength: 1, maxLength: 40 }),
+  name: optional({ type: 'string', minLength: 1, maxLength: 240 }),
+  exact: optional({ type: 'boolean' }),
+  skip: optional({ type: 'integer', minimum: 0, maximum: 100 }),
+  limit: optional({ type: 'integer', minimum: 1, maximum: forEachMaxItems }),
+  steps: { type: 'array', minItems: 1, maxItems: forEachMaxSteps, items: forEachStepSpec }
+};
+
+function normalizeStep(step, index, nested = false) {
+  if (!step || typeof step !== 'object' || Array.isArray(step) ||
+      Object.keys(step).some(key => !['action', 'args'].includes(key)))
+    throw fail(`Invalid step ${index + 1}`);
+  const { action, args = {} } = step;
+  if (action === 'for_each') {
+    if (nested) throw fail(`Nested for_each is not supported (step ${index + 1})`);
+    return { action, args: normalizeForEach(args, index) };
+  }
+  if (typeof action !== 'string' || !Object.hasOwn(inputs, action) || binary.has(action))
+    throw fail(`Unsupported step ${index + 1}: ${action ?? 'missing action'}`);
+  if (nested && selectorActions.has(action) && args && typeof args === 'object' && !Array.isArray(args)) {
+    if (args.ref === undefined) {
+      // The loop supplies the current item's ref; validate everything else now so a bad
+      // inner step fails before the first click instead of half-way through the list.
+      validateAction(action, { ...args, ref: 'resolved-at-runtime' });
+      return { action, args, injectRef: true };
+    }
+  }
+  validateAction(action, args);
+  return { action, args };
+}
+
+function normalizeForEach(args, index) {
+  validate(forEachProperties, args);
+  if (!args.role && !args.name)
+    throw fail(`for_each step ${index + 1} requires role or name`);
+  const limit = args.limit ?? forEachDefaultItems;
+  if (limit * args.steps.length > forEachMaxActions)
+    throw fail(`for_each step ${index + 1} is bounded to ${forEachMaxActions} inner actions`);
+  return {
+    ...args, limit,
+    steps: args.steps.map((step, inner) => normalizeStep(step, inner, true))
+  };
+}
 
 export function normalizeSteps(steps) {
   if (!Array.isArray(steps) || steps.length < 1 || steps.length > maxSteps)
     throw fail(`steps must contain 1-${maxSteps} actions`);
-  return steps.map((step, index) => {
-    if (!step || typeof step !== 'object' || Array.isArray(step) ||
-        Object.keys(step).some(key => !['action', 'args'].includes(key)))
-      throw fail(`Invalid step ${index + 1}`);
-    const { action, args = {} } = step;
-    if (typeof action !== 'string' || !Object.hasOwn(inputs, action) || binary.has(action))
-      throw fail(`Unsupported step ${index + 1}: ${action ?? 'missing action'}`);
-    validateAction(action, args);
-    return { action, args };
-  });
+  return steps.map((step, index) => normalizeStep(step, index));
+}
+
+const normalizeText = value => String(value ?? '').replace(/\s+/g, ' ').trim();
+const escapePattern = part => part.replace(/[.+?^${}()|[\]\\]/g, '\\$&');
+
+// Mirrors `find`: exact is case-sensitive, a loose match is a case-insensitive substring.
+// `*` stays a wildcard so one loop can cover "职位 1" ... "职位 10" without ten calls.
+function matchesLocator(node, { role, name, exact }) {
+  if (role && normalizeText(node.role).toLocaleLowerCase() !== normalizeText(role).toLocaleLowerCase()) return false;
+  if (name !== undefined) {
+    const actual = normalizeText(node.name), expected = normalizeText(name);
+    if (exact) return actual === expected;
+    return new RegExp(expected.split('*').map(escapePattern).join('.*'), 'i').test(actual);
+  }
+  return true;
+}
+
+async function runForEach(call, session, args) {
+  const snapshot = await call('snapshot', session, args.selector ? { selector: args.selector } : {});
+  const nodes = (snapshot?.nodes || []).filter(node => node && node.ref && matchesLocator(node, args));
+  const skip = args.skip || 0;
+  const items = nodes.slice(skip, skip + args.limit);
+  const collected = [];
+  for (const [position, node] of items.entries()) {
+    const item = { ref: node.ref, role: node.role, name: normalizeText(node.name) };
+    const results = [];
+    for (const step of args.steps) {
+      const stepArgs = step.injectRef ? { ...step.args, ref: node.ref } : step.args;
+      try {
+        results.push({ action: step.action, ok: true, result: await call(step.action, session, stepArgs) });
+      } catch (error) {
+        return {
+          ok: false, matched: nodes.length, skipped: skip, completed: collected.length, items: collected,
+          failed: {
+            itemIndex: position + 1, item, action: step.action,
+            error: error.message, code: error.code || 'ACTION_FAILED'
+          }
+        };
+      }
+    }
+    collected.push({ item, results });
+  }
+  return {
+    ok: true, matched: nodes.length, skipped: skip, completed: collected.length, items: collected,
+    ...(snapshot?.truncated && { snapshotTruncated: true })
+  };
 }
 
 // Run a short sequence against one session, stopping at the first failure. Partial results stay
@@ -26,6 +124,28 @@ export async function runSteps(call, session, steps, { snapshot = false } = {}) 
   const normalized = normalizeSteps(steps);
   const results = [];
   for (const [index, step] of normalized.entries()) {
+    if (step.action === 'for_each') {
+      let outcome;
+      try { outcome = await runForEach(call, session, step.args); }
+      catch (error) {
+        return {
+          ok: false, completed: results.length, results,
+          failed: { index: index + 1, action: 'for_each', error: error.message, code: error.code || 'ACTION_FAILED' }
+        };
+      }
+      if (!outcome.ok) {
+        return {
+          ok: false, completed: results.length, results,
+          failed: {
+            index: index + 1, action: 'for_each',
+            error: `Item ${outcome.failed.itemIndex} (${outcome.failed.action}): ${outcome.failed.error}`,
+            code: outcome.failed.code, for_each: outcome
+          }
+        };
+      }
+      results.push({ action: 'for_each', ok: true, result: outcome });
+      continue;
+    }
     try {
       results.push({ action: step.action, ok: true, result: await call(step.action, session, step.args) });
     } catch (error) {
