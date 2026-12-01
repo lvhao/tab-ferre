@@ -1,6 +1,7 @@
 # Chrome Web Store Listing — TabFerre
 
-> Last updated: 2026-11-30. Draft; not submitted or published.
+> Last updated: 2026-11-30. Not submitted. Store publishing is deferred for now;
+> the extension is distributed as an unpacked build produced by `npx tab-ferre setup`.
 
 ## Store listing
 

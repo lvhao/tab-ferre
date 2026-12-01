@@ -3,7 +3,14 @@
   "version": "0.1.0",
   "description": "A lightweight MCP plugin that ferries agent commands to concurrent browser tabs.",
   "type": "module",
-  "keywords": ["mcp", "browser", "chrome", "agent", "automation", "skills"],
+  "keywords": [
+    "mcp",
+    "browser",
+    "chrome",
+    "agent",
+    "automation",
+    "skills"
+  ],
   "bin": {
     "tab-ferre": "./bin/tab-ferre.js"
   },
@@ -13,6 +20,7 @@
     "extension",
     "skills",
     "skill",
+    "docs",
     "INSTALL.md",
     "assets/logo.png",
     "README.md",
@@ -31,6 +39,7 @@
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",
+    "jsonc-parser": "^3.3.1",
     "yaml": "^2.8.0"
   },
   "devDependencies": {

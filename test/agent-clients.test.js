@@ -1,0 +1,130 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { parse as parseJsonc } from 'jsonc-parser';
+import { parse as parseYaml } from 'yaml';
+import { clientSelection, installClients, supported } from '../src/agent-clients.js';
+
+const node = '/node/bin/node';
+const runtime = '/runtime';
+const cli = '/runtime/bin/tab-ferre.js';
+
+function sandbox() {
+  const home = mkdtempSync(join(tmpdir(), 'tab-ferre-clients-'));
+  return { home, cleanup: () => rmSync(home, { recursive: true, force: true }) };
+}
+
+function install(selection, home, platform = process.platform) {
+  return installClients({ selection, home, platform, node, runtime, find: () => null, run: async () => {} });
+}
+
+test('cursor config gains tab-ferre without losing existing servers', async () => {
+  const box = sandbox();
+  try {
+    mkdirSync(join(box.home, '.cursor'), { recursive: true });
+    const file = join(box.home, '.cursor', 'mcp.json');
+    writeFileSync(file, JSON.stringify({ mcpServers: { other: { command: 'x', args: [] } } }, null, 2));
+    const [result] = await install('cursor', box.home);
+    assert.equal(result.ok, true);
+    assert.equal(result.existing, false);
+    const value = JSON.parse(readFileSync(file, 'utf8'));
+    assert.deepEqual(value.mcpServers.other, { command: 'x', args: [] });
+    assert.deepEqual(value.mcpServers['tab-ferre'], { command: node, args: [cli, 'mcp'] });
+    const [again] = await install('cursor', box.home);
+    assert.equal(again.existing, true);
+  } finally { box.cleanup(); }
+});
+
+test('VS Code user config keeps comments and writes the servers shape', async () => {
+  const box = sandbox();
+  try {
+    const directory = join(box.home, 'Library', 'Application Support', 'Code', 'User');
+    mkdirSync(directory, { recursive: true });
+    const file = join(directory, 'mcp.json');
+    writeFileSync(file, '{\n  // keep this comment\n  "servers": {}\n}\n');
+    const [result] = await install('vscode', box.home, 'darwin');
+    assert.equal(result.ok, true);
+    const text = readFileSync(file, 'utf8');
+    assert.match(text, /keep this comment/);
+    const value = parseJsonc(text);
+    assert.deepEqual(value.servers['tab-ferre'], { type: 'stdio', command: node, args: [cli, 'mcp'] });
+  } finally { box.cleanup(); }
+});
+
+test('OpenCode uses the local mcp shape', async () => {
+  const box = sandbox();
+  try {
+    mkdirSync(join(box.home, '.config', 'opencode'), { recursive: true });
+    const [result] = await install('opencode', box.home);
+    assert.equal(result.ok, true);
+    const value = JSON.parse(readFileSync(join(box.home, '.config', 'opencode', 'opencode.json'), 'utf8'));
+    assert.deepEqual(value.mcp['tab-ferre'], { type: 'local', command: [node, cli, 'mcp'], enabled: true });
+  } finally { box.cleanup(); }
+});
+
+test('Continue appends to the mcpServers list', async () => {
+  const box = sandbox();
+  try {
+    const directory = join(box.home, '.continue');
+    mkdirSync(directory, { recursive: true });
+    const file = join(directory, 'config.yaml');
+    writeFileSync(file, 'mcpServers:\n  - name: other\n    command: /bin/other\n');
+    const [result] = await install('continue', box.home);
+    assert.equal(result.ok, true);
+    const value = parseYaml(readFileSync(file, 'utf8'));
+    assert.equal(value.mcpServers.length, 2);
+    assert.deepEqual(value.mcpServers[1], { name: 'tab-ferre', command: node, args: [cli, 'mcp'] });
+  } finally { box.cleanup(); }
+});
+
+test('Goose writes the extensions map', async () => {
+  const box = sandbox();
+  try {
+    const directory = join(box.home, '.config', 'goose');
+    mkdirSync(directory, { recursive: true });
+    const [result] = await install('goose', box.home);
+    assert.equal(result.ok, true);
+    const value = parseYaml(readFileSync(join(directory, 'config.yaml'), 'utf8'));
+    assert.deepEqual(value.extensions['tab-ferre'],
+      { enabled: true, type: 'stdio', name: 'tab-ferre', cmd: node, args: [cli, 'mcp'], envs: {} });
+  } finally { box.cleanup(); }
+});
+
+test('Trae CN resolves the platform data directory', async () => {
+  const box = sandbox();
+  try {
+    const directory = join(box.home, 'Library', 'Application Support', 'Trae CN', 'User');
+    mkdirSync(directory, { recursive: true });
+    const [result] = await install('trae-cn', box.home, 'darwin');
+    assert.equal(result.ok, true);
+    const value = JSON.parse(readFileSync(join(directory, 'mcp.json'), 'utf8'));
+    assert.deepEqual(value.mcpServers['tab-ferre'], { command: node, args: [cli, 'mcp'] });
+  } finally { box.cleanup(); }
+});
+
+test('auto detection only picks up installed clients', async () => {
+  const box = sandbox();
+  try {
+    mkdirSync(join(box.home, '.qwen'), { recursive: true });
+    mkdirSync(join(box.home, '.cursor'), { recursive: true });
+    const results = await install('auto', box.home);
+    assert.deepEqual(results.map(item => item.client).sort(), ['cursor', 'qwen']);
+  } finally { box.cleanup(); }
+});
+
+test('an explicitly selected client that is not installed reports CLIENT_NOT_FOUND', async () => {
+  const box = sandbox();
+  try {
+    const [result] = await install('cursor', box.home);
+    assert.equal(result.ok, false);
+    assert.equal(result.code, 'CLIENT_NOT_FOUND');
+  } finally { box.cleanup(); }
+});
+
+test('client selection accepts only known ids', () => {
+  assert.ok(supported.includes('cursor'));
+  assert.ok(supported.includes('qoder-cn'));
+  assert.throws(() => clientSelection('unknown-client'), /--client must be/);
+});

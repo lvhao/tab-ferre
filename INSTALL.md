@@ -23,15 +23,19 @@ to the user. Resume verification after the user finishes that confirmation.
 3. Parse the JSON. `ok: true` means local installation finished; `ready: true`
    means the browser connection and selected client registrations are ready.
    Setup installs the runtime, native host and skill, and registers detected
-   Codex and Claude Code CLIs. `--client codex`, `--client claude`,
-   `--client codex,claude` or `--client none` select an explicit scope.
+   agent clients (CLI, desktop and IDE). `--client <id>[,<id>]` or
+   `--client none` selects an explicit scope; ids are listed by setup and in
+   `src/client-config.js`.
 4. Handle each `next` item in order:
    - `actor: agent`: fix or retry the reported local step. For client registration
      failures, inspect `clients` and use its executable/argument array or the
      returned `mcp` configuration. Preserve unrelated client settings.
    - `actor: human`: open the returned Chrome URL with the available approved
      browser path, then hand off for Chrome's installation/permission confirmation.
-     Keep the question limited to that confirmation.
+     Keep the question limited to that confirmation. When Chrome is closed,
+     running setup with `--open-extension-page` enables developer mode, opens
+     `chrome://extensions` and copies the unpacked directory; the human still
+     selects the directory and confirms.
    - The store URL and ID come from the installer. A release without a configured
      store ID returns the unpacked directory and developer-mode handoff instead.
      This is a development build, not a completed store release.
