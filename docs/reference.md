@@ -12,7 +12,7 @@ README 讲定位与快速开始；安装、修复与升级见 [INSTALL.md](../IN
 | 打开与轮次 | `open URL [NAME] [--new-round]`：`NAME` 是本轮名字，Chrome 分组标题为 `✨️ NAME`；连续 `open` 加入当前轮，`--new-round` 结束上一轮并新建分组；`round-end` 结束当前轮 |
 | 枚举与读取 | `list`、`inspect SESSION [--sections logs,ax,console,errors]`、`snapshot SESSION [--since ID]`、`read SESSION`、`get SESSION KIND ...`、`is SESSION STATE REF` |
 | 定位与等待 | `find SESSION BY VALUE ACTION ...`、`wait SESSION time/text/url/load/ref VALUE`；`load networkidle` 等待网络静默 |
-| 批量执行 | `run SESSION FILE\|- [--snapshot]`：按顺序执行 JSON 步骤数组（最多 20 步，`[{"action":"fill","args":{...}}, ...]`），首个失败即停并返回已完成结果；`--snapshot` 在末尾追加一次快照 |
+| 批量执行 | `run SESSION FILE\|- [--snapshot]`：按顺序执行 JSON 步骤数组（最多 20 步，`[{"action":"fill","args":{...}}, ...]`），首个失败即停并返回已完成结果；`--snapshot` 在末尾追加一次快照；步骤支持 `for_each`，一次调用遍历一组列表项（见下节） |
 | 页面操作 | `click`、`tap`、`dblclick`、`fill`、`type`、`press`、`keyboard`、`hover`、`focus`、`check`、`uncheck`、`select`、`scroll`、`scrollintoview`、`drag`、`mouse`；`type` 默认按键串输入（英文逐键、中文整段上屏），`fill ... --humanize` 同样按键串输入，`--humanize=false` 回到最快的赋值方式；高危站点默认启用拟人输入；同源链接可用 `click ... --new-tab` 创建新的受管会话，子标签自动加入本轮分组、继承父标签的 `keep-live` 状态，并以父页面 URL 作为 referrer |
 | 导航与 frame | `navigate`、`back`、`forward`、`reload`、`frame`、`frame-main` |
 | 后台运行 | `keep-live SESSION on/off`：不聚焦 Chrome，为后台标签启用焦点/可见性模拟和 best-effort 前台调度 |
@@ -22,6 +22,19 @@ README 讲定位与快速开始；安装、修复与升级见 [INSTALL.md](../IN
 | 用户主动接管 | 在 Chrome 标签栏展开本轮的 `✨️` 分组并切到目标标签，点击页面边缘浮动入口中的「人工接管」 |
 | 用户交还 | 在页面边缘点「交还 Agent」。随后 Agent 重新获取快照 |
 | 结束 | `round-end` 结束当前轮：关闭本轮 Agent 标签并移除分组，人工接管的标签只解除分组、不关闭；`close SESSION` 关闭单个标签；`close` 关闭当前 owner 的全部 Agent 标签；用户也可直接在 Chrome 关闭标签 |
+
+`run` 的步骤里可以使用 `for_each` 一次处理一组列表项：先按 `selector`（可选，限定列表容器）取一次快照，用 `role`/`name` 匹配条目（`exact` 默认关闭，按不区分大小写的子串匹配，`*` 是通配符），然后对每一条执行内层 `steps`，并把条目 ref 注入内层未写 `ref` 的 selector 动作。`skip`/`limit` 用于分片，单次最多 20 项、10 步/项、100 个内层动作；首个失败即停，返回已完成条目和失败条目。内层动作仍走正常执行路径，高危站点照旧拟人，批处理不会改变单次输入的节奏特征。
+
+示例：一次调用点开 10 个职位卡并读取详情——
+
+```json
+[{"action":"for_each","args":{"selector":".job-list","role":"button","limit":10,
+  "steps":[{"action":"click"},
+           {"action":"wait","args":{"condition":"time","value":"400"}},
+           {"action":"get","args":{"kind":"text","selector":".job-detail-box"}}]}}]
+```
+
+结果里每个条目包含 `item`（ref/role/name）和内层步骤的 `results`；列表被快照上限截断时带 `snapshotTruncated`。批处理把「点击→读取」压到毫秒级，详情区异步加载时务必在内层加 `wait`（`time` 或 `load networkidle`），否则 `get` 可能读到上一条内容。条目 ref 失效（页面重渲染）时循环在该条停止，可重新取快照后用 `skip` 从下一段继续。
 
 ## 接管与页面交互
 
