@@ -1,6 +1,6 @@
 # Chrome Web Store Listing — TabFerre
 
-> Last updated: 2026-12-01. Not submitted. Store publishing is deferred for now;
+> Last updated: 2026-12-02. Not submitted. Store publishing is deferred for now;
 > the extension is distributed as an unpacked build produced by `npx tab-ferre setup`.
 
 ## Store listing
@@ -13,7 +13,7 @@
 
 TabFerre lets your AI agent read and interact with websites in separate background tabs in your everyday Chrome browser.
 
-Keep related research in named tab groups. Let your agent read pages, follow links, fill supported fields and take screenshots. Take over any managed tab to handle sign-in or verification, then return control to your agent. Existing personal tabs remain outside the agent's managed workspace.
+Keep related research in named tab groups. Let your agent read pages, follow links, fill supported fields and take screenshots. Detected verification challenges stop the agent and start a handoff to you; incomplete handoffs are reported clearly. Take over any managed tab to handle sign-in or verification, then return control to your agent. Existing personal tabs remain outside the agent's managed workspace.
 
 Ask your agent to follow the TabFerre installation instructions. It installs the local companion and connects supported clients. Add this extension to Chrome, confirm its permissions, and let the agent finish verifying the connection. The local companion supports macOS, Linux and Windows.
 
@@ -100,6 +100,7 @@ including retention, deletion, the connected client's role and publisher contact
 
 | Version | Date | Changes | Status |
 | --- | --- | --- | --- |
+| Unreleased | 2026-12-02 | Stop agent actions on detected verification challenges, start human handoff and report incomplete handoffs clearly | Draft |
 | 0.2.0 | 2026-12-02 | Windows support: HKCU native-host registration, `.cmd` launcher, PowerShell bootstrap, Windows Chrome/client integration and tests | Draft |
 | 0.1.1 | 2026-12-01 | Bilingual documentation and extension UI, uninstall command, package-content hygiene, dependency fix and explicit Windows-unsupported messaging | Draft |
 | 0.1.0 | 2026-11-30 | Agent-driven installation, store-ID support, local automatic updates and protocol compatibility | Draft |

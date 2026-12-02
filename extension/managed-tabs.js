@@ -29,7 +29,7 @@ const groupName = title => String(title || '')
 const groupWarning = (chrome, name) => localized(chrome, 'groupNeedsHuman', `✋ Needs you · ${name}`, [name]);
 const groupWarned = title => /^✋\s*(?:需要人工|Needs you)\s*·/.test(String(title || ''));
 export const elementActions = new Set(['click','tap','dblclick','type','hover','focus','check','uncheck','drag','scrollintoview','fill','select']);
-const commandTimeouts = { normal:10_000, heavy:18_000, wait:14_000, input:2_500 };
+const commandTimeouts = { normal:10_000, heavy:18_000, wait:14_000, input:2_500, handoff:2_000 };
 const heavyCommands = new Set(['open','snapshot','screenshot','pdf']);
 const textCommands = new Set(['type','fill','keyboard']);
 const limitFor = (action, timeouts, args) => {
@@ -173,10 +173,28 @@ export class ManagedTabs {
       if (!this.#connection.connected()) throw new TabError(codes.DAEMON_OFFLINE, 'Host is offline');
       try { return await this.#run(id, action, args); }
       catch (error) {
-        if (typeof error?.code === 'string' && error.code) throw error;
-        throw new TabError(codeFor(error), error?.message ?? String(error), error);
+        const failure = typeof error?.code === 'string' && error.code
+          ? error : new TabError(codeFor(error), error?.message ?? String(error), error);
+        // A challenge page is a risk-control stop: yield the tab before returning, so the
+        // person can act even if the agent never calls handoff.
+        if (failure.code === codes.CHALLENGE) await this.#handoffChallenge(id, failure);
+        throw failure;
       }
     });
+  }
+  async #handoffChallenge(id, error) {
+    const entry = this.#sessions.get(id);
+    if (!entry || entry.mode !== 'agent') return;
+    // #run has unwound, including input/capture cleanup. Keep its queue slot, but give
+    // safety work a fresh budget rather than reusing a possibly aborted command.
+    const handoff = new Command(this.#chrome, this.#timeouts.handoff, 'handoff');
+    this.#commands.set(id, handoff);
+    try {
+      await handoff.run(() => this.#setMode(entry, 'human', { strict:true }));
+      error.message = `${error.message}; the tab has been handed off to the human`;
+    } catch {
+      error.message = `${error.message}; automatic handoff could not be confirmed; stop and request human takeover`;
+    }
   }
   #execute(id, action, args, work) {
     return this.#serial(id, async () => {
@@ -355,12 +373,15 @@ export class ManagedTabs {
     }
     return result;
   }
-  async #detach(entry) {
+  async #detach(entry, strict = false) {
     entry.page = undefined;
     entry.diagnostics = false;
     if (!entry.attached) return;
     entry.attached = false;
-    try { await this.#browser(entry).debugger.detach({ tabId: entry.tab }); } catch {}
+    try { await this.#browser(entry).debugger.detach({ tabId: entry.tab }); }
+    catch (error) {
+      if (strict) { entry.attached = true; throw error; }
+    }
   }
   // Runtime.enable is an observable side channel: console serialization can be detected from
   // the page. Keep it off during ordinary browsing and turn it on only when diagnostics are
@@ -471,7 +492,7 @@ export class ManagedTabs {
       await this.#message(entry, 'capture-end', { capture: hidden.capture }, true).catch(() => {});
     }
   }
-  async #setMode(entry, next) {
+  async #setMode(entry, next, { strict = false } = {}) {
     if (next === 'agent') {
       await this.#scope(entry);
       if (!this.#connection.connected()) throw new Error('Host is offline');
@@ -481,16 +502,17 @@ export class ManagedTabs {
     try {
       if (next === 'human') {
         await this.#releaseFocus(entry);
-        await this.#detach(entry);
+        await this.#detach(entry, strict);
         try { await this.#message(entry, 'control', { mode: 'human', announce:changed }); } catch { await this.#install(entry, changed); }
       } else await this.#install(entry);
     } catch (error) {
       entry.mode = 'human';
-      if (next === 'agent') { await this.#save(entry, true); this.#notify(entry); throw error; }
+      if (next === 'agent' || strict) { await this.#save(entry, true); this.#notify(entry); throw error; }
     }
     await this.#save(entry, true);
     this.#notify(entry);
-    await this.#syncGroup(entry).catch(() => {});
+    const command = this.#commands.get(entry.id);
+    await (command ? command.call(() => this.#syncGroup(entry)) : this.#syncGroup(entry)).catch(() => {});
     return { mode: entry.mode };
   }
   async #open(id, args) {
@@ -766,7 +788,9 @@ export class ManagedTabs {
       ] };
       await this.#send(entry, 'Emulation.setEmulatedMedia', entry.settings.media);
     } else throw new Error(`Unsupported setting: ${setting}`);
-    await page.snapshot(await this.#identity(entry), false).catch(() => {});
+    await page.snapshot(await this.#identity(entry), false).catch(error => {
+      if (codeFor(error) === codes.CHALLENGE) throw error;
+    });
     return { ok:true, setting, settings:publicSettings(entry.settings) };
   }
   async #annotate(entry, page, identity) {
@@ -898,7 +922,10 @@ export class ManagedTabs {
       if (target.origin !== entry.origin) throw new TabError(codes.ORIGIN_MISMATCH, 'New-tab link leaves the session origin');
       const download = await page.get(identity, { kind:'attr', ref:args.ref, attribute:'download' }).catch(() => null);
       if (download?.value !== null) throw new TabError(codes.HUMAN_CONTROL, 'Downloads require human control');
-      const current = await page.get(identity, { kind:'url' }).catch(() => null);
+      const current = await page.get(identity, { kind:'url' }).catch(error => {
+        if (codeFor(error) === codes.CHALLENGE) throw error;
+        return null;
+      });
       let referrer = current?.value;
       try { if (new URL(referrer).origin !== entry.origin) referrer = `${entry.origin}/`; }
       catch { referrer = `${entry.origin}/`; }

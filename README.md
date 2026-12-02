@@ -61,7 +61,7 @@ The agent will:
 
 1. Open both sites in background tabs in the same `✨` group.
 2. Snapshot each page and click / read by element references.
-3. Hand a tab to you when it hits sign-in or a CAPTCHA.
+3. Hand a tab to you automatically when it hits a CAPTCHA, or when it needs you to sign in.
 4. Run `round-end` to close its tabs and remove the group.
 
 ## What your agent can do
