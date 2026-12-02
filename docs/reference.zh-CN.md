@@ -62,7 +62,7 @@ CLI 的 JSON 文件不写 `session`。`items` 也接受 `{ "ref":"..." }`；每�
 
 - **trusted 快点**：batch 默认 `humanize:false`，经 CDP `Input.dispatchMouseEvent` 注入，Chrome 中 `isTrusted=true`，不允许 `element.click()` 回退；原生事件失败即停。`click.args.fast:false` 或 `options.fastClick:false` 可恢复拟人 CDP 输入，但仍禁止合成回退。普通 click 默认不变，显式 `humanize:false` 同样要求 CDP。约 0.2 秒是预算，不是固定等待。batch 拒绝要求打开其他 target 的链接。
 - **节奏/期限**：默认项间抖动 100–300ms，每 10 项暂停 1500–2500ms，最后一项后不暂停。默认墙钟预算 60000ms，`options.timeoutMs` 可设 1000–90000；只有 batch 扩大传输层超时，普通命令仍保留原 20 秒配置。
-- **自适应等待**：`wait network` 接受 URL 正则 `match`（或 `value`）+ `count`，或 `expect:[{match,count},...]`。每项开头记录请求游标，旧请求晚到的响应不会满足下一项。`wait selector` 用 `value` 指定 CSS，等待可见且达到可选 `minChars`；降级时应选加载期间会重置的就绪元素，不能把上一条残留文本当成新条目已加载。
+- **自适应等待**：`wait network` 接受 URL 正则 `match`（或 `value`）+ `count`，或 `expect:[{match,count},...]`。每项开头记录请求游标，旧请求晚到的响应不会满足下一项。CORS `OPTIONS` 请求不进入捕获缓冲，也不计入就绪数量。`wait selector` 用 `value` 指定 CSS，等待可见且达到可选 `minChars`；降级时应选加载期间会重置的就绪元素，不能把上一条残留文本或“加载中”占位符当成新条目已加载。
 - **紧凑输出**：`get`/`read` 新增 `selector` + `maxChars`，batch 默认限制为 4000 字符；`capture` 返回当前项匹配到的响应（默认 4 条，最多 8 条）。返回的是页面自身响应的 JSON，不额外发 HTTP 请求；扩展不内置情绪模型，Agent 可根据正文/评论一次判断情绪。
 - **部分结果与耗时**：`successes`、`failures` 分开，失败条目保留已完成步骤；`completed` 表示完整采集数，`error.code`/`error.type` 标识中断原因。每项提供 click/wait/extract/back/jitter/pause 耗时，汇总含 p50/p90。
 - **熔断**：新 batch 每 100ms 运行只读 DOM 检查，等待和抖动期间也检查；HTTP 461 在 `Network.responseReceived` 到达时立即触发，不等 body。验证码、滑块、访问频繁返回 `CHALLENGE` 与 `HTTP_461`/`CAPTCHA`/`SLIDER`/`RATE_LIMIT` 类型，保留已采结果并复用已有人工 handoff，待处理输入被取消和隔离；只允许用户交还控制。原 snapshot/read 风控检测未改动。

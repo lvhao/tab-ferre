@@ -105,8 +105,7 @@ including retention, deletion, the connected client's role and publisher contact
 
 | Version | Date | Changes | Status |
 | --- | --- | --- | --- |
-| Unreleased | 2026-12-02 | Bounded one-tab sequential collection, compact reads, passive selected-response observation and challenge circuit breaker; no new permissions | Development |
-| Unreleased | 2026-12-02 | Stop agent actions on detected verification challenges, start human handoff and report incomplete handoffs clearly | Draft |
+| Unreleased | 2026-12-02 | Bounded one-tab sequential collection, compact reads and passive selected-response observation; excludes preflights from data readiness; stops on challenges with verified human handoff and clear incomplete-handoff reporting; no new permissions | Development |
 | 0.1.1 | 2026-12-01 | Bilingual documentation and extension UI, uninstall command, package-content hygiene, dependency fix and explicit Windows-unsupported messaging | Draft |
 | 0.1.0 | 2026-11-30 | Agent-driven installation, store-ID support, local automatic updates and protocol compatibility | Draft |
 

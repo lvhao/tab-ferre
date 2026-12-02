@@ -1,6 +1,6 @@
 # 顺序批量采集验收报告
 
-日期：2026-12-02。**结论：本地真实 Chrome 的 50 条单次 MCP batch 达到 ≤60s；真实站点验收被首页 CHALLENGE 阻断，保持 Draft，不宣称小红书 50 条已达标。**
+日期：2026-12-02。**结论：历史本地真实 Chrome 的 50 条单次 MCP batch 达到 ≤60s；新获准的真实 3 条冒烟发现 CORS 预检导致提前读取评论，验收未通过。已本地修复并通过 213 项自动化测试，但修复后尚未真实复测；保持 Draft，不宣称小红书 50 条已达标。**
 
 ## 验收状态
 
@@ -12,9 +12,9 @@
 | fixture 请求数量 | 通过 | 两组各 **100 个页面自身 XHR**，每项 detail/comments 各 1，均为 200 |
 | 模拟 461 / 验证码 ≤1s 熔断 | 通过 | 真实 Chrome 中从风险响应到 MCP 返回分别 **12ms / 11ms**，保留 2 / 1 条并自动进入 `mode=human` |
 | 现有工具回归 | 通过 | 真实 Chrome 的 open/snapshot/click/read/run/back/close/round_end 全通过；rebase 后 210 项自动化测试通过 |
-| 小红书真实 3 条及每条 2 个 API 请求清单 | **未通过：被阻断** | explore 首页即检测到 `CHALLENGE (url, element)`，0 条点击，未启动详情 batch；立即 handoff，未重试 |
+| 小红书真实 3 条及详情/评论请求 | **未通过：评论就绪误判** | 新授权冒烟到达 3 条上限；后 2 条虽返回 `ok:true`，评论均为“加载中”。预检提前满足 network wait，见下方再验收证据 |
 
-机器可读数据、100 项逐条阶段耗时、两组各 100 条完整 fixture 请求 URL 见 [batch-acceptance-data.json](batch-acceptance-data.json)。
+历史 fixture 的机器可读数据、100 项逐条阶段耗时、两组各 100 条完整 fixture 请求 URL 见 [batch-acceptance-data.json](batch-acceptance-data.json)。该 JSON 不包含本次真实站点再验收；本次只记录下方去标识化摘要，不提交真实正文、评论、笔记 ID 或 URL 查询参数。
 
 ## 测量条件
 
@@ -59,7 +59,7 @@ http://127.0.0.1:49735/api/comments?count=50&delayMin=300&delayMax=500&id=N
 
 selector 组相同路径与参数，端口为 `51123`。完整展开后的 **200 条 URL**、各项延迟与状态码在数据文件的 `samples[].requests` 中。页面初始 HTML/JS 加载在 batch 前；batch 内只有每项的两个 XHR，Network.getResponseBody 是读取浏览器已有响应，不是新增站点请求。
 
-**真实站点清单不可提供**：未打开任何笔记，未启动笔记详情/评论捕获。不能把“无笔记清单”解释为站点首页没有发请求，也不能据此认定真实站点“每项恰好两个 API”已验收。
+**首次真实站点冒烟没有笔记请求清单**：当时未打开任何笔记，未启动笔记详情/评论捕获。不能把“无笔记清单”解释为站点首页没有发请求。下方新授权再验收只列无查询参数的端点；真实页面还有预检和统计请求，不能宣称“每项总共恰好两个 API 请求”。
 
 ## 熔断与回归
 
@@ -86,7 +86,7 @@ node scripts/benchmark-collection.js --count 3 --fail-at 2 --failure captcha --o
 
 真实浏览器命令需要已启动 Chrome、已加载匹配的开发扩展与 native runtime；故意触发的 fixture 会保持人工控制，需人关闭其标签，不由 Agent 强行收回。
 
-## 真实 3 条冒烟：停止证据
+## 首次真实 3 条冒烟：停止证据（历史）
 
 冷却条件与人工 reload 经负责人确认后，只打开一次 `https://www.xiaohongshu.com/explore`。未点击任何笔记：
 
@@ -101,7 +101,36 @@ handoff
 → {"mode":"human"}
 ```
 
-已有 read 检测自动识别挑战，Agent 随即显式调用 handoff；这不是声称真实站点的 batch 自动熔断已验证，因为真实 batch 根本未启动。此后不再访问或重试真实站点。3 条笔记的 click/wait/extract/back 耗时均为 **N/A**，情绪判断、真实 API 清单、真实站点 50 条性能均未验证；Draft PR 应在后续单独获准的冒烟通过前保持未合并。
+已有 read 检测自动识别挑战，Agent 随即显式调用 handoff；这不是声称真实站点的 batch 自动熔断已验证，因为真实 batch 根本未启动。该次任务此后不再访问或重试真实站点，3 条笔记的 click/wait/extract/back 耗时均为 **N/A**。
+
+## 新授权真实 3 条冒烟：CORS 预检提前放行（未通过）
+
+2026-12-02，用户选择先补真实站点验收并确认重新加载扩展。安装的是 PR `49c78e7` 的最终代码；`doctor` 全项通过，扩展为 `0.1.1`，运行构建为 `ddce38dd37c0d9c0`。只通过 TabFerre 在一个后台标签中顺序点击 3 条不同笔记，所有点击均返回 `native:true, humanized:true`；未触发登录或验证码，达到授权上限后停止并关闭标签。未直连或重放接口，Network 只记录元数据，不获取响应 body。
+
+- 样本 1：正文成功加载，但该条没有评论，页面使用 `.comments-el .no-comments` 空状态而不是 `.comments-container`。等待后者超时，单项 batch 返回 `ok:false, completed:0`，未重试点击；仅检查已打开页面、读取空状态并返回列表。详情 POST 和评论 GET 均观察到 200。
+- 样本 2–3：修正站点容器为 `.comments-el` 后，一次两项 batch 返回 `ok:true, completed:2`；但两项评论读数都是 **“加载中”**，因此语义验收失败，不能以工具的 `ok` 代替内容断言。
+- 两项的捕获结果各包含评论 URL 的 **OPTIONS** 和详情 URL 的 **POST**；原 `ready()` 只按 URL/游标/完成状态计数，把评论预检当成了实际评论 GET。样本 2 的真实评论 GET 在提取之后才完成；样本 3 的实际评论 GET 在 batch 返回时尚未进入已完成记录。
+- `.comments-el` 的“加载中”恰好有 3 字符，`minChars:3` 并不表示评论就绪。等待真实数据响应仍需配合最终内容的就绪元素；空评论也必须作为有效状态处理。
+
+仅用于故障定位的后两项阶段耗时如下，不计为通过的性能数据，不能外推到 50 条：
+
+| 样本 | click ms | wait ms | extract ms | back ms | 评论读数 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| 2 | 434.9 | 176.5 | 4.9 | 1.2 | 加载中（失败） |
+| 3 | 415.9 | 188.8 | 3.1 | 1.2 | 加载中（失败） |
+
+两项 batch 墙钟为 **2386.6ms**，含一次 **1075.3ms** 项间等待。首项等待错误 selector 的 batch 墙钟为 **6393.1ms**，也是失败样本。
+
+实际观察到的两个核心端点（省略全部查询参数和请求正文）：
+
+```text
+POST https://edith.xiaohongshu.com/api/sns/web/v1/feed
+GET  https://edith.xiaohongshu.com/api/sns/web/v2/comment/page
+```
+
+真实页面还会自然发出统计请求和 CORS OPTIONS；“两个核心端点”不等于“每条总共只有两个请求”，也不代表三条的评论都已完整读取。
+
+本地修复将 OPTIONS 排除在观察缓冲和就绪计数之外，仍在跟踪筛选之前检查 HTTP 461，不削弱挑战熔断。新增 3 项回归先复现失败再转绿：预检不能占用捕获槽位或满足等待、预检 461 仍熔断，以及真实批处理链路必须读到评论而不是“加载中”。`npm test` **213/213 通过**，`npm run check-package` **64 files OK**，`git diff --check` 通过。修复尚未提交或推送，修复后的真实站点冒烟仍需重新加载扩展及新一轮有界授权；PR 继续保持 Draft，未合并。
 
 ## 与旧流程的对比
 

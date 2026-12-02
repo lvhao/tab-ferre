@@ -36,6 +36,30 @@ test('extension-side batch processes one tab strictly in order with per-item net
   assert.equal(host.inputs.filter(event => event.args?.type === 'mousePressed').length, 5);
 });
 
+test('batch waits for the comment data response instead of its CORS preflight', async context => {
+  const { tabs, refs, host, tab, win } = await collectionFixture(context, {
+    count: 1, delay: (id, kind) => kind === 'comments' ? 180 : 10
+  });
+  await tabs.execute('collection', 'network', { op: 'start', match: ['/api/'], body: false });
+  win.document.querySelector('.note').addEventListener('click', () => {
+    win.document.querySelector('#comments').textContent = '加载中';
+    const requestId = 'comments-preflight', url = 'https://fixture.test/api/comments?id=1';
+    const emit = (method, params) => host.chrome.debugger.onEvent.fire({ tabId: tab.id }, method, params);
+    emit('Network.requestWillBeSent', { requestId, type: 'Other', request: { url, method: 'OPTIONS' } });
+    emit('Network.responseReceived', { requestId, response: { url, status: 200, mimeType: '' } });
+    emit('Network.loadingFinished', { requestId });
+  }, { capture: true });
+  const result = await tabs.execute('collection', 'batch', { items: refs, steps: collectionSteps, options });
+  assert.equal(result.ok, true, JSON.stringify(result.error));
+  assert.equal(result.completed, 1);
+  const steps = result.successes[0].results;
+  assert.match(steps.find(step => step.action === 'get').result.value, /Title 1.*Comment 1/);
+  assert.doesNotMatch(steps.find(step => step.action === 'get').result.value, /加载中/);
+  const captured = steps.find(step => step.action === 'capture').result.records;
+  assert.equal(captured.length, 2);
+  assert.ok(captured.every(record => record.method === 'GET'));
+});
+
 test('selector fallback waits for minimum text and only reads the scoped detail container', async context => {
   const { tabs, refs } = await collectionFixture(context, { count: 3, delay: 50 });
   const result = await tabs.execute('collection', 'batch', { items: refs, options, steps: [

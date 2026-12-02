@@ -2,8 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { PassiveNetwork, urlPatterns } from '../extension/network.js';
 
-async function response(network, id, { url = `https://fixture.test/api/detail/${id}`, body = { id }, status = 200, base64 = false } = {}) {
-  await network.event('Network.requestWillBeSent', { requestId: id, type: 'XHR', request: { url, method: 'GET', headers: { Cookie: 'not-exported' }, postData: 'not-exported' } });
+async function response(network, id, { url = `https://fixture.test/api/detail/${id}`, body = { id }, status = 200, base64 = false, method = 'GET', resourceType = 'XHR' } = {}) {
+  await network.event('Network.requestWillBeSent', { requestId: id, type: resourceType, request: { url, method, headers: { Cookie: 'not-exported' }, postData: 'not-exported' } });
   await network.event('Network.responseReceived', { requestId: id, response: { url, status, mimeType: 'application/json', headers: { 'Set-Cookie': 'not-exported' } } });
   await network.event('Network.loadingFinished', { requestId: id });
 }
@@ -56,6 +56,32 @@ test('an old request finishing after a checkpoint cannot satisfy a new item wait
   await network.event('Network.responseReceived', { requestId: 'old', response: { status: 200 } });
   await network.event('Network.loadingFinished', { requestId: 'old' });
   assert.equal(network.ready([{ match: '/api/detail/' }], cursor).ok, false);
+});
+
+test('CORS preflights neither satisfy waits nor displace captured data responses', async () => {
+  const { network, calls } = fixture();
+  const url = 'https://fixture.test/api/comments?id=1';
+  network.start({ match: ['/api/'], max: 1 });
+  const cursor = network.mark();
+  for (const resourceType of ['Other', 'Preflight']) {
+    await response(network, `preflight-${resourceType}`, { url, method: 'OPTIONS', resourceType });
+    assert.equal(network.ready([{ match: '/api/comments' }], cursor).ok, false);
+  }
+  assert.equal(network.list().records.length, 0);
+  assert.equal(calls.length, 0, 'preflights have no data body to fetch');
+  await response(network, 'comments', { url });
+  assert.equal(network.ready([{ match: '/api/comments' }], cursor).ok, true);
+  assert.deepEqual(network.list().records.map(record => record.requestId), ['comments']);
+  assert.equal(network.list().dropped, 0);
+});
+
+test('an HTTP 461 preflight still trips the challenge circuit breaker without fetching a body', async () => {
+  const { network, calls, risks } = fixture();
+  network.start({ match: ['/api/'] });
+  await response(network, 'preflight', { method: 'OPTIONS', status: 461, resourceType: 'Other' });
+  assert.equal(risks[0].type, 'HTTP_461');
+  assert.equal(calls.length, 0);
+  assert.equal(network.list().records.length, 0);
 });
 
 test('network JSON decoding handles base64 UTF-8 and refuses oversized or non-JSON bodies', async () => {

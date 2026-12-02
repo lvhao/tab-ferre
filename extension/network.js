@@ -106,6 +106,9 @@ export class PassiveNetwork {
       const url = String(params.request?.url || '').slice(0, 4096);
       // A redirect reuses requestId; never let an earlier response satisfy a later wait.
       this.#requests.delete(params.requestId);
+      // CORS preflights share the data URL but cannot satisfy a wait or fill a capture slot.
+      // Response-level HTTP 461 detection still runs above, even for untracked preflights.
+      if (params.request?.method === 'OPTIONS') return;
       if (matches(this.#patterns, url)) {
         this.#requests.set(params.requestId, {
           seq, requestId: params.requestId, url, method: String(params.request?.method || 'GET').slice(0, 16),
