@@ -1,6 +1,6 @@
 # 顺序批量采集验收报告
 
-日期：2026-12-02。**结论：历史 fixture 50 条达到 ≤60s；本轮修复后的真实 3 条冒烟通过正文/评论和 6 个核心实际响应核对。真实 50 条两次尝试均未进入 batch（列表准备/测试程序观察检查点失败），没有真实 50 条性能数据，继续保持 Draft。共享 runtime 已恢复发布版 0.2.0 / `0a5f86a3d5287e60`，待人工第二次 reload。**
+日期：2026-12-02。**结论：历史 fixture 50 条达到 ≤60s；本轮修复后的真实 3 条冒烟通过正文/评论和 6 个核心实际响应核对。真实 50 条两次尝试均未进入 batch（列表准备/测试程序观察检查点失败），没有真实 50 条性能数据，继续保持 Draft。共享 runtime 已恢复发布版 0.2.0 / `0a5f86a3d5287e60`，后续 status 已显示扩展也为 0.2.0，两端均已核对。**
 
 ## 验收状态
 
@@ -14,7 +14,7 @@
 | 现有工具回归 | 通过 | 真实 Chrome 的 open/snapshot/click/read/run/back/close/round_end 全通过；本轮 rebase 后 222 项自动化测试通过 |
 | 修复后的真实 3 条冒烟 | 通过正文/评论与核心响应核对 | CLI 一次 batch，2097.9ms；3/3 native、详情 POST/评论 GET 各 3 个且均 200，评论非“加载中”；一条无独立标题保留为空 |
 | 真实 50 条 / 每条阶段分布 | **未执行，未验收** | 两次列表准备均未提交 batch，额外笔记点击为 0，不能提供真实 50 条 p50/p90 或声称 ≤60s |
-| 发布版恢复 | 已恢复，待第二次 reload | host build `0a5f86a3d5287e60`、0.2.0，active/busy/pending 均 0；扩展内存仍加载 0.1.1 预览 |
+| 发布版恢复 | 已恢复，扩展版本已核对 | host build `0a5f86a3d5287e60`、扩展 0.2.0；核对时 active/busy/pending 均 0 |
 
 历史 fixture 的完整数据见 [batch-acceptance-data.json](batch-acceptance-data.json)；本轮真实 3 条的逐项阶段耗时、每条核心端点清单、附带请求计数、50 条准备失败和恢复证据见 [pr5-preview-acceptance.json](pr5-preview-acceptance.json)。后者不提交真实标题、正文、评论、笔记 ID 或 URL 查询参数。
 
@@ -168,7 +168,7 @@ GET  https://edith.xiaohongshu.com/api/sns/web/v2/comment/page
 
 ### 发布版恢复
 
-第一次恢复被共享会话的 `UPDATE_BUSY` 阻塞，没有查看或关闭其他租户标签。最后一次测试退出后，全局 active/busy/pending 已为 0，程序立即用事先备份且 fingerprint 精确匹配的发布源执行 `setup --client none`，确认恢复 **0.2.0 / `0a5f86a3d5287e60`**。扩展内存仍加载 0.1.1 预览，已通知负责人需要主人第二次 reload；本方不再访问真实站。
+第一次恢复被共享会话的 `UPDATE_BUSY` 阻塞，没有查看或关闭其他租户标签。最后一次测试退出后，全局 active/busy/pending 已为 0，程序立即用事先备份且 fingerprint 精确匹配的发布源执行 `setup --client none`，确认 host 恢复 **0.2.0 / `0a5f86a3d5287e60`**。随后人工 reload 完成，最终 `status` 同时显示扩展 **0.2.0**、host build **`0a5f86a3d5287e60`**，active/busy/pending 均为 0；共享 runtime 已回到发布版。
 
 ## 与旧流程的对比
 

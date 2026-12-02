@@ -389,7 +389,15 @@
     "activeSessions": 0,
     "busySessions": 0,
     "pending": 0,
-    "loadedExtensionVersion": "0.1.1",
-    "needsHumanReload": true
+    "loadedExtensionVersionAtRestore": "0.1.1",
+    "humanReloadWasRequired": true,
+    "postReloadVerification": {
+      "build": "0a5f86a3d5287e60",
+      "extensionVersion": "0.2.0",
+      "activeSessions": 0,
+      "busySessions": 0,
+      "pending": 0
+    },
+    "needsHumanReload": false
   }
 }
