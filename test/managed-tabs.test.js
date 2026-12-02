@@ -86,6 +86,28 @@ test('handoff marks and expands the round group, and hand-back restores it', asy
   assert.equal(host.badge.filter(item => item.kind === 'text').at(-1).text, '');
 });
 
+test('a challenge page hands the tab to the human immediately', async context => {
+  const { tabs,host,browserTab,events } = await fixture(context);
+  const challenge = browserTab.dom.window.document.createElement('div');
+  challenge.className = 'captcha-panel';
+  challenge.textContent = 'verify';
+  browserTab.dom.window.document.body.append(challenge);
+  await assert.rejects(tabs.execute('first','snapshot'), error =>
+    error.code === 'CHALLENGE' && /handed off to the human/.test(error.message));
+  assert.deepEqual(await tabs.inventory(), [{ id:'first', mode:'human' }]);
+  assert.ok(events.some(event => event.session === 'first' && event.mode === 'human'));
+  const group = await host.chrome.tabGroups.get(browserTab.groupId);
+  assert.equal(group.collapsed, false);
+  assert.equal(group.color, 'orange');
+  assert.match(group.title, /✋ 需要人工/);
+  // Control stays with the person until they hand the tab back.
+  await assert.rejects(tabs.execute('first','snapshot'), error => error.code === 'HUMAN_CONTROL');
+  challenge.remove();
+  await switchMode(tabs,host,browserTab,'first','human');
+  await tabs.execute('first','snapshot');
+  assert.deepEqual(await tabs.inventory(), [{ id:'first', mode:'agent' }]);
+});
+
 test('adding tabs preserves the group collapse state', async context => {
   const { tabs,host } = await fixture(context);
   const opened = await tabs.execute('second','open',{ url:'https://fixture.test/second', group:'round-a', title:'轮次', window:1 });
@@ -492,7 +514,7 @@ test('a debugger attachment acknowledged after timeout is released before reatta
 });
 
 test('wait preserves challenge errors instead of retrying them as a timeout', async context => {
-  const { tabs,browserTab } = await fixture(context);
+  const { tabs,host,browserTab } = await fixture(context);
   const challenge = browserTab.dom.window.document.createElement('div');
   challenge.className = 'captcha-panel';
   challenge.textContent = 'verify';
@@ -501,7 +523,11 @@ test('wait preserves challenge errors instead of retrying them as a timeout', as
     { condition:'text',value:'Never',timeout:100 },
     { condition:'url',value:'*/done',timeout:100 },
     { condition:'load',timeout:100 }
-  ]) await assert.rejects(tabs.execute('first','wait',args), error => error.code === 'CHALLENGE');
+  ]) {
+    await assert.rejects(tabs.execute('first','wait',args), error => error.code === 'CHALLENGE');
+    // Each detection yields the tab, so hand it back before observing the next condition.
+    await switchMode(tabs,host,browserTab,'first','human');
+  }
 });
 
 test('wait observes element states, changing text, URL and readiness through the tab interface', async context => {

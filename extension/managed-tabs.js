@@ -173,10 +173,22 @@ export class ManagedTabs {
       if (!this.#connection.connected()) throw new TabError(codes.DAEMON_OFFLINE, 'Host is offline');
       try { return await this.#run(id, action, args); }
       catch (error) {
-        if (typeof error?.code === 'string' && error.code) throw error;
-        throw new TabError(codeFor(error), error?.message ?? String(error), error);
+        const failure = typeof error?.code === 'string' && error.code
+          ? error : new TabError(codeFor(error), error?.message ?? String(error), error);
+        // A challenge page is a risk-control stop: yield the tab before returning, so the
+        // person can act even if the agent never calls handoff.
+        if (failure.code === codes.CHALLENGE) await this.#handoffChallenge(id, failure);
+        throw failure;
       }
     });
+  }
+  async #handoffChallenge(id, error) {
+    const entry = this.#sessions.get(id);
+    if (!entry || entry.mode !== 'agent') return;
+    try {
+      await this.#setMode(entry, 'human');
+      error.message = `${error.message}; the tab has been handed off to the human`;
+    } catch {}
   }
   #execute(id, action, args, work) {
     return this.#serial(id, async () => {
