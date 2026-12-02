@@ -39,7 +39,7 @@
     "protocol": 1
   },
   "scripts": {
-    "start": "node bin/tab-ferre.js setup",
+    "setup": "node bin/tab-ferre.js setup",
     "test": "node --test test/*.test.js",
     "check-package": "node scripts/check-package.js",
     "prepublishOnly": "npm test && npm run check-package"

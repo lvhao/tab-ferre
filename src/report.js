@@ -1,5 +1,5 @@
 // Human-facing summaries for installer commands. Agents pass --json and read the
-// structured result; these strings are for people running `npm start` or the CLI
+// structured result; these strings are for people running `npm run setup` or the CLI
 // by hand. Keep them short: what changed, then the one step the person must do.
 
 const mode = extension => extension?.mode === 'store' ? '商店版' : '开发版';
