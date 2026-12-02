@@ -103,6 +103,7 @@ export function doctorReport(result) {
 export function uninstallReport(result) {
   const lines = ['TabFerre — 已卸载', ''];
   if (result.removed?.nativeHost?.length) lines.push(`native host：移除 ${result.removed.nativeHost.length} 个文件`);
+  if (result.removed?.registry?.length) lines.push(`native host 注册表：移除 ${result.removed.registry.length} 项`);
   if (result.removed?.extension) lines.push('扩展目录：已移除');
   if (result.removed?.skill?.length) lines.push(`Agent skill：移除 ${result.removed.skill.length} 个目录`);
   if (result.removed?.state) lines.push(`本地状态：已移除 ${result.home}`);

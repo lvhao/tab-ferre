@@ -5,17 +5,19 @@ import { parseDocument } from 'yaml';
 import { applyEdits, modify, parse as parseJsonc } from 'jsonc-parser';
 
 const darwin = ctx => ctx.platform === 'darwin';
+const win32 = ctx => ctx.platform === 'win32';
+const appData = ctx => (ctx.env || process.env).APPDATA || join(ctx.home, 'AppData', 'Roaming');
 const vscodeUser = ctx => darwin(ctx)
   ? join(ctx.home, 'Library', 'Application Support', 'Code', 'User')
-  : join(ctx.home, '.config', 'Code', 'User');
+  : win32(ctx) ? join(appData(ctx), 'Code', 'User') : join(ctx.home, '.config', 'Code', 'User');
 const vscodeStorage = ctx => join(vscodeUser(ctx), 'globalStorage');
 const traeUser = name => ctx => darwin(ctx)
   ? join(ctx.home, 'Library', 'Application Support', name, 'User')
-  : join(ctx.home, '.config', name, 'User');
+  : win32(ctx) ? join(appData(ctx), name, 'User') : join(ctx.home, '.config', name, 'User');
 const claudeDesktop = ctx => darwin(ctx)
   ? join(ctx.home, 'Library', 'Application Support', 'Claude')
-  : join(ctx.home, '.config', 'Claude');
-const codebuddy = ctx => process.env.CODEBUDDY_CONFIG_DIR || join(ctx.home, '.codebuddy');
+  : win32(ctx) ? join(appData(ctx), 'Claude') : join(ctx.home, '.config', 'Claude');
+const codebuddy = ctx => (ctx.env || process.env).CODEBUDDY_CONFIG_DIR || join(ctx.home, '.codebuddy');
 
 const stdio = ctx => ({ command: ctx.node, args: [ctx.cli, 'mcp'] });
 
@@ -169,13 +171,13 @@ function removeYaml(text, key, list) {
   return { text: doc.toString(), removed: true };
 }
 
-export function detectedConfigClients({ home, platform }) {
-  const ctx = { home, platform };
+export function detectedConfigClients({ home, platform, env = process.env }) {
+  const ctx = { home, platform, env };
   return clientConfigs.filter(client => client.targets.some(item => item.detect(ctx))).map(client => client.id);
 }
 
-export function installClientConfigs({ ids, home, platform, node, cli }) {
-  const ctx = { home, platform, node, cli };
+export function installClientConfigs({ ids, home, platform, node, cli, env = process.env }) {
+  const ctx = { home, platform, node, cli, env };
   const results = [];
   for (const id of ids) {
     const client = clientConfigs.find(item => item.id === id);
@@ -210,8 +212,8 @@ export function installClientConfigs({ ids, home, platform, node, cli }) {
   return results;
 }
 
-export function removeClientConfigs({ ids = clientConfigs.map(client => client.id), home, platform } = {}) {
-  const ctx = { home, platform };
+export function removeClientConfigs({ ids = clientConfigs.map(client => client.id), home, platform, env = process.env } = {}) {
+  const ctx = { home, platform, env };
   const results = [];
   for (const id of ids) {
     const client = clientConfigs.find(item => item.id === id);

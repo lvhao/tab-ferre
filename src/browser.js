@@ -8,20 +8,22 @@ import { codes } from './errors.js';
 const macApps = ['Google Chrome', 'Google Chrome Canary', 'Microsoft Edge', 'Brave Browser', 'Chromium'];
 const linuxCommands = ['google-chrome', 'google-chrome-stable', 'chromium', 'chromium-browser', 'brave-browser', 'microsoft-edge'];
 
+// Chromium browsers install under these per-user and machine-wide roots on Windows.
+export function windowsExecutables({ env = process.env, exists = existsSync } = {}) {
+  const roots = [env.LOCALAPPDATA, env.ProgramFiles, env['ProgramFiles(x86)']].filter(Boolean);
+  const names = [
+    join('Google', 'Chrome', 'Application', 'chrome.exe'),
+    join('Microsoft', 'Edge', 'Application', 'msedge.exe'),
+    join('BraveSoftware', 'Brave-Browser', 'Application', 'brave.exe')
+  ];
+  return roots.flatMap(root => names.map(name => join(root, name))).filter(path => exists(path));
+}
+
 export function chromeCandidates({ platform = process.platform, env = process.env, exists = existsSync } = {}) {
   if (env.TAB_FERRE_CHROME_PATH) return [{ command: env.TAB_FERRE_CHROME_PATH, args: [] }];
   if (platform === 'darwin') return macApps.map(name => ({ command: 'open', args: ['-g', '-a', name] }));
-  if (platform === 'win32') {
-    const roots = [env.LOCALAPPDATA, env.ProgramFiles, env['ProgramFiles(x86)']].filter(Boolean);
-    const names = [
-      join('Google', 'Chrome', 'Application', 'chrome.exe'),
-      join('Microsoft', 'Edge', 'Application', 'msedge.exe'),
-      join('BraveSoftware', 'Brave-Browser', 'Application', 'brave.exe')
-    ];
-    return roots.flatMap(root => names.map(name => join(root, name)))
-      .filter(path => exists(path))
-      .map(command => ({ command, args: [] }));
-  }
+  if (platform === 'win32')
+    return windowsExecutables({ env, exists }).map(command => ({ command, args: [] }));
   return linuxCommands.map(command => ({ command, args: [] }));
 }
 

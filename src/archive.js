@@ -1,7 +1,7 @@
 import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { home } from './config.js';
-import { writePrivate } from './files.js';
+import { retrySync, writePrivate } from './files.js';
 
 const dir = join(home, 'sessions');
 const idPattern = /^[a-f0-9-]{36}$/;
@@ -51,7 +51,7 @@ export class Archive {
   prune() {
     const closed = this.all().filter(item => item.mode === 'closed').sort((left, right) => right.created - left.created);
     for (const item of closed.slice(20)) {
-      rmSync(join(dir, item.id), { recursive: true, force: true });
+      retrySync(() => rmSync(join(dir, item.id), { recursive: true, force: true }));
       this.#sessions.delete(item.id);
     }
   }

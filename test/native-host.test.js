@@ -23,10 +23,13 @@ function request(socketPath, message) {
 }
 
 const owner = 'o'.repeat(43);
+const socketPathFor = label => process.platform === 'win32'
+  ? `\\\\.\\pipe\\tab-ferre-test-${process.pid}-${label}`
+  : join(home, 'host.sock');
 
 test('native host bridges Chrome messages and serves CLI requests over a user socket', async () => {
   const stdin = new PassThrough(), stdout = new PassThrough();
-  const socketPath = join(home, 'host.sock');
+  const socketPath = socketPathFor('bridge');
   const frames = [];
   stdout.on('data', createFrameDecoder(message => frames.push(message)));
   const host = await nativeHost({
@@ -56,7 +59,7 @@ test('native host bridges Chrome messages and serves CLI requests over a user so
 });
 
 test('a second host exits instead of stealing a live socket', async () => {
-  const socketPath = join(home, 'host.sock');
+  const socketPath = socketPathFor('second');
   const first = await nativeHost({
     stdin: new PassThrough(), stdout: new PassThrough(), socketPath,
     handleSignals: false, exit: () => {}
@@ -75,7 +78,7 @@ test('a second host exits instead of stealing a live socket', async () => {
 });
 
 test('maintenance reserves an idle host, blocks commands and checks reservation ownership', async () => {
-  const socketPath = join(home, 'host.sock');
+  const socketPath = socketPathFor('maintenance');
   const stdin = new PassThrough(), stdout = new PassThrough(), frames = [];
   stdout.on('data', createFrameDecoder(message => frames.push(message)));
   const host = await nativeHost({ stdin, stdout, socketPath, handleSignals: false, exit: () => {} });

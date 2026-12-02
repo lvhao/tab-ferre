@@ -83,3 +83,32 @@ test('store installs check the installed build and protocol without requiring un
     assert.equal(result.checks.find(item => item.name === 'extension-protocol').ok, true);
   } finally { rmSync(homeDir, { recursive: true, force: true }); }
 });
+
+test('doctor verifies Windows registry registrations', async () => {
+  const { homeDir, extensionDir } = fixture();
+  try {
+    const markerPath = join(homeDir, 'native.json');
+    const native = JSON.parse(readFileSync(markerPath, 'utf8'));
+    const key = 'HKCU\\Software\\Google\\Chrome\\NativeMessagingHosts\\com.tabferre.host';
+    writeFileSync(markerPath, JSON.stringify({
+      ...native, registry: [{ key, manifest: native.manifests[0] }]
+    }));
+    const calls = [];
+    const online = { online: true, pid: 42, build: buildId(), extension: true, extensionVersion: '0.1.0' };
+    const result = await doctor({
+      homeDir, extensionDir, platform: 'win32',
+      runReg: args => { calls.push(args); return { status: 0, stdout: '' }; },
+      call: async () => online
+    });
+    assert.equal(result.ok, true, JSON.stringify(result.checks));
+    assert.deepEqual(calls, [['query', key, '/ve']]);
+
+    const missing = await doctor({
+      homeDir, extensionDir, platform: 'win32',
+      runReg: () => ({ status: 1, stderr: 'not found' }),
+      call: async () => online
+    });
+    assert.equal(missing.ok, false);
+    assert.match(missing.checks.find(item => item.name === 'native-host').detail, /注册表项缺失/);
+  } finally { rmSync(homeDir, { recursive: true, force: true }); }
+});

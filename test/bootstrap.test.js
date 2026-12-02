@@ -47,7 +47,7 @@ cp "$TAB_FERRE_TEST_DIST/\${url##*/}" "$output"`);
   };
 }
 
-test('an agent bootstraps a private Node and continues installation without system Node or sudo', () => {
+test('an agent bootstraps a private Node and continues installation without system Node or sudo', { skip: process.platform === 'win32' }, () => {
   const { directory, env } = fixture();
   try {
     execFileSync('/bin/sh', [bootstrap, '--client', 'none'], { env, timeout: 10000 });
@@ -58,7 +58,7 @@ test('an agent bootstraps a private Node and continues installation without syst
   } finally { rmSync(directory, { recursive: true, force: true }); }
 });
 
-test('an invalid Node checksum prevents installation and clears the bootstrap lock', () => {
+test('an invalid Node checksum prevents installation and clears the bootstrap lock', { skip: process.platform === 'win32' }, () => {
   const { directory, env } = fixture({ corrupt: true });
   try {
     assert.throws(() => execFileSync('/bin/sh', [bootstrap], { env, timeout: 10000, stdio: 'pipe' }),
@@ -67,4 +67,13 @@ test('an invalid Node checksum prevents installation and clears the bootstrap lo
     assert.equal(existsSync(env.TAB_FERRE_BOOT_LOG), false);
     assert.equal(existsSync(join(directory, 'state', 'node-install.lock')), false);
   } finally { rmSync(directory, { recursive: true, force: true }); }
+});
+
+test('Windows bootstrap entry points are shipped', () => {
+  const cmd = readFileSync(fileURLToPath(new URL('../bin/bootstrap.cmd', import.meta.url)), 'utf8');
+  const ps1 = readFileSync(fileURLToPath(new URL('../bin/bootstrap.ps1', import.meta.url)), 'utf8');
+  assert.match(cmd, /bootstrap\.ps1/);
+  assert.match(ps1, /tab-ferre@latest setup/);
+  assert.match(ps1, /Get-FileHash/);
+  assert.match(ps1, /node-v24/);
 });

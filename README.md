@@ -12,7 +12,7 @@ No second browser, no stolen focus, no cookie export. Your agent opens, reads, c
 
 <sub>13-second preview · 48-second full demo · click to view</sub>
 
-`macOS / Linux` · `Chrome 120+` · `Node.js 22+` · `MCP`
+`macOS / Linux / Windows` · `Chrome 120+` · `Node.js 22+` · `MCP`
 
 [English](README.md) · [简体中文](README.zh-CN.md)
 
@@ -27,7 +27,7 @@ No second browser, no stolen focus, no cookie export. Your agent opens, reads, c
 
 ## Install
 
-Requires macOS or Linux, desktop Chrome 120+, Node.js 22+.
+Requires macOS, Linux or Windows, desktop Chrome 120+, Node.js 22+. On Windows, native-host registration is per user under `HKCU` and needs no administrator rights.
 
 1. **Install the local program**
 
@@ -49,7 +49,7 @@ Requires macOS or Linux, desktop Chrome 120+, Node.js 22+.
 
    `tab_ferre_*` tools in the list means the connection is ready. If the agent session predates the install, reload the MCP connection or restart the session.
 
-> The Chrome Web Store listing is not published yet, so the extension is loaded unpacked in developer mode. Windows is not supported yet.
+> The Chrome Web Store listing is not published yet, so the extension is loaded unpacked in developer mode.
 
 ## Use it
 

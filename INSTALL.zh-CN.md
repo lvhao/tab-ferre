@@ -6,18 +6,18 @@
 
 ## 平台支持
 
-TabFerre 支持 macOS 与 Linux + 桌面 Chrome 120+。Windows 尚未支持：Windows 上的 Chrome native messaging 需要注册表和可执行 launcher，本版本没有提供。npm 包声明了 `os: ["darwin", "linux"]`，setup 在 Windows 上会返回 `UNSUPPORTED_PLATFORM`。不要声称 Windows 安装成功。扩展界面跟随 Chrome 的界面语言；本文档提供中英两版（`tab-ferre install-guide --zh-CN`）。
+TabFerre 支持 macOS、Linux 与 Windows + 桌面 Chrome 120+。macOS 和 Linux 上的 native host 是每用户 manifest 加可执行 wrapper；Windows 上是当前用户 `HKCU` 注册表项，指向 manifest 和 `.cmd` launcher，注册覆盖 Chrome、Edge、Brave 和 Chromium，不需要管理员权限。npm 包声明了 `os: ["darwin", "linux", "win32"]`。扩展界面跟随 Chrome 的界面语言；本文档提供中英两版（`tab-ferre install-guide --zh-CN`）。
 
 ## 安装
 
-1. 检查操作系统和 `node --version`。native host 注册支持 macOS 与 Linux；Windows 返回 `UNSUPPORTED_PLATFORM`，不要声称已安装。
+1. 检查操作系统和 `node --version`。native host 注册支持 macOS、Linux 与 Windows。
 2. Node.js 22+ 且 npx 可用时，执行：
 
    ```sh
    npx -y tab-ferre@latest setup --json
    ```
 
-   Node 缺失或过旧时，执行本发行版的 [`bin/bootstrap.sh`](bin/bootstrap.sh)。它会从 nodejs.org 下载 Node 24、校验 SHA-256，并私有安装到 `~/.tab-ferre/node`，然后运行同样的 setup。它需要 curl、tar 和 SHA-256 工具。请使用与本文档相同可信发行版或仓库中的 bootstrap。不需要 sudo、替换全局 Node 或修改 shell profile。
+   Node 缺失或过旧时，运行本发行版的 bootstrap：macOS/Linux 用 [`bin/bootstrap.sh`](bin/bootstrap.sh)，Windows 用 [`bin/bootstrap.cmd`](bin/bootstrap.cmd)（通过 PowerShell 运行 `bootstrap.ps1`）。它会从 nodejs.org 下载 Node 24、校验 SHA-256，并私有安装到 `~/.tab-ferre/node`（Windows 为 `%USERPROFILE%\.tab-ferre\node`），然后运行同样的 setup。macOS/Linux 需要 curl、tar 和 SHA-256 工具；Windows 需要 PowerShell 5+ 和 .NET 的 `Expand-Archive`。请使用与本文档相同可信发行版或仓库中的 bootstrap。不需要 sudo、管理员提权、替换全局 Node 或修改 shell profile。
 3. 解析 JSON。`ok: true` 表示本地安装完成；`ready: true` 表示浏览器连接和所选客户端注册都已就绪。setup 会安装运行时、native host 和 skill，并注册检测到的 Agent 客户端（CLI、桌面和 IDE）。`--client <id>[,<id>]` 或 `--client none` 指定范围；id 列表见 setup 输出和 `src/client-config.js`。
 4. 按顺序处理每个 `next` 项：
    - `actor: agent`：修复或重试报告的本地步骤。客户端注册失败时，检查 `clients`，使用其中的可执行文件/参数数组或返回的 `mcp` 配置；保留无关的客户端设置。
@@ -40,6 +40,6 @@ Chrome 运行时，host 每天最多检查一次发行版；网络失败后每�
 
 ## 卸载
 
-用户要求移除 TabFerre 时，运行已安装 CLI 的 `uninstall --json`（或 `npx -y tab-ferre@latest uninstall --json`）。该命令会移除 native host manifest 和 wrapper、解压扩展目录、Agent skill，以及检测到的 MCP 客户端中的 `tab-ferre` 条目。有受管浏览器任务进行中时会拒绝执行（`UPDATE_BUSY`）。加 `--keep-state` 可保留 `~/.tab-ferre` 下的日志、会话和运行时。
+用户要求移除 TabFerre 时，运行已安装 CLI 的 `uninstall --json`（或 `npx -y tab-ferre@latest uninstall --json`）。该命令会移除 native host manifest、wrapper 和 Windows 注册表项、解压扩展目录、Agent skill，以及检测到的 MCP 客户端中的 `tab-ferre` 条目。有受管浏览器任务进行中时会拒绝执行（`UPDATE_BUSY`）。加 `--keep-state` 可保留 `~/.tab-ferre` 下的日志、会话和运行时。
 
 完成后告诉用户在 `chrome://extensions` 移除 TabFerre 并重启 Chrome；CLI 无法移除运行中浏览器里的扩展。如果是全局安装，再运行 `npm uninstall -g tab-ferre`。不要删除无关的 MCP 客户端设置。

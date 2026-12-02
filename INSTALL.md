@@ -9,30 +9,35 @@ confirmation.
 
 ## Platform support
 
-TabFerre supports macOS and Linux with desktop Chrome 120+. Windows is not
-supported yet: Chrome native messaging on Windows needs registry registration
-and an executable launcher, which this release does not provide. The npm package
-declares `os: ["darwin", "linux"]`, and setup reports `UNSUPPORTED_PLATFORM` on
-Windows. Do not claim a Windows installation succeeded. The extension UI follows
-Chrome's UI language; this guide is available in English and Chinese
+TabFerre supports macOS, Linux and Windows with desktop Chrome 120+. On macOS
+and Linux the native host is a per-user manifest plus an executable wrapper. On
+Windows it is a per-user `HKCU` registry entry pointing to a manifest and a
+`.cmd` launcher; registration covers Chrome, Edge, Brave and Chromium and needs
+no administrator rights. The npm package declares
+`os: ["darwin", "linux", "win32"]`. The extension UI follows Chrome's UI
+language; this guide is available in English and Chinese
 (`tab-ferre install-guide --zh-CN`).
 
 ## Install
 
-1. Check the OS and `node --version`. Native host registration supports macOS and
-   Linux. Report `UNSUPPORTED_PLATFORM` on Windows; do not claim it is installed.
+1. Check the OS and `node --version`. Native host registration supports macOS,
+   Linux and Windows.
 2. With Node.js 22+ and npx available, execute:
 
    ```sh
    npx -y tab-ferre@latest setup --json
    ```
 
-   With Node absent or older, execute this distribution's
-   [`bin/bootstrap.sh`](bin/bootstrap.sh). It downloads Node 24 from nodejs.org,
-   verifies its SHA-256 checksum and installs it privately under
-   `~/.tab-ferre/node`, then runs the same setup. It needs curl, tar and a SHA-256
-   tool. Use the bootstrap from the same trusted release or repository as this
-   document. No sudo, global Node replacement or shell profile edits are needed.
+   With Node absent or older, run this distribution's bootstrap: on macOS/Linux
+   [`bin/bootstrap.sh`](bin/bootstrap.sh), on Windows
+   [`bin/bootstrap.cmd`](bin/bootstrap.cmd) (which runs `bootstrap.ps1` through
+   PowerShell). It downloads Node 24 from nodejs.org, verifies its SHA-256
+   checksum and installs it privately under `~/.tab-ferre/node`
+   (`%USERPROFILE%\.tab-ferre\node` on Windows), then runs the same setup.
+   macOS/Linux needs curl, tar and a SHA-256 tool; Windows needs PowerShell 5+
+   and .NET's `Expand-Archive`. Use the bootstrap from the same trusted release
+   or repository as this document. No sudo, Administrator elevation, global Node
+   replacement or shell profile edits are needed.
 3. Parse the JSON. `ok: true` means local installation finished; `ready: true`
    means the browser connection and selected client registrations are ready.
    Setup installs the runtime, native host and skill, and registers detected
@@ -99,8 +104,9 @@ extensions still need a human reload.
 
 When the user asks to remove TabFerre, run the installed CLI with
 `uninstall --json` (or `npx -y tab-ferre@latest uninstall --json`). The command
-removes the native host manifests and wrapper, the unpacked extension directory,
-the agent skill and the `tab-ferre` entries from detected MCP clients. It refuses
+removes the native host manifests, wrapper and Windows registry entries, the
+unpacked extension directory, the agent skill and the `tab-ferre` entries from
+detected MCP clients. It refuses
 to run while managed browser tasks are active (`UPDATE_BUSY`). Add `--keep-state`
 to preserve `~/.tab-ferre` logs, sessions and runtime.
 

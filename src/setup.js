@@ -17,7 +17,12 @@ const idPattern = /^[a-p]{32}$/;
 export const packageInfo = (source = root) => JSON.parse(readFileSync(join(source, 'package.json'), 'utf8'));
 
 export function npmPath() {
-  for (const path of [process.env.npm_execpath, join(dirname(process.execPath), 'npm')]) {
+  const nodeDirectory = dirname(process.execPath);
+  for (const path of [
+    process.env.npm_execpath,
+    join(nodeDirectory, 'node_modules', 'npm', 'bin', 'npm-cli.js'),
+    join(nodeDirectory, 'npm')
+  ]) {
     if (!path) continue;
     try {
       const real = realpathSync(path);
@@ -81,8 +86,8 @@ export async function setup({
 } = {}) {
   if (Number(process.versions.node.split('.')[0]) < 22)
     throw Object.assign(new Error('Node.js 22+ is required; run the agent bootstrap'), { code: 'NODE_TOO_OLD' });
-  if (!['darwin', 'linux'].includes(process.platform))
-    throw Object.assign(new Error('TabFerre supports macOS and Linux only. Windows native messaging is not implemented yet; see INSTALL.md for platform support.'), {
+  if (!['darwin', 'linux', 'win32'].includes(process.platform))
+    throw Object.assign(new Error('TabFerre supports macOS, Linux and Windows. See INSTALL.md for platform support.'), {
       code: 'UNSUPPORTED_PLATFORM'
     });
   const selection = clientSelection(clients);

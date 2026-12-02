@@ -19,7 +19,10 @@ test('setup installs the canonical skill and links existing agent directories', 
   const content = readFileSync(join(result.canonical, 'SKILL.md'), 'utf8');
   assert.match(content, /name: tab-ferre/);
   assert.equal(result.installed.length, 2);
-  assert.equal(lstatSync(join(home, '.claude', 'skills', 'tab-ferre')).isSymbolicLink(), true);
+  // Windows may not permit symlinks without Developer Mode; installAgentSkill
+  // then copies the skill instead.
+  if (process.platform !== 'win32')
+    assert.equal(lstatSync(join(home, '.claude', 'skills', 'tab-ferre')).isSymbolicLink(), true);
   assert.match(readFileSync(join(home, '.claude', 'skills', 'tab-ferre', 'SKILL.md'), 'utf8'), /tab-ferre guide/);
 });
 

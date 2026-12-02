@@ -5,6 +5,17 @@ const { existsSync, readFileSync, writeFileSync, renameSync, rmSync } = require(
 const { join } = require('node:path');
 
 const runtime = join(__dirname, 'runtime'), previous = `${runtime}.previous`;
+// Windows keeps the running host's files locked briefly after exit; retry the
+// directory swap instead of failing the rollback.
+const retryFs = operation => {
+  for (let attempt = 0; ; attempt++) {
+    try { return operation(); }
+    catch (error) {
+      if (attempt >= 20 || !['EPERM', 'EBUSY', 'EACCES', 'ENOTEMPTY'].includes(error.code)) throw error;
+      try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100); } catch {}
+    }
+  }
+};
 let child, stopping = false;
 for (const signal of ['SIGTERM', 'SIGINT']) process.on(signal, () => {
   stopping = true;
@@ -26,7 +37,7 @@ function launch(retry = true) {
         let failedVersion;
         try { failedVersion = JSON.parse(readFileSync(join(runtime, 'package.json'), 'utf8')).version; } catch {}
         const failed = `${runtime}.failed`;
-        rmSync(failed, { recursive: true, force: true });
+        retryFs(() => rmSync(failed, { recursive: true, force: true }));
         try {
           const path = join(__dirname, 'updates.json');
           let state = {};
@@ -36,12 +47,12 @@ function launch(retry = true) {
             ...state, failedVersion, pending: null,
             lastError: 'New runtime failed to start; restored previous version', errorAt: Date.now()
           }), { mode: 0o600 });
-          renameSync(temporary, path);
+          retryFs(() => renameSync(temporary, path));
         } catch {}
-        renameSync(runtime, failed);
-        try { renameSync(previous, runtime); }
-        catch (error) { renameSync(failed, runtime); throw error; }
-        rmSync(failed, { recursive: true, force: true });
+        retryFs(() => renameSync(runtime, failed));
+        try { retryFs(() => renameSync(previous, runtime)); }
+        catch (error) { retryFs(() => renameSync(failed, runtime)); throw error; }
+        retryFs(() => rmSync(failed, { recursive: true, force: true }));
         launch(false);
         return;
       } catch (error) { console.error(`TabFerre rollback failed: ${error.message}`); }

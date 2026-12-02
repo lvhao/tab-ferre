@@ -1,4 +1,5 @@
 import { existsSync, mkdirSync, rmSync } from 'node:fs';
+import { retrySync } from './files.js';
 import { join } from 'node:path';
 import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -48,7 +49,7 @@ export async function downloadRelease(version, { run = exec } = {}) {
   if (!versionPattern.test(version)) throw new Error('Invalid release version');
   const npmCli = npmPath();
   if (!npmCli || !existsSync(npmCli)) throw new Error('npm is unavailable; let the agent rerun setup with Node.js 22+');
-  rmSync(downloadDir, { recursive: true, force: true });
+  retrySync(() => rmSync(downloadDir, { recursive: true, force: true }));
   mkdirSync(downloadDir, { recursive: true, mode: 0o700 });
   // npm verifies registry tarball integrity. Updates run no package lifecycle scripts
   // and use an exact stable version from the canonical registry, never shell text.
@@ -79,7 +80,7 @@ export async function update({
     let pending = state.pending;
     if (pending && !newerVersion(pending.version, current)) {
       save({ pending: null });
-      rmSync(downloadDir, { recursive: true, force: true });
+      retrySync(() => rmSync(downloadDir, { recursive: true, force: true }));
       return { ok: true, state: 'current', version: current };
     }
     if (!pending || !existsSync(join(pending.source, 'package.json'))) {
@@ -104,12 +105,12 @@ export async function update({
         { actor: 'human', code: 'RELOAD_UNPACKED_EXTENSION', message: 'Reload the unpacked extension to apply its updated files' }
       ];
       save({ pending: null, lastError: null, errorAt: null, updatedAt: now(), failedVersion: null });
-      rmSync(downloadDir, { recursive: true, force: true });
+      retrySync(() => rmSync(downloadDir, { recursive: true, force: true }));
       return { ...result, state: 'updated', previousVersion: current };
     } catch (error) {
       if (error.code !== 'UPDATE_BUSY') {
         save({ pending: null, failedVersion: pending.version });
-        rmSync(downloadDir, { recursive: true, force: true });
+        retrySync(() => rmSync(downloadDir, { recursive: true, force: true }));
         throw error;
       }
       return { ok: true, state: 'deferred', version: current, available: pending.version, message: error.message };

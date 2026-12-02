@@ -74,7 +74,7 @@ MCP 进程会定时发送 owner 心跳，并在 stdin 结束或进程正常退�
 | `TAB_FERRE_NO_LAUNCH` | 未设 | 设为 `1` 禁止自动拉起 Chrome |
 | `TAB_FERRE_CHROME_PATH` | 自动查找 | Chrome 可执行文件路径 |
 | `TAB_FERRE_AGENT_HOME` | 用户家目录 | 定位 Agent skill 安装位置的家目录 |
-| `TAB_FERRE_NATIVE_DIR` | 按平台与家目录推导 | native host 注册目录 |
+| `TAB_FERRE_NATIVE_DIR` | 按平台与家目录推导 | macOS/Linux 上的 native host manifest 目录；Windows 上指定目录时写入 manifest 而不写 HKCU 注册表 |
 | `TAB_FERRE_MCP_PROFILE` | 全量 | 设 `core` 只暴露日常 MCP 工具 |
 | `TAB_FERRE_MAX_TABS_PER_ROUND` | 10 | 每轮并发标签上限（浏览器全局上限自动推导，最少 12） |
 | `TAB_FERRE_LEASE_MS` / `TAB_FERRE_HEARTBEAT_MS` | 45000 / 15000 | 异常退出租约 / MCP 心跳间隔 |
@@ -178,9 +178,9 @@ steps:
 - **站点边界**：只处理扩展创建的标签，绝不接受任意 tab ID、CDP 命令、Cookie 读取或 JS 求值。每个会话绑定单一来源；站点重定向越界时暂停，需人工处理并返回原来源。站点自己的脚本、弹窗、系统对话框和浏览器本身不在标签级隔离范围内。
 - **AX 边界**：从 Chrome 原生无障碍树提取文档语义，包括角色、名称和控件状态；快照默认不批量导出控件的 `value` 字段，显式 `get value` 仍拒绝密码、OTP 和支付字段。引用与 frame、文档、控制周期及浏览器节点绑定；跨导航、交还控制权、节点替换或可操作语义变化后重新取快照。支持可访问 iframe、常见原生控件、关联标签及开放 Shadow DOM；关闭的 Shadow DOM、画布和无法由 CDP 访问的 frame 请人工处理。每次快照最多 600 个条目，截断时返回 `truncated`。需要 Chrome 允许通过扩展 debugger 使用 `Accessibility`、`Runtime`、`Page`、`Input` 和 `Emulation` 域；协议调用失败时明确报错。
 - **对话框与诊断**：`alert` 与 `beforeunload` 自动接受以避免阻塞；`confirm` 和 `prompt` 可通过 `dialog` 检查、接受或取消。console 与未捕获错误保留有界历史。网络请求体、HAR、trace 和 profiler 不属于核心浏览接口。
-- **数据留存**：状态根目录 `~/.tab-ferre` 为 `0700`，凭据、状态与截图文件为 `0600`。动作日志不保存填入的参数，但**标题和 AX 名称本身可能包含敏感信息**。每会话保留最近 300 条动作；活动会话默认全局上限为 20（随每轮上限推导），已关闭归档最多保留 20 个。不会把动作日志上传到远程服务。清理某一归档：先关闭标签，再删除 `sessions/` 下对应 ID 的目录。
+- **数据留存**：macOS/Linux 上状态根目录 `~/.tab-ferre` 为 `0700`，凭据、状态与截图文件为 `0600`；Windows 上这些文件继承用户配置目录的 ACL。动作日志不保存填入的参数，但**标题和 AX 名称本身可能包含敏感信息**。每会话保留最近 300 条动作；活动会话默认全局上限为 20（随每轮上限推导），已关闭归档最多保留 20 个。不会把动作日志上传到远程服务。清理某一归档：先关闭标签，再删除 `sessions/` 下对应 ID 的目录。
 - **断线与恢复**：扩展断线或 debugger 分离时退回人工控制，不自动重放命令；重连后使用扩展持有的标签映射对账。单条命令超时只让该命令失败，不会断开扩展连接；扩展在服务重启或网络中断后自动重连。离线时 `inspect` 可能返回最近状态。Chrome 重启使会话内绑定失效，服务不会认领通过历史记录恢复的普通标签。不要在控制台调试标签的同时让 Agent 操作。
-- **部署**：`TAB_FERRE_HOME` 可覆盖状态目录。host 不使用网络端口，每个 host 同时只接受一个扩展连接。使用日常普通窗口；不支持隐身模式。Arc、Brave 和其他 Chromium 分支未经认证。Windows 尚未支持：npm 包声明 `os: ["darwin", "linux"]`，setup 在 Windows 上返回 `UNSUPPORTED_PLATFORM`；Windows native messaging 需要注册表和可执行 launcher，本版本未实现。不要用于批量抓取或绕过站点风控。
+- **部署**：`TAB_FERRE_HOME` 可覆盖状态目录。host 不使用网络端口，每个 host 同时只接受一个扩展连接。使用日常普通窗口；不支持隐身模式。Arc、Brave 和其他 Chromium 分支未经认证。Windows 上的 native host 注册在当前用户 `HKCU` 下，覆盖 Chrome、Edge、Brave 和 Chromium，使用 `.cmd` launcher，不需要管理员权限。不要用于批量抓取或绕过站点风控。
 
 ## 常见问题
 

@@ -15,7 +15,7 @@ TabFerre lets your AI agent read and interact with websites in separate backgrou
 
 Keep related research in named tab groups. Let your agent read pages, follow links, fill supported fields and take screenshots. Take over any managed tab to handle sign-in or verification, then return control to your agent. Existing personal tabs remain outside the agent's managed workspace.
 
-Ask your agent to follow the TabFerre installation instructions. It installs the local companion and connects supported clients. Add this extension to Chrome, confirm its permissions, and let the agent finish verifying the connection. The local companion currently supports macOS and Linux; Windows is not supported yet.
+Ask your agent to follow the TabFerre installation instructions. It installs the local companion and connects supported clients. Add this extension to Chrome, confirm its permissions, and let the agent finish verifying the connection. The local companion supports macOS, Linux and Windows.
 
 TabFerre has no built-in AI model. Requested page content and screenshots are returned to the agent client you connect. That client may send the content to its model provider under its own settings. TabFerre does not export browser cookies or upload activity logs to a TabFerre service. The local companion contacts npm for software updates.
 
@@ -92,14 +92,15 @@ including retention, deletion, the connected client's role and publisher contact
    `package.json` → `tabFerre.extensionId`, bump the npm version and publish the matching build.
    Verify native `allowed_origins` uses that exact ID.
 5. Finish screenshots, publisher details, privacy policy and disclosures.
-6. Verify a clean macOS/Linux installation: agent bootstrap, human Chrome
-   confirmation, agent doctor/open/snapshot/round-end; verify update and rollback.
+6. Verify a clean macOS, Linux and Windows installation: agent bootstrap, human
+   Chrome confirmation, agent doctor/open/snapshot/round-end; verify update and rollback.
 7. Submit and track review. No store approval or publication is implied by this file.
 
 ## Version history
 
 | Version | Date | Changes | Status |
 | --- | --- | --- | --- |
+| 0.2.0 | 2026-12-02 | Windows support: HKCU native-host registration, `.cmd` launcher, PowerShell bootstrap, Windows Chrome/client integration and tests | Draft |
 | 0.1.1 | 2026-12-01 | Bilingual documentation and extension UI, uninstall command, package-content hygiene, dependency fix and explicit Windows-unsupported messaging | Draft |
 | 0.1.0 | 2026-11-30 | Agent-driven installation, store-ID support, local automatic updates and protocol compatibility | Draft |
 

@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "TabFerre",
   "description": "__MSG_extDescription__",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "default_locale": "en",
   "minimum_chrome_version": "120",
   "permissions": ["debugger", "scripting", "storage", "tabGroups", "tabs", "alarms", "nativeMessaging"],

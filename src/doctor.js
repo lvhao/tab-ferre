@@ -3,7 +3,7 @@ import { closeSync, existsSync, openSync, readFileSync, readSync, statSync } fro
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { home, protocolVersion, root } from './config.js';
-import { installedDir, extensionFiles, nativeHostDir } from './installation.js';
+import { installedDir, extensionFiles, nativeHostDir, registryCommand } from './installation.js';
 import { buildId, runtimeDir } from './runtime.js';
 import { readJson } from './files.js';
 
@@ -26,21 +26,27 @@ const tail = (path, lines = 20) => {
 
 // Read-only self-check for the local install: build skew, extension files, native host and the
 // last host errors. It never starts or repairs anything; each failed check names the command that does.
-export async function doctor({ call, homeDir = home, source = root, extensionDir = installedDir } = {}) {
+export async function doctor({
+  call, homeDir = home, source = root, extensionDir = installedDir,
+  platform = process.platform, runReg, env = process.env
+} = {}) {
+  const registryRun = runReg || (args => registryCommand(args, { env }));
   const checks = [];
   const [major] = process.versions.node.split('.').map(Number);
   checks.push(check('node', major >= 22, `Node.js ${process.versions.node}`,
     major >= 22 ? undefined : '安装 Node.js 22 或更高版本'));
-  const supported = ['darwin', 'linux'].includes(process.platform);
+  const supported = ['darwin', 'linux', 'win32'].includes(platform);
+  const platformName = platform === 'darwin' ? 'macOS' : platform === 'linux' ? 'Linux' : platform === 'win32' ? 'Windows' : platform;
   checks.push(check('platform', supported,
-    supported ? (process.platform === 'darwin' ? 'macOS' : 'Linux') : `${process.platform}（不支持）`,
-    supported ? undefined : 'TabFerre 目前只支持 macOS 与 Linux；Windows native host 尚未实现'));
+    supported ? platformName : `${platform}（不支持）`,
+    supported ? undefined : 'TabFerre 目前支持 macOS、Linux 与 Windows'));
 
   const native = readJson(join(homeDir, 'native.json'));
   const keysPath = join(homeDir, 'keys.json');
   const keys = readJson(keysPath);
   let stateOk = Boolean(keys), stateDetail = keys ? `状态目录 ${homeDir}` : `缺少 ${keysPath}`;
-  if (keys) {
+  // Windows does not implement POSIX file modes; existence is the meaningful check there.
+  if (keys && platform !== 'win32') {
     const mode = statSync(keysPath).mode & 0o777;
     stateOk = mode === 0o600;
     stateDetail = `状态目录 ${homeDir}（keys.json ${mode.toString(8)}）`;
@@ -84,21 +90,34 @@ export async function doctor({ call, homeDir = home, source = root, extensionDir
     checks.push(check('native-host', false, '尚未运行 tab-ferre setup',
       '运行 tab-ferre setup 安装 native host'));
   } else {
+    const manifestDirectory = nativeHostDir({ platform, homeDir });
     const manifestPath = native.manifests?.[0] ||
-      (nativeHostDir({ homeDir }) ? join(nativeHostDir({ homeDir }), 'com.tabferre.host.json') : null);
+      (manifestDirectory ? join(manifestDirectory, 'com.tabferre.host.json') : null);
     const manifest = manifestPath ? readJson(manifestPath) : null;
     const originOk = Boolean(manifest?.allowed_origins?.includes(`chrome-extension://${native.id}/`));
     const wrapperOk = Boolean(native.hostPath && existsSync(native.hostPath));
     const runtimeOk = Boolean(native.runtime && existsSync(join(native.runtime, 'bin', 'tab-ferre.js')));
     const nodeOk = Boolean(native.node && existsSync(native.node));
-    const ok = Boolean(manifest) && originOk && wrapperOk && runtimeOk && nodeOk;
+    const registry = platform === 'win32' ? (native.registry || []) : [];
+    const missingKeys = registry
+      .map(item => typeof item === 'string' ? item : item?.key)
+      .filter(key => {
+        if (!key) return false;
+        const result = registryRun(['query', key, '/ve']);
+        return Boolean(result?.error) || result?.status !== 0;
+      });
+    const registryOk = missingKeys.length === 0;
+    const ok = Boolean(manifest) && originOk && wrapperOk && runtimeOk && nodeOk && registryOk;
     const reason = !manifest ? 'manifest 缺失'
       : !originOk ? 'allowed_origins 与扩展 ID 不匹配'
         : !wrapperOk ? 'wrapper 缺失'
           : !runtimeOk ? '运行时目录缺失'
-            : !nodeOk ? `Node 路径失效：${native.node}` : '';
-    checks.push(check('native-host', ok,
-      ok ? `native host ${native.hostPath}` : `native host 不可用：${reason}`,
+            : !nodeOk ? `Node 路径失效：${native.node}`
+              : !registryOk ? `注册表项缺失：${missingKeys[0]}` : '';
+    const detail = ok
+      ? `native host ${native.hostPath}${registry.length ? `（${registry.length} 个注册表项）` : ''}`
+      : `native host 不可用：${reason}`;
+    checks.push(check('native-host', ok, detail,
       ok ? undefined : '运行 tab-ferre setup 重新安装 native host'));
   }
 

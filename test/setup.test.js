@@ -28,6 +28,8 @@ test('agent setup installs and smoke-checks the real runtime, then returns exact
     assert.equal(existsSync(join(directory, 'chrome-extension')), false);
     assert.equal(existsSync(join(result.skill.canonical, 'INSTALL.md')), true);
     assert.equal(existsSync(join(result.skill.canonical, 'bin', 'bootstrap.sh')), true);
+    assert.equal(existsSync(join(result.skill.canonical, 'bin', 'bootstrap.cmd')), true);
+    assert.equal(existsSync(join(result.skill.canonical, 'bin', 'bootstrap.ps1')), true);
     const manifest = JSON.parse(readFileSync(join(directory, 'NativeMessagingHosts', 'com.tabferre.host.json')));
     assert.deepEqual(manifest.allowed_origins, [`chrome-extension://${id}/`]);
     const { stdout } = await exec(result.mcp.command, [result.mcp.args[0], 'verify-runtime'], { timeout: 15000 });
@@ -68,7 +70,8 @@ test('client registration uses absolute paths and separate argument arrays', asy
   const result = await installClients({
     selection: 'auto', runtime: '/path with spaces/runtime', home: directory,
     find: name => `/agents/${name}`,
-    run: async (executable, args) => { calls.push({ executable, args }); }
+    run: async (executable, args) => { calls.push({ executable, args }); },
+    env: { APPDATA: join(directory, 'AppData', 'Roaming') }
   });
   assert.equal(result.every(item => item.ok), true);
   assert.deepEqual(calls[0].args.slice(-3), [process.execPath, '/path with spaces/runtime/bin/tab-ferre.js', 'mcp']);

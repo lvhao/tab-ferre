@@ -3,6 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { home, root } from './config.js';
+import { retrySync } from './files.js';
 
 export const runtimeDir = join(home, 'runtime');
 const packaged = ['bin', 'src', 'extension', 'skills', 'skill', 'docs', 'README.md', 'INSTALL.md', 'CONTEXT.md', 'package.json'];
@@ -18,6 +19,27 @@ export function dependenciesInstalled(resolve = specifier => import.meta.resolve
   });
 }
 
+// Windows refuses to spawn a .cmd shim without a shell. Prefer npm's JS entry
+// point next to node, and route the shim through cmd.exe only as a fallback.
+function npmInvocation(args, { node = process.execPath, npmExecPath = process.env.npm_execpath } = {}) {
+  if (npmExecPath) return { command: node, args: [npmExecPath, ...args] };
+  const cli = join(dirname(node), 'node_modules', 'npm', 'bin', 'npm-cli.js');
+  if (existsSync(cli)) return { command: node, args: [cli, ...args] };
+  const shim = join(dirname(node), process.platform === 'win32' ? 'npm.cmd' : 'npm');
+  if (process.platform === 'win32' && existsSync(shim)) {
+    const quote = value => `"${String(value).replaceAll('"', '""')}"`;
+    const command = [quote(shim), ...args.map(quote)].join(' ');
+    return {
+      command: process.env.ComSpec || 'cmd.exe',
+      // See clientRunner: cmd.exe needs an outer quote pair, and libuv must
+      // pass the string through verbatim instead of escaping the quotes.
+      args: ['/d', '/s', '/c', `"${command}"`],
+      windowsVerbatimArguments: true
+    };
+  }
+  return { command: shim, args };
+}
+
 // A source checkout has no node_modules on first run, so setup installs it from the lockfile and
 // one command is enough. Published installs already have hoisted dependencies and skip this.
 export function installDependencies({
@@ -27,10 +49,10 @@ export function installDependencies({
   if (!existsSync(join(source, 'package-lock.json')))
     throw new Error('缺少运行依赖：请在源码目录运行 npm ci，或重新安装 tab-ferre');
   log('首次安装：正在按 package-lock.json 安装依赖…');
-  const npm = npmExecPath ? [node, npmExecPath] :
-    [join(dirname(node), process.platform === 'win32' ? 'npm.cmd' : 'npm')];
-  const result = spawn(npm[0], [...npm.slice(1), 'ci', '--ignore-scripts', '--no-audit', '--no-fund'],
-    { cwd: source, stdio: 'inherit' });
+  const npm = npmInvocation(['ci', '--ignore-scripts', '--no-audit', '--no-fund'], { node, npmExecPath });
+  const result = spawn(npm.command, npm.args, {
+    cwd: source, stdio: 'inherit', windowsVerbatimArguments: npm.windowsVerbatimArguments
+  });
   if (result.error) throw new Error(result.error.code === 'ENOENT'
     ? '依赖安装失败：找不到 npm，请安装 Node.js 22+（含 npm）'
     : `依赖安装失败：${result.error.message}`);
@@ -76,11 +98,11 @@ export function buildId({ source = root } = {}) {
 }
 
 function runNpmList(source) {
-  const script = process.env.npm_execpath;
-  const command = script ? process.execPath : join(dirname(process.execPath), process.platform === 'win32' ? 'npm.cmd' : 'npm');
-  if (!script && !existsSync(command)) return null;
-  const result = spawnSync(command, [...(script ? [script] : []), 'ls', '--omit=dev', '--parseable', '--all'], {
-    cwd: source, encoding: 'utf8'
+  const npm = npmInvocation(['ls', '--omit=dev', '--parseable', '--all']);
+  if (!process.env.npm_execpath && !existsSync(npm.command) && npm.command !== (process.env.ComSpec || 'cmd.exe'))
+    return null;
+  const result = spawnSync(npm.command, npm.args, {
+    cwd: source, encoding: 'utf8', windowsVerbatimArguments: npm.windowsVerbatimArguments
   });
   return result.error ? null : result.stdout;
 }
@@ -151,7 +173,7 @@ export function stageRuntime({
       JSON.stringify({ version: version(source), build, installedAt: Date.now(), source }, null, 2), { mode: 0o600 });
     return temporary;
   } catch (error) {
-    rmSync(temporary, { recursive: true, force: true });
+    retrySync(() => rmSync(temporary, { recursive: true, force: true }));
     throw error;
   }
 }
@@ -162,12 +184,12 @@ export function activateRuntime(staged, {
   const previous = `${destination}.previous`;
   const replacing = existsSync(destination);
   if (replacing) {
-    rmSync(previous, { recursive: true, force: true });
-    rename(destination, previous);
+    retrySync(() => rmSync(previous, { recursive: true, force: true }));
+    retrySync(() => rename(destination, previous));
   }
-  try { rename(staged, destination); }
+  try { retrySync(() => rename(staged, destination)); }
   catch (error) {
-    if (replacing) rename(previous, destination);
+    if (replacing) retrySync(() => rename(previous, destination));
     throw error;
   }
   return destination;
@@ -177,12 +199,12 @@ export function rollbackRuntime({ destination = runtimeDir } = {}) {
   const previous = `${destination}.previous`, failed = `${destination}.${randomUUID()}.failed`;
   if (!existsSync(previous)) return false;
   const replacing = existsSync(destination);
-  if (replacing) renameSync(destination, failed);
-  try { renameSync(previous, destination); }
+  if (replacing) retrySync(() => renameSync(destination, failed));
+  try { retrySync(() => renameSync(previous, destination)); }
   catch (error) {
-    if (replacing) renameSync(failed, destination);
+    if (replacing) retrySync(() => renameSync(failed, destination));
     throw error;
   }
-  rmSync(failed, { recursive: true, force: true });
+  retrySync(() => rmSync(failed, { recursive: true, force: true }));
   return true;
 }

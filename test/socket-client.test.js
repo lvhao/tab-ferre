@@ -7,7 +7,9 @@ import { createServer } from 'node:net';
 import { setTimeout as wait } from 'node:timers/promises';
 
 const home = mkdtempSync(join(tmpdir(), 'tab-ferre-socket-'));
-const socketPath = join(home, 'host.sock');
+const socketPath = process.platform === 'win32'
+  ? `\\\\.\\pipe\\tab-ferre-test-client-${process.pid}`
+  : join(home, 'host.sock');
 process.env.TAB_FERRE_HOME = home;
 process.env.TAB_FERRE_HOST_SOCKET = socketPath;
 const { client } = await import('../src/client.js');

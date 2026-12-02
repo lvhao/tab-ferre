@@ -3,7 +3,10 @@ import test from 'node:test';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { chromeDataDir, chromeProfiles, chromeRunning, enableDeveloperMode, prepareExtensionPage } from '../src/chrome-profile.js';
+import {
+  chromeDataDir, chromeProfiles, chromeRunning, copyToClipboard,
+  enableDeveloperMode, openChromePage, prepareExtensionPage
+} from '../src/chrome-profile.js';
 
 function chromeHome() {
   const home = mkdtempSync(join(tmpdir(), 'tab-ferre-chrome-'));
@@ -42,7 +45,7 @@ test('developer mode is enabled in every profile and keeps existing preferences'
   } finally { rmSync(box.home, { recursive: true, force: true }); }
 });
 
-test('a live Chrome lock prevents preferences from being touched', () => {
+test('a live Chrome lock prevents preferences from being touched', { skip: process.platform === 'win32' }, () => {
   const box = chromeHome();
   try {
     symlinkSync(`host-${process.pid}`, join(box.data, 'SingletonLock'));
@@ -55,7 +58,7 @@ test('a live Chrome lock prevents preferences from being touched', () => {
   } finally { rmSync(box.home, { recursive: true, force: true }); }
 });
 
-test('a stale Chrome lock is ignored', () => {
+test('a stale Chrome lock is ignored', { skip: process.platform === 'win32' }, () => {
   const box = chromeHome();
   try {
     symlinkSync('host-999999999', join(box.data, 'SingletonLock'));
@@ -77,5 +80,53 @@ test('prepareExtensionPage enables developer mode, copies the path and opens the
     assert.equal(result.developerMode.changed, 2);
     assert.deepEqual(copied[0], { text: '/ext', options: { platform: 'darwin' } });
     assert.deepEqual(opened[0], { url: 'chrome://extensions/', options: { platform: 'darwin' } });
+  } finally { rmSync(box.home, { recursive: true, force: true }); }
+});
+
+test('Windows Chrome data, running state and clipboard use native mechanisms', () => {
+  assert.match(chromeDataDir({ home: 'C:\\Users\\x', platform: 'win32', env: {} }),
+    /AppData[\\/]Local[\\/]Google[\\/]Chrome[\\/]User Data$/);
+  const calls = [];
+  const running = chromeRunning('C:\\data', {
+    platform: 'win32',
+    run: (command, args, options) => {
+      calls.push({ command, args, options });
+      return { stdout: 'chrome.exe  1234 Console  1  100 K' };
+    }
+  });
+  assert.equal(running, true);
+  assert.equal(calls[0].command, 'tasklist');
+  assert.deepEqual(calls[0].args, ['/FI', 'IMAGENAME eq chrome.exe', '/NH']);
+  assert.equal(chromeRunning('C:\\data', {
+    platform: 'win32', run: () => ({ stdout: 'INFO: No tasks are running' })
+  }), false);
+  assert.equal(chromeRunning('C:\\data', {
+    platform: 'win32', run: () => ({ error: new Error('missing') })
+  }), true);
+
+  const copied = [];
+  assert.equal(copyToClipboard('C:\\ext', {
+    platform: 'win32',
+    run: (command, args, options) => { copied.push({ command, args, options }); return { status: 0 }; }
+  }), 'clip');
+  assert.equal(copied[0].command, 'clip');
+  assert.equal(copied[0].options.input, 'C:\\ext');
+});
+
+test('Windows opens chrome://extensions through a detected Chromium executable', () => {
+  const box = chromeHome();
+  try {
+    const local = join(box.home, 'AppData', 'Local');
+    const chrome = join(local, 'Google', 'Chrome', 'Application', 'chrome.exe');
+    mkdirSync(join(local, 'Google', 'Chrome', 'Application'), { recursive: true });
+    writeFileSync(chrome, '');
+    const launched = [];
+    const opened = openChromePage('chrome://extensions/', {
+      platform: 'win32', env: { LOCALAPPDATA: local },
+      spawn: (command, args) => { launched.push({ command, args }); return { unref() {} }; },
+      run: () => { throw new Error('should not fall back'); }
+    });
+    assert.equal(opened, chrome);
+    assert.deepEqual(launched[0].args, ['chrome://extensions/']);
   } finally { rmSync(box.home, { recursive: true, force: true }); }
 });

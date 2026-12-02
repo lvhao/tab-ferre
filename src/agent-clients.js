@@ -35,12 +35,42 @@ const cliClients = [
 
 export const supported = [...cliClients.map(client => client.id), ...clientConfigs.map(client => client.id)];
 
-export function findExecutable(name, path = process.env.PATH || '') {
-  for (const directory of path.split(delimiter).filter(Boolean)) {
-    const file = join(directory, name);
-    try { accessSync(file, constants.X_OK); return file; } catch {}
+export function findExecutable(
+  name, path = process.env.PATH || '',
+  { platform = process.platform, pathext = process.env.PATHEXT } = {}
+) {
+  const separator = platform === 'win32' ? ';' : delimiter;
+  const extensions = String(pathext || '.COM;.EXE;.BAT;.CMD')
+    .split(';').filter(Boolean).map(extension => extension.toLowerCase());
+  const candidates = platform === 'win32' && !/\.[^\\/]+$/.test(name)
+    ? [...new Set(extensions)].map(extension => `${name}${extension}`)
+    : [name];
+  for (const directory of path.split(separator).map(item => item.replace(/^"|"$/g, '')).filter(Boolean)) {
+    for (const candidate of candidates) {
+      const file = join(directory, candidate);
+      try {
+        if (platform === 'win32') { if (existsSync(file)) return file; }
+        else { accessSync(file, constants.X_OK); return file; }
+      } catch {}
+    }
   }
   return null;
+}
+
+// Windows ships CLI agents as .cmd shims. Node refuses to execFile a batch file
+// directly, so route those through cmd.exe. cmd.exe /s strips the first and
+// last quote of the command string, so add an outer pair around the quoted
+// command; windowsVerbatimArguments keeps libuv from backslash-escaping the
+// inner quotes, which cmd.exe does not parse.
+function clientRunner(run, platform, env = process.env) {
+  return (executable, args, options) => {
+    if (platform !== 'win32' || !/\.(cmd|bat)$/i.test(executable)) return run(executable, args, options);
+    const quote = value => `"${String(value).replaceAll('"', '""')}"`;
+    const command = [quote(executable), ...args.map(quote)].join(' ');
+    return run(env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', `"${command}"`], {
+      ...options, windowsVerbatimArguments: true
+    });
+  };
 }
 
 export function clientSelection(value = 'auto') {
@@ -53,11 +83,13 @@ export function clientSelection(value = 'auto') {
 
 export async function installClients({
   selection = 'auto', runtime = runtimeDir, node = process.execPath,
-  find = findExecutable, run = exec, home = homedir(), platform = process.platform
+  find = findExecutable, run = exec, home = homedir(), platform = process.platform,
+  env = process.env
 } = {}) {
   const selected = Array.isArray(selection) ? selection : clientSelection(selection);
   if (selected === 'none') return [];
   const cli = join(runtime, 'bin', 'tab-ferre.js');
+  const invoke = clientRunner(run, platform, env);
   const results = [];
 
   for (const client of cliClients) {
@@ -70,7 +102,7 @@ export async function installClients({
       continue;
     }
     try {
-      await run(executable, args, { timeout: 20000, maxBuffer: 1024 * 1024 });
+      await invoke(executable, args, { timeout: 20000, maxBuffer: 1024 * 1024 });
       results.push({ client: client.id, label: client.label, ok: true });
     } catch (error) {
       // Claude and Codex reject an already registered name. Re-running setup is
@@ -78,7 +110,7 @@ export async function installClients({
       // A different registration is left for the installing agent to inspect.
       let matches = false;
       try {
-        const { stdout } = await run(executable, client.verify, { timeout: 20000, maxBuffer: 1024 * 1024 });
+        const { stdout } = await invoke(executable, client.verify, { timeout: 20000, maxBuffer: 1024 * 1024 });
         matches = client.matches({ stdout, node, cli });
       } catch {}
       if (matches) { results.push({ client: client.id, label: client.label, ok: true, existing: true }); continue; }
@@ -90,17 +122,19 @@ export async function installClients({
   }
 
   const configIds = selected === 'auto'
-    ? detectedConfigClients({ home, platform })
+    ? detectedConfigClients({ home, platform, env })
     : selected.filter(id => clientConfigs.some(client => client.id === id));
-  results.push(...installClientConfigs({ ids: configIds, home, platform, node, cli }));
+  results.push(...installClientConfigs({ ids: configIds, home, platform, node, cli, env }));
   return results;
 }
 
 export async function removeClients({
-  selection = 'auto', find = findExecutable, run = exec, home = homedir(), platform = process.platform
+  selection = 'auto', find = findExecutable, run = exec, home = homedir(),
+  platform = process.platform, env = process.env
 } = {}) {
   const selected = Array.isArray(selection) ? selection : clientSelection(selection);
   if (selected === 'none') return [];
+  const invoke = clientRunner(run, platform, env);
   const results = [];
 
   for (const client of cliClients) {
@@ -113,7 +147,7 @@ export async function removeClients({
     }
     let registered = false;
     try {
-      await run(executable, client.verify, { timeout: 20000, maxBuffer: 1024 * 1024 });
+      await invoke(executable, client.verify, { timeout: 20000, maxBuffer: 1024 * 1024 });
       registered = true;
     } catch {}
     if (!registered) {
@@ -122,7 +156,7 @@ export async function removeClients({
       continue;
     }
     try {
-      await run(executable, client.remove, { timeout: 20000, maxBuffer: 1024 * 1024 });
+      await invoke(executable, client.remove, { timeout: 20000, maxBuffer: 1024 * 1024 });
       results.push({ client: client.id, label: client.label, ok: true, removed: true });
     } catch (error) {
       results.push({
@@ -135,6 +169,6 @@ export async function removeClients({
   const ids = selected === 'auto'
     ? clientConfigs.map(client => client.id)
     : selected.filter(id => clientConfigs.some(client => client.id === id));
-  results.push(...removeClientConfigs({ ids, home, platform }));
+  results.push(...removeClientConfigs({ ids, home, platform, env }));
   return results;
 }

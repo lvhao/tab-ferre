@@ -12,7 +12,7 @@
 
 <sub>13 秒预览 · 完整演示 48 秒，点击查看</sub>
 
-`macOS / Linux` · `Chrome 120+` · `Node.js 22+` · `MCP`
+`macOS / Linux / Windows` · `Chrome 120+` · `Node.js 22+` · `MCP`
 
 [English](README.md) · [简体中文](README.zh-CN.md)
 
@@ -27,7 +27,7 @@
 
 ## 安装
 
-需要 macOS 或 Linux、桌面 Chrome 120+、Node.js 22+。
+需要 macOS、Linux 或 Windows、桌面 Chrome 120+、Node.js 22+。Windows 上的 native host 注册在当前用户 `HKCU` 下，不需要管理员权限。
 
 1. **安装本地程序**
 
@@ -49,7 +49,7 @@
 
    工具列表出现 `tab_ferre_*` 即接入成功。若 Agent 会话早于安装，重载 MCP 连接或重开会话。
 
-> Chrome Web Store 尚未发布，扩展目前以开发者模式加载；Windows 暂不支持。
+> Chrome Web Store 尚未发布，扩展目前以开发者模式加载。
 
 ## 用它
 

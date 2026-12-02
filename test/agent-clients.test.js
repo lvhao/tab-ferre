@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { parse as parseJsonc } from 'jsonc-parser';
 import { parse as parseYaml } from 'yaml';
-import { clientSelection, installClients, removeClients, supported } from '../src/agent-clients.js';
+import { clientSelection, findExecutable, installClients, removeClients, supported } from '../src/agent-clients.js';
 
 const node = '/node/bin/node';
 const runtime = '/runtime';
@@ -17,7 +17,12 @@ function sandbox() {
 }
 
 function install(selection, home, platform = process.platform) {
-  return installClients({ selection, home, platform, node, runtime, find: () => null, run: async () => {} });
+  // Keep Windows config detection inside the sandbox instead of the real
+  // %APPDATA%, where an installed VS Code or Claude Desktop would be picked up.
+  return installClients({
+    selection, home, platform, node, runtime, find: () => null, run: async () => {},
+    env: { APPDATA: join(home, 'AppData', 'Roaming') }
+  });
 }
 
 test('cursor config gains tab-ferre without losing existing servers', async () => {
@@ -185,4 +190,33 @@ test('removeClients removes CLI registrations and config entries without touchin
     assert.match(gooseYaml, /other:/);
     assert.doesNotMatch(gooseYaml, /tab-ferre/);
   } finally { box.cleanup(); }
+});
+
+test('Windows executable lookup honors PATHEXT', () => {
+  const box = sandbox();
+  try {
+    const bin = join(box.home, 'bin');
+    mkdirSync(bin);
+    writeFileSync(join(bin, 'claude.cmd'), '@echo off\n');
+    assert.equal(findExecutable('claude', bin, { platform: 'win32', pathext: '.EXE;.CMD' }),
+      join(bin, 'claude.cmd'));
+    assert.equal(findExecutable('missing', bin, { platform: 'win32' }), null);
+  } finally { box.cleanup(); }
+});
+
+test('Windows CLI shims run through cmd.exe with quoted arguments', async () => {
+  const calls = [];
+  const result = await installClients({
+    selection: 'claude', runtime: 'C:\\runtime', node: process.execPath,
+    platform: 'win32', home: '/unused',
+    find: () => 'C:\\agents\\claude.cmd',
+    run: async (executable, args, options) => { calls.push({ executable, args, options }); }
+  });
+  assert.equal(result[0].ok, true);
+  assert.equal(calls[0].executable, process.env.ComSpec || 'cmd.exe');
+  assert.deepEqual(calls[0].args.slice(0, 3), ['/d', '/s', '/c']);
+  // The outer pair survives cmd.exe /s quote stripping; the inner quotes stay
+  // literal because the command is passed verbatim.
+  assert.match(calls[0].args[3], /^""C:\\agents\\claude\.cmd" "mcp" "add"/);
+  assert.equal(calls[0].options.windowsVerbatimArguments, true);
 });

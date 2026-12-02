@@ -28,7 +28,14 @@ function fixture() {
   mkdirSync(canonical, { recursive: true });
   writeFileSync(join(canonical, 'SKILL.md'), '---\nname: tab-ferre\n---\n');
   mkdirSync(join(agentHome, '.claude', 'skills'), { recursive: true });
-  symlinkSync(canonical, join(agentHome, '.claude', 'skills', 'tab-ferre'), 'dir');
+  try {
+    symlinkSync(canonical, join(agentHome, '.claude', 'skills', 'tab-ferre'), 'dir');
+  } catch {
+    // Windows may require elevated privileges for symlinks; installAgentSkill
+    // falls back to a copy there, so mirror that layout.
+    mkdirSync(join(agentHome, '.claude', 'skills', 'tab-ferre'), { recursive: true });
+    writeFileSync(join(agentHome, '.claude', 'skills', 'tab-ferre', 'SKILL.md'), '---\nname: tab-ferre\n---\n');
+  }
 
   const cursor = join(clientHome, '.cursor', 'mcp.json');
   mkdirSync(dirname(cursor), { recursive: true });
@@ -65,6 +72,27 @@ test('uninstall removes native integration, skill links, client entries and stat
     assert.doesNotMatch(continueText, /tab-ferre/);
     assert.ok(result.clients.some(item => item.client === 'cursor' && item.removed));
     assert.ok(result.clients.some(item => item.client === 'continue' && item.removed));
+  } finally {
+    rmSync(box.root, { recursive: true, force: true });
+  }
+});
+
+test('uninstall removes Windows registry registrations', async () => {
+  const box = fixture();
+  try {
+    const marker = JSON.parse(readFileSync(join(box.homeDir, 'native.json'), 'utf8'));
+    const keys = ['HKCU\\Software\\Google\\Chrome\\NativeMessagingHosts\\com.tabferre.host'];
+    writeFileSync(join(box.homeDir, 'native.json'), JSON.stringify({
+      ...marker, registry: keys.map(key => ({ key, manifest: box.manifest }))
+    }));
+    const calls = [];
+    const result = await uninstall({
+      homeDir: box.homeDir, agentHome: box.agentHome, clientHome: box.clientHome, platform: 'win32',
+      call: async () => ({ activeSessions: 0 }), remove: removeConfigs,
+      runReg: args => { calls.push(args); return { status: 0, stdout: '' }; }
+    });
+    assert.deepEqual(calls, [['delete', keys[0], '/f']]);
+    assert.deepEqual(result.removed.registry, keys);
   } finally {
     rmSync(box.root, { recursive: true, force: true });
   }

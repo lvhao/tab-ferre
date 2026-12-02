@@ -20,6 +20,8 @@ const forbidden = [
 const required = [
   'bin/tab-ferre.js',
   'bin/bootstrap.sh',
+  'bin/bootstrap.cmd',
+  'bin/bootstrap.ps1',
   'src/config.js',
   'src/installation.js',
   'src/uninstall.js',
@@ -46,7 +48,7 @@ for (const path of required) {
   if (!files.has(path)) problems.push(`missing file: ${path}`);
 }
 
-const textExtensions = /\.(md|js|cjs|json|ya?ml|html|css)$/;
+const textExtensions = /\.(md|js|cjs|json|ya?ml|html|css|sh|cmd|ps1)$/;
 for (const path of files) {
   if (!textExtensions.test(path)) continue;
   const text = readFileSync(join(root, path), 'utf8');
