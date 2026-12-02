@@ -976,7 +976,7 @@ export class NativePage {
   #guardChallenge(reasons) {
     if (!Array.isArray(reasons) || reasons.length === 0) return;
     throw new TabError(codes.CHALLENGE,
-      `Challenge page detected (${reasons.join(', ')}); hand off to the human instead of retrying`);
+      `Challenge page detected (${reasons.join(', ')}); stopping the agent for human takeover`);
   }
   async snapshot(identity, publish = true, options) {
     const normalized = normalizeSnapshotArgs(publish, options);
