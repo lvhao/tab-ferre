@@ -704,7 +704,9 @@ export class ManagedTabs {
       if (ownsNetwork) { network.stop(); result.network.active = false; }
     }
     if (result.error?.code === codes.CHALLENGE) {
-      await this.#setMode(entry, 'human');
+      const failure = new TabError(codes.CHALLENGE, result.error.error);
+      await this.#handoffChallenge(entry.id, failure);
+      result.error.error = failure.message;
       result.mode = entry.mode;
     }
     result.timing.wallMs = Math.round((performance.now() - started) * 100) / 100;

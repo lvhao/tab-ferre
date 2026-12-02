@@ -110,6 +110,22 @@ for (const failure of ['HTTP_461', 'CAPTCHA', 'SLIDER', 'RATE_LIMIT']) {
   });
 }
 
+test('batch challenge uses the verified handoff path and reports a failed detach without losing partial results', async context => {
+  const { tabs, refs, host } = await collectionFixture(context, { count: 3, failAt: 2 });
+  const detach = host.chrome.debugger.detach;
+  host.chrome.debugger.detach = async () => { throw new Error('Detach failed'); };
+  try {
+    const result = await tabs.execute('collection', 'batch', { items: refs, steps: collectionSteps, options });
+    assert.equal(result.completed, 1);
+    assert.equal(result.error.code, 'CHALLENGE');
+    assert.match(result.error.error, /automatic handoff could not be confirmed/);
+    assert.doesNotMatch(result.error.error, /has been handed off/);
+    assert.equal(result.mode, 'human');
+    assert.equal(host.attached.size, 1, 'failed detach must not be claimed as confirmed');
+    await assert.rejects(tabs.execute('collection', 'press', { key: 'Escape' }), error => error.code === 'HUMAN_CONTROL');
+  } finally { host.chrome.debugger.detach = detach; }
+});
+
 test('batch cancellation fences a held input so no late event or fallback reaches the page', async context => {
   const { tabs, refs, host, tab, state } = await collectionFixture(context, { count: 3 });
   const send = host.chrome.debugger.sendCommand;

@@ -1,6 +1,6 @@
 # 顺序批量采集验收报告
 
-日期：2026-12-02。**结论：历史本地真实 Chrome 的 50 条单次 MCP batch 达到 ≤60s；新获准的真实 3 条冒烟发现 CORS 预检导致提前读取评论，验收未通过。已本地修复并通过 213 项自动化测试，但修复后尚未真实复测；保持 Draft，不宣称小红书 50 条已达标。**
+日期：2026-12-02。**结论：历史本地真实 Chrome 的 50 条单次 MCP batch 达到 ≤60s；此前真实 3 条冒烟发现 CORS 预检导致提前读取评论，验收未通过。修复已纳入分支，并在 rebase 到最新 main 的自动 handoff 后通过 222 项自动化测试；本轮真实复测等待人工 reload，保持 Draft，不宣称小红书 50 条已达标。**
 
 ## 验收状态
 
@@ -11,7 +11,7 @@
 | 单 tab、严格顺序、trusted 点击 | 通过 | 两组各 `trustedClicks=50`、`untrustedClicks=0`、`maxOpenDetails=1` |
 | fixture 请求数量 | 通过 | 两组各 **100 个页面自身 XHR**，每项 detail/comments 各 1，均为 200 |
 | 模拟 461 / 验证码 ≤1s 熔断 | 通过 | 真实 Chrome 中从风险响应到 MCP 返回分别 **12ms / 11ms**，保留 2 / 1 条并自动进入 `mode=human` |
-| 现有工具回归 | 通过 | 真实 Chrome 的 open/snapshot/click/read/run/back/close/round_end 全通过；rebase 后 210 项自动化测试通过 |
+| 现有工具回归 | 通过 | 真实 Chrome 的 open/snapshot/click/read/run/back/close/round_end 全通过；本轮 rebase 后 222 项自动化测试通过 |
 | 小红书真实 3 条及详情/评论请求 | **未通过：评论就绪误判** | 新授权冒烟到达 3 条上限；后 2 条虽返回 `ok:true`，评论均为“加载中”。预检提前满足 network wait，见下方再验收证据 |
 
 历史 fixture 的机器可读数据、100 项逐条阶段耗时、两组各 100 条完整 fixture 请求 URL 见 [batch-acceptance-data.json](batch-acceptance-data.json)。该 JSON 不包含本次真实站点再验收；本次只记录下方去标识化摘要，不提交真实正文、评论、笔记 ID 或 URL 查询参数。
@@ -20,8 +20,8 @@
 
 - 使用用户已运行的 Chrome **158.0.8127.89**、Node **26.3.0**，真实扩展/native host/stdio MCP 链路；未启动独立浏览器、headless 或其他驱动。
 - `keep_live=true`；每组只有一个采集 tab，每条都完整 back 后才处理下一条。
-- 实测开发 runtime build：`fc6f3d5fe93d6375`（本地 0.2.0 运行基线）。最终 PR 已 feature-only rebase 到 `origin/main` 的 `6490ab1`（0.1.1），不包含未发布的 Windows 提交 `da2e43c`；批处理/Network 执行路径保留，实测后另补 scoped-read URL 用户名/密码脱敏及回归测试，未把最终安装包冒称重新实测。
-- rebase 后全套 **210 测试通过、64 个包文件检查通过**；rebase 前 0.2.0 基线为 221 测试、66 文件。差额是未随本 PR 引入的 11 项 Windows 基线测试和两个 Windows bootstrap 文件，没有删减本任务测试。
+- 历史 fixture 实测 runtime build：`fc6f3d5fe93d6375`（本地 0.2.0 运行基线）。该数据对应首次 feature-only rebase 到 `6490ab1`（0.1.1）的交付，不包含未发布的 Windows 提交 `da2e43c`；未把后续修复后的安装包冒称重新实测。本轮分支基线已更新到 `af95825`，进展见下方预览验收部分。
+- 首轮 feature-only rebase 后为 **210 测试通过、64 个包文件检查通过**；之前 0.2.0 基线为 221 测试、66 文件。该次差额是未随 PR 引入的 11 项 Windows 基线测试和两个 Windows bootstrap 文件，没有删减本任务测试；本轮最新验证为 **222 测试、64 文件通过**。
 - fixture 点击处理器拒绝 `isTrusted=false`，每次被接受的点击只启动两个自身 XHR；无分析埋点、第三方资源或接口重放。
 - 两个 XHR 独立确定性延迟 **300–500ms**，有时评论先到、有时正文先到。
 - 使用默认 100–300ms 项间抖动、每 10 项 1500–2500ms 暂停；50 项期间共暂停 4 次，最后一项后不暂停。
@@ -75,7 +75,7 @@ selector 组相同路径与参数，端口为 `51123`。完整展开后的 **200
 验证命令：
 
 ```sh
-npm test                  # 210 tests passed after feature-only rebase
+npm test                  # 222 tests passed after latest-main rebase
 npm run check-package     # Package contents OK (64 files)
 git diff --check
 node scripts/benchmark-collection.js --count 50 --output network.json
@@ -131,6 +131,15 @@ GET  https://edith.xiaohongshu.com/api/sns/web/v2/comment/page
 真实页面还会自然发出统计请求和 CORS OPTIONS；“两个核心端点”不等于“每条总共只有两个请求”，也不代表三条的评论都已完整读取。
 
 本地修复将 OPTIONS 排除在观察缓冲和就绪计数之外，仍在跟踪筛选之前检查 HTTP 461，不削弱挑战熔断。新增 3 项回归先复现失败再转绿：预检不能占用捕获槽位或满足等待、预检 461 仍熔断，以及真实批处理链路必须读到评论而不是“加载中”。`npm test` **213/213 通过**，`npm run check-package` **64 files OK**，`git diff --check` 通过。修复尚未提交或推送，修复后的真实站点冒烟仍需重新加载扩展及新一轮有界授权；PR 继续保持 Draft，未合并。
+
+## 本轮分支预览：修复后复测准备
+
+本轮经授权只预览 PR 分支、不合并，分支已 rebase 到 `origin/main` 的 `af95825`。保留该基线已有的自动 handoff 与严格 detach/control 确认，batch 的部分结果错误通过同一 `#handoffChallenge` 路径处理，不再绕过它直接切 mode。新增回归确认 detach 失败时仍保留已采条目、阻止后续输入，并明确报告 automatic handoff could not be confirmed，不冒称接管已确认。
+
+- 原有本地 CORS 修复、3 项回归及去标识化冒烟记录均已保留并纳入分支。
+- rebase 后 221 项既有测试通过；加上 batch 复用严格 handoff 的回归后 **222/222 通过**，包检查 **64 files OK**，`git diff --check` 通过。
+- `af95825` 的实际 package 版本仍是 `0.1.1`；按指定提交构建，不代改版本或混入未发布的 Windows 提交。
+- 接下来先等待人工 reload，再只做 3 条真实冒烟；只有正文和评论的内容断言通过且没有挑战，才进行获准的 50 条基准。出现 CHALLENGE 即停止，不重试。
 
 ## 与旧流程的对比
 
