@@ -1,0 +1,395 @@
+{
+  "measuredOn": "2026-12-02",
+  "sourceCommit": "9e459fbc9c6de1b497089631645f098b1296dfd9",
+  "sourceBase": "af9582567f558808627926878313d2a2c2a4289d",
+  "runtimeBuild": "0a5069d07e79ae9b",
+  "packageVersion": "0.1.1",
+  "automatedTestsPassed": 222,
+  "packagedFiles": 64,
+  "privacy": "No real note IDs, query values, titles, bodies or comment text are included",
+  "smoke": {
+    "driver": "TabFerre CLI batch through production host and extension",
+    "batchCalls": 1,
+    "completed": 3,
+    "clientWallMs": 2097.9,
+    "extensionWallMs": 2024.3,
+    "phases": {
+      "click": {
+        "count": 3,
+        "totalMs": 384.2,
+        "p50Ms": 110.4,
+        "p90Ms": 180.5
+      },
+      "wait": {
+        "count": 3,
+        "totalMs": 1074.1,
+        "p50Ms": 356.9,
+        "p90Ms": 367.5
+      },
+      "extract": {
+        "count": 3,
+        "totalMs": 25.8,
+        "p50Ms": 8.6,
+        "p90Ms": 8.8
+      },
+      "back": {
+        "count": 3,
+        "totalMs": 4,
+        "p50Ms": 1.4,
+        "p90Ms": 1.5
+      },
+      "jitter": {
+        "count": 3,
+        "totalMs": 391.6,
+        "p50Ms": 161.5,
+        "p90Ms": 230.1
+      },
+      "pause": {
+        "count": 3,
+        "totalMs": 0,
+        "p50Ms": 0,
+        "p90Ms": 0
+      },
+      "total": {
+        "count": 3,
+        "totalMs": 2022.8,
+        "p50Ms": 727.2,
+        "p90Ms": 760.7
+      }
+    },
+    "nativeClicks": 3,
+    "observedApiResponseEvents": 127,
+    "apiBufferDropped": 0,
+    "corsPreflightsExcluded": true,
+    "items": [
+      {
+        "index": 1,
+        "timings": {
+          "click": 180.5,
+          "wait": 356.9,
+          "extract": 8.6,
+          "back": 1.1,
+          "jitter": 161.5,
+          "total": 760.7
+        },
+        "native": true,
+        "titleMissing": false,
+        "titleChars": 20,
+        "bodyMissing": false,
+        "bodyChars": 248,
+        "commentsChars": 628,
+        "loadingPlaceholder": false,
+        "coreRequests": [
+          {
+            "method": "POST",
+            "endpoint": "https://edith.xiaohongshu.com/api/sns/web/v1/feed",
+            "status": 200,
+            "ready": true,
+            "elapsedMs": 356
+          },
+          {
+            "method": "GET",
+            "endpoint": "https://edith.xiaohongshu.com/api/sns/web/v2/comment/page",
+            "status": 200,
+            "ready": true,
+            "elapsedMs": 332
+          }
+        ]
+      },
+      {
+        "index": 2,
+        "timings": {
+          "click": 93.3,
+          "wait": 349.7,
+          "extract": 8.4,
+          "back": 1.5,
+          "jitter": 230.1,
+          "total": 727.2
+        },
+        "native": true,
+        "titleMissing": false,
+        "titleChars": 11,
+        "bodyMissing": false,
+        "bodyChars": 29,
+        "commentsChars": 618,
+        "loadingPlaceholder": false,
+        "coreRequests": [
+          {
+            "method": "POST",
+            "endpoint": "https://edith.xiaohongshu.com/api/sns/web/v1/feed",
+            "status": 200,
+            "ready": true,
+            "elapsedMs": 214
+          },
+          {
+            "method": "GET",
+            "endpoint": "https://edith.xiaohongshu.com/api/sns/web/v2/comment/page",
+            "status": 200,
+            "ready": true,
+            "elapsedMs": 340
+          }
+        ]
+      },
+      {
+        "index": 3,
+        "timings": {
+          "click": 110.4,
+          "wait": 367.5,
+          "extract": 8.8,
+          "back": 1.4,
+          "total": 534.9
+        },
+        "native": true,
+        "titleMissing": true,
+        "titleChars": 0,
+        "bodyMissing": false,
+        "bodyChars": 21,
+        "commentsChars": 860,
+        "loadingPlaceholder": false,
+        "coreRequests": [
+          {
+            "method": "POST",
+            "endpoint": "https://edith.xiaohongshu.com/api/sns/web/v1/feed",
+            "status": 200,
+            "ready": true,
+            "elapsedMs": 154
+          },
+          {
+            "method": "GET",
+            "endpoint": "https://edith.xiaohongshu.com/api/sns/web/v2/comment/page",
+            "status": 200,
+            "ready": true,
+            "elapsedMs": 351
+          }
+        ]
+      }
+    ],
+    "endpointCounts": [
+      {
+        "endpoint": "POST https://t2.xiaohongshu.com/api/v2/collect",
+        "count": 101
+      },
+      {
+        "endpoint": "POST https://edith.xiaohongshu.com/api/sns/web/share/code",
+        "count": 4
+      },
+      {
+        "endpoint": "GET https://edith.xiaohongshu.com/api/sns/web/v2/user/me",
+        "count": 1
+      },
+      {
+        "endpoint": "POST https://edith.xiaohongshu.com/api/sns/web/v2/widgets",
+        "count": 3
+      },
+      {
+        "endpoint": "GET https://edith.xiaohongshu.com/api/sns/web/v2/comment/page",
+        "count": 3
+      },
+      {
+        "endpoint": "POST https://edith.xiaohongshu.com/api/sns/web/v1/feed",
+        "count": 3
+      },
+      {
+        "endpoint": "POST https://apm-fe.xiaohongshu.com/api/data",
+        "count": 4
+      },
+      {
+        "endpoint": "POST https://edith.xiaohongshu.com/api/sns/web/worldcup/note/seo",
+        "count": 2
+      },
+      {
+        "endpoint": "POST https://so.xiaohongshu.com/api/sns/web/search/history/sync",
+        "count": 2
+      },
+      {
+        "endpoint": "POST https://edith.xiaohongshu.com/api/sns/web/v1/note/metrics_report",
+        "count": 3
+      },
+      {
+        "endpoint": "POST https://edith.xiaohongshu.com/api/sns/v1/history/report_web",
+        "count": 1
+      }
+    ]
+  },
+  "first50Preparation": {
+    "batchCalls": 0,
+    "notesClicked": 0,
+    "error": {
+      "phase": "prepare-feed",
+      "code": "WAIT_TIMEOUT",
+      "error": "Wait for network timed out"
+    },
+    "actions": [
+      {
+        "phase": "open",
+        "action": "open",
+        "elapsedMs": 40.62
+      },
+      {
+        "phase": "open",
+        "action": "snapshot",
+        "elapsedMs": 2065.15
+      },
+      {
+        "phase": "open",
+        "action": "keep_live",
+        "elapsedMs": 3.72
+      },
+      {
+        "phase": "open",
+        "action": "wait",
+        "elapsedMs": 5.83
+      },
+      {
+        "phase": "prepare-feed",
+        "action": "snapshot",
+        "elapsedMs": 58.88
+      },
+      {
+        "phase": "prepare-feed",
+        "action": "network",
+        "elapsedMs": 3.49
+      },
+      {
+        "phase": "prepare-feed",
+        "action": "scroll",
+        "elapsedMs": 379.38
+      },
+      {
+        "phase": "prepare-feed",
+        "action": "wait",
+        "elapsedMs": 5006.75
+      },
+      {
+        "phase": "prepare-feed",
+        "action": "round_end",
+        "elapsedMs": 31.72
+      }
+    ],
+    "cleanup": {
+      "closed": 1,
+      "kept": 0,
+      "failed": 0
+    }
+  },
+  "final50Attempt": {
+    "driver": "production TabFerre stdio MCP",
+    "batchCalls": 0,
+    "notesClicked": 0,
+    "completed": 0,
+    "attemptWallMs": 93001.58,
+    "error": {
+      "phase": "observed-endpoint-decision",
+      "code": "SETUP_STOPPED",
+      "error": "No endpoint decision within 90s; stop before clicking"
+    },
+    "initialUnnamedAxLinks": 34,
+    "noteItemsAfterScroll": 28,
+    "observedAfterScroll": {
+      "apiResponses": [
+        {
+          "seq": 44,
+          "method": "POST",
+          "endpoint": "https://as.xiaohongshu.com/api/p/pj",
+          "status": 200,
+          "ready": true,
+          "resourceType": "XHR"
+        },
+        {
+          "seq": 48,
+          "method": "POST",
+          "endpoint": "https://as.xiaohongshu.com/api/sec/v1/scripting",
+          "status": 200,
+          "ready": true,
+          "resourceType": "XHR"
+        },
+        {
+          "seq": 47,
+          "method": "GET",
+          "endpoint": "https://pages.xiaohongshu.com/data/sem_sdk",
+          "status": 200,
+          "ready": true,
+          "resourceType": "XHR"
+        },
+        {
+          "seq": 49,
+          "method": "POST",
+          "endpoint": "https://as.xiaohongshu.com/api/sec/v1/sbtsource",
+          "status": 200,
+          "ready": true,
+          "resourceType": "XHR"
+        },
+        {
+          "seq": 64,
+          "method": "POST",
+          "endpoint": "https://as.xiaohongshu.com/api/sec/v1/scripting",
+          "status": 200,
+          "ready": true,
+          "resourceType": "XHR"
+        },
+        {
+          "seq": 149,
+          "method": "GET",
+          "endpoint": "https://pages.xiaohongshu.com/data/xhs_pc_nps",
+          "status": 200,
+          "ready": true,
+          "resourceType": "XHR"
+        },
+        {
+          "seq": 45,
+          "method": "POST",
+          "endpoint": "https://edith.xiaohongshu.com/api/redcaptcha/v2/getconfig",
+          "status": 200,
+          "ready": true,
+          "resourceType": "XHR"
+        },
+        {
+          "seq": 145,
+          "method": "GET",
+          "endpoint": "https://edith.xiaohongshu.com/api/sns/web/v1/system/config",
+          "status": 200,
+          "ready": true,
+          "resourceType": "XHR"
+        },
+        {
+          "seq": 144,
+          "method": "GET",
+          "endpoint": "https://edith.xiaohongshu.com/api/sns/web/v2/user/me",
+          "status": 200,
+          "ready": true,
+          "resourceType": "XHR"
+        },
+        {
+          "seq": 157,
+          "method": "GET",
+          "endpoint": "https://edith.xiaohongshu.com/api/im/web/users/following/all",
+          "status": 200,
+          "ready": false,
+          "resourceType": "XHR"
+        }
+      ],
+      "totalResponseRecords": 96,
+      "dropped": 0,
+      "initialApiEndpoints": []
+    },
+    "stopDecisionWrittenAfterObservationMs": 131279,
+    "cleanup": {
+      "closed": 1,
+      "kept": 0,
+      "failed": 0
+    },
+    "notes": "No batch was submitted; the 90s endpoint-decision gate expired. A one-shot observation does not establish that the site never issues homefeed or cannot load fifty cards."
+  },
+  "restoreTargetBuild": "0a5f86a3d5287e60",
+  "rollback": {
+    "restored": true,
+    "targetBuild": "0a5f86a3d5287e60",
+    "actualBuild": "0a5f86a3d5287e60",
+    "packageVersion": "0.2.0",
+    "activeSessions": 0,
+    "busySessions": 0,
+    "pending": 0,
+    "loadedExtensionVersion": "0.1.1",
+    "needsHumanReload": true
+  }
+}
