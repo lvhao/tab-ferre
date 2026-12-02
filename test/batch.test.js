@@ -115,6 +115,23 @@ test('for_each snapshots once, matches, skips and injects item refs', async () =
   assert.equal(calls.filter(entry => entry.action === 'snapshot').length, 1);
 });
 
+test('for_each can use the top frame for its single snapshot', async () => {
+  const calls = [];
+  const call = async (action, session, args) => {
+    calls.push({ action, args });
+    if (action === 'snapshot') return { nodes: [] };
+    return { ok: true };
+  };
+  await runSteps(call, 'session-1', [{
+    action: 'for_each',
+    args: { role: 'button', frames: 'top', steps: [{ action: 'read' }] }
+  }]);
+  assert.deepEqual(calls[0], { action: 'snapshot', args: { frames: 'top' } });
+  assert.throws(() => normalizeSteps([{
+    action: 'for_each', args: { role: 'button', frames: 'side', steps: [{ action: 'read' }] }
+  }]), /Invalid frames/);
+});
+
 test('for_each scopes the snapshot and keeps an explicit ref explicit', async () => {
   const calls = [];
   const call = async (action, session, args) => {

@@ -64,6 +64,28 @@ test('round groups title and share their Chrome tab group', async context => {
   ]);
 });
 
+test('handoff marks and expands the round group, and hand-back restores it', async context => {
+  const { tabs,host,browserTab } = await fixture(context);
+  const group = browserTab.groupId;
+  const current = async () => await host.chrome.tabGroups.get(group);
+  await tabs.execute('second','open',{ url:'https://fixture.test/second' });
+  assert.equal((await current()).collapsed, true);
+  await tabs.execute('first','handoff');
+  const warned = await current();
+  assert.equal(warned.collapsed, false);
+  assert.equal(warned.color, 'orange');
+  assert.match(warned.title, /✋ 需要人工/);
+  const texts = host.badge.filter(item => item.kind === 'text').map(item => item.text);
+  assert.ok(texts.includes('✋'));
+  await switchMode(tabs,host,browserTab,'first','human');
+  const restored = await current();
+  assert.equal(restored.collapsed, true);
+  assert.equal(restored.color, 'green');
+  assert.match(restored.title, /^✨/);
+  assert.doesNotMatch(restored.title, /需要人工/);
+  assert.equal(host.badge.filter(item => item.kind === 'text').at(-1).text, '');
+});
+
 test('adding tabs preserves the group collapse state', async context => {
   const { tabs,host } = await fixture(context);
   const opened = await tabs.execute('second','open',{ url:'https://fixture.test/second', group:'round-a', title:'轮次', window:1 });

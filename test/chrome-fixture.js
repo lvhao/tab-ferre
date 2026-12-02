@@ -17,7 +17,7 @@ function message(bus, msg, sender) {
 }
 export function chromeFixture({ origin = extensionOrigin } = {}) {
   const tabs = new Map(), captures = [], focus = [], attached = new Set();
-  const commands = [], inputs = [], emulation = [], pdfs = [], groups = [], groupState = new Map(), press = new Map();
+  const commands = [], inputs = [], emulation = [], pdfs = [], groups = [], groupState = new Map(), press = new Map(), badge = [];
   const runtime = { id: new URL(origin).hostname, onMessage: event(), getURL: path => `${origin}/${path}` };
   const local = {}, session = {};
   function storage(bag) {
@@ -38,6 +38,11 @@ export function chromeFixture({ origin = extensionOrigin } = {}) {
         groups.push({ id, ...options });
         groupState.set(id, { ...(groupState.get(id) || { id }), ...options });
       }
+    },
+    action: {
+      setBadgeText: async value => { badge.push({ kind:'text', ...value }); },
+      setBadgeBackgroundColor: async value => { badge.push({ kind:'color', ...value }); },
+      setTitle: async value => { badge.push({ kind:'title', ...value }); }
     }, alarms: { onAlarm: event(), create: async () => {} },
     permissions: { contains: async () => true, onRemoved: event() },
     tabs: { onRemoved: event(), onUpdated: event(),
@@ -164,7 +169,7 @@ export function chromeFixture({ origin = extensionOrigin } = {}) {
       } }
   };
   let next = 20, nextGroup = 14;
-  return { chrome, captures, focus, tabs, attached, commands, inputs, emulation, pdfs, groups,
+  return { chrome, captures, focus, tabs, attached, commands, inputs, emulation, pdfs, groups, badge,
     async close() {
       for (const tab of tabs.values()) tab.cdp?.resumeAction?.();
       for (const tab of tabs.values()) tab.dom?.window.close();

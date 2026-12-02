@@ -84,5 +84,16 @@
         "content": "$1"
       }
     }
+  },
+  "groupNeedsHuman": {
+    "message": "✋ 需要人工 · $NAME$",
+    "placeholders": {
+      "name": {
+        "content": "$1"
+      }
+    }
+  },
+  "groupNeedsHumanBadgeTitle": {
+    "message": "TabFerre 有标签需要你操作"
   }
 }

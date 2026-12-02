@@ -19,6 +19,15 @@ async function editTabs(work, attempts = 20) {
   }
 }
 const text = value => String(value ?? '').replace(/\s+/g, ' ').trim().slice(0, 2_000);
+const localized = (chrome, key, fallback, substitutions = []) => {
+  try { return chrome.i18n?.getMessage(key, substitutions) || fallback; } catch { return fallback; }
+};
+const groupName = title => String(title || '')
+  .replace(/^✋\s*(?:需要人工|Needs you)\s*·\s*/, '')
+  .replace(/^✨️?\s*/, '')
+  .trim();
+const groupWarning = (chrome, name) => localized(chrome, 'groupNeedsHuman', `✋ Needs you · ${name}`, [name]);
+const groupWarned = title => /^✋\s*(?:需要人工|Needs you)\s*·/.test(String(title || ''));
 export const elementActions = new Set(['click','tap','dblclick','type','hover','focus','check','uncheck','drag','scrollintoview','fill','select']);
 const commandTimeouts = { normal:10_000, heavy:18_000, wait:14_000, input:2_500 };
 const heavyCommands = new Set(['open','snapshot','screenshot','pdf']);
@@ -61,6 +70,7 @@ export class ManagedTabs {
   #connection;
   #timeouts;
   #sessions = new Map();
+  #groupState = new Map();
   #queues = new Map();
   #commands = new Map();
   #saving = Promise.resolve();
@@ -89,6 +99,7 @@ export class ManagedTabs {
       entry.mode = 'closed';
       this.#notify(entry);
       await this.#save(entry);
+      await this.#syncGroup(entry).catch(() => {});
     }));
     chrome.debugger.onDetach.addListener(({ tabId }) => {
       const entry = [...this.#sessions.values()].find(item => item.tab === tabId);
@@ -213,8 +224,10 @@ export class ManagedTabs {
         entry.settings = {};
         this.#sessions.set(entry.id, entry);
         await this.#message(entry, 'control', { mode: 'human', announce:false }).catch(() => {});
+        await this.#syncGroup(entry).catch(() => {});
       } catch {}
     }
+    await this.#updateBadge().catch(() => {});
   }
   #save(entry, cleanup = false) {
     const bindings = [...this.#sessions.values()].map(({ id, tab, origin, mode, group, groupKey, keepLive }) =>
@@ -250,6 +263,61 @@ export class ManagedTabs {
     entry.settings = {};
     this.#sessions.delete(entry.id);
   }
+  async #syncGroup(value) {
+    const groupId = typeof value === 'number' ? value : value?.group;
+    if (!Number.isInteger(groupId) || groupId < 0) { await this.#updateBadge(); return; }
+    await this.#serial(`group-state:${groupId}`, async () => {
+      const chrome = this.#chrome;
+      if (!chrome.tabGroups?.get || !chrome.tabGroups?.update) return;
+      const group = await chrome.tabGroups.get(groupId).catch(() => null);
+      if (!group) { this.#groupState.delete(groupId); return; }
+      const human = [...this.#sessions.values()].some(entry => entry.group === groupId && entry.mode === 'human');
+      const state = this.#groupState.get(groupId);
+      if (human) {
+        if (state) return;
+        const name = groupName(group.title) || 'TabFerre';
+        const warned = groupWarned(group.title);
+        this.#groupState.set(groupId, {
+          title: warned ? `✨️ ${name}` : (group.title || `✨️ ${name}`),
+          color: warned ? 'green' : (group.color || 'green'),
+          collapsed: warned ? true : group.collapsed === true
+        });
+        const marked = await editTabs(() => chrome.tabGroups.update(groupId, {
+          title: groupWarning(chrome, name), color: 'orange', collapsed: false
+        })).then(() => true, () => false);
+        if (!marked) this.#groupState.delete(groupId);
+        return;
+      }
+      if (!state) return;
+      const current = await chrome.tabGroups.get(groupId).catch(() => null);
+      if (!current) { this.#groupState.delete(groupId); return; }
+      const patch = {};
+      if (current.title === groupWarning(chrome, groupName(state.title) || 'TabFerre')) patch.title = state.title;
+      if (current.color === 'orange') patch.color = state.color;
+      if (state.collapsed && current.collapsed === false) patch.collapsed = true;
+      if (!Object.keys(patch).length) { this.#groupState.delete(groupId); return; }
+      const restored = await editTabs(() => chrome.tabGroups.update(groupId, patch)).then(() => true, () => false);
+      if (restored) this.#groupState.delete(groupId);
+    }).catch(() => {});
+    await this.#updateBadge().catch(() => {});
+  }
+
+  async #updateBadge() {
+    const chrome = this.#chrome;
+    if (!chrome.action?.setBadgeText) return;
+    await this.#serial('badge', async () => {
+      const count = [...this.#sessions.values()].filter(entry => entry.mode === 'human').length;
+      const title = count
+        ? localized(chrome, 'groupNeedsHumanBadgeTitle', 'A TabFerre tab needs you')
+        : localized(chrome, 'actionTitle', 'TabFerre settings');
+      await Promise.allSettled([
+        chrome.action.setBadgeBackgroundColor?.({ color: '#F59E0B' }),
+        chrome.action.setBadgeText?.({ text: count ? '✋' : '' }),
+        chrome.action.setTitle?.({ title })
+      ]);
+    }).catch(() => {});
+  }
+
   async #allowed(origin, chrome = this.#chrome) {
     const url = new URL(origin);
     if (!await chrome.permissions.contains({ origins: [`${url.protocol}//${url.hostname}/*`] })) {
@@ -422,6 +490,7 @@ export class ManagedTabs {
     }
     await this.#save(entry, true);
     this.#notify(entry);
+    await this.#syncGroup(entry).catch(() => {});
     return { mode: entry.mode };
   }
   async #open(id, args) {
@@ -469,6 +538,7 @@ export class ManagedTabs {
         this.#sessions.set(id, entry);
       });
       await this.#save(entry);
+      await this.#syncGroup(entry).catch(() => {});
       // A child opened from an existing page carries that page as its referrer and can inherit
       // keep-live. Both need the debugger before the first navigation, so navigate through CDP.
       let navigated = false;
@@ -764,11 +834,13 @@ export class ManagedTabs {
     if (action === 'ungroup') {
       // Ending a round removes its Chrome group without closing pages the human has taken over.
       const chrome = this.#browser(entry);
+      const group = entry.group;
       const tab = await chrome.tabs.get(entry.tab).catch(() => null);
       if (tab && tab.groupId >= 0) await editTabs(() => chrome.tabs.ungroup([entry.tab]));
       entry.group = -1;
       entry.groupKey = '';
       await this.#save(entry);
+      await this.#syncGroup(group).catch(() => {});
       return { mode: entry.mode, ungrouped: true };
     }
     if (entry.mode !== 'agent') throw new TabError(codes.HUMAN_CONTROL, 'Human has control');
@@ -777,6 +849,7 @@ export class ManagedTabs {
       await editTabs(() => chrome.tabs.remove(entry.tab));
       this.#forget(entry);
       await this.#save(entry);
+      await this.#syncGroup(entry).catch(() => {});
       return { mode: 'closed' };
     }
     await this.#scope(entry);

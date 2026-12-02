@@ -12,13 +12,13 @@ README 讲定位与快速开始；安装、修复、升级与卸载见 [INSTALL.
 | --- | --- |
 | 连接管理 | `setup --json`（安装或修复本地程序、skill 与客户端）、`update --json`（手动更新）、`uninstall --json [--keep-state]`（卸载本地集成，可选保留状态）、`install-guide [--zh-CN]`（Agent 安装说明）、`start`（启动 Chrome 并等待扩展连接）、`status`、`doctor`（只读自检并给出修复命令） |
 | 打开与轮次 | `open URL [NAME] [--new-round]`：`NAME` 是本轮名字，Chrome 分组标题为 `✨️ NAME`；连续 `open` 加入当前轮，`--new-round` 结束上一轮并新建分组；`round-end` 结束当前轮 |
-| 枚举与读取 | `list`、`inspect SESSION [--sections logs,ax,console,errors]`、`snapshot SESSION [--since ID]`、`read SESSION`、`get SESSION KIND ...`、`is SESSION STATE REF` |
+| 枚举与读取 | `list`、`inspect SESSION [--sections logs,ax,console,errors]`、`snapshot SESSION [--interactive] [--compact] [--depth N] [--selector CSS] [--frames all|top] [--since ID]`、`read SESSION`、`get SESSION KIND ...`、`is SESSION STATE REF` |
 | 定位与等待 | `find SESSION BY VALUE ACTION ...`、`wait SESSION time/text/url/load/ref VALUE`；`load networkidle` 等待网络静默 |
 | 批量执行 | `run SESSION FILE\|- [--snapshot]`：按顺序执行 JSON 步骤数组（最多 20 步，`[{"action":"fill","args":{...}}, ...]`），首个失败即停并返回已完成结果；`--snapshot` 在末尾追加一次快照；步骤支持 `for_each`，一次调用遍历一组列表项（见下节） |
 | 页面操作 | `click`、`tap`、`dblclick`、`fill`、`type`、`press`、`keyboard`、`hover`、`focus`、`check`、`uncheck`、`select`、`scroll`、`scrollintoview`、`drag`、`mouse`；`type` 默认按键串输入（英文逐键、中文整段上屏），`fill ... --humanize` 同样按键串输入，`--humanize=false` 回到最快的赋值方式；高危站点默认启用拟人输入；同源链接可用 `click ... --new-tab` 创建新的受管会话，子标签自动加入本轮分组、继承父标签的 `keep-live` 状态，并以父页面 URL 作为 referrer |
 | 导航与 frame | `navigate`、`back`、`forward`、`reload`、`frame`、`frame-main` |
 | 后台运行 | `keep-live SESSION on/off`：不聚焦 Chrome，为后台标签启用焦点/可见性模拟和 best-effort 前台调度 |
-| 截图与 PDF | `screenshot SESSION OUTPUT`（支持 `--full`、`--format jpeg/png`、`--quality`、`--annotated`）、`pdf SESSION OUTPUT`，均不覆盖已有文件 |
+| 截图与 PDF | `screenshot SESSION OUTPUT`（支持 `--full`、`--format jpeg/png`、`--quality`、`--annotated`）、`pdf SESSION OUTPUT`，均不覆盖已有文件。截图用于查看和留证，不用于常规验证：操作循环用 `snapshot`/`read`/`get`，只有用户要求看页面或目标是纯视觉内容时才截图 |
 | 模拟与诊断 | `set SESSION viewport/device/geo/offline/media/headers/credentials ...`、`console`、`errors`、`dialog` |
 | Agent 遇到登录、验证码或需确认的写入 | `handoff SESSION`；不拉起窗口，等待用户 |
 | 用户主动接管 | 在 Chrome 标签栏展开本轮的 `✨️` 分组并切到目标标签，点击页面边缘浮动入口中的「人工接管」 |
@@ -31,17 +31,17 @@ README 讲定位与快速开始；安装、修复、升级与卸载见 [INSTALL.
 示例：一次调用点开 10 个职位卡并读取详情——
 
 ```json
-[{"action":"for_each","args":{"selector":".job-list","role":"button","limit":10,
+[{"action":"for_each","args":{"selector":".job-list","frames":"top","role":"button","limit":10,
   "steps":[{"action":"click"},
            {"action":"wait","args":{"condition":"time","value":"400"}},
            {"action":"get","args":{"kind":"text","selector":".job-detail-box"}}]}}]
 ```
 
-结果里每个条目包含 `item`（ref/role/name）和内层步骤的 `results`；列表被快照上限截断时带 `snapshotTruncated`。批处理把「点击→读取」压到毫秒级，详情区异步加载时务必在内层加 `wait`（`time` 或 `load networkidle`），否则 `get` 可能读到上一条内容。条目 ref 失效（页面重渲染）时循环在该条停止，可重新取快照后用 `skip` 从下一段继续。
+结果里每个条目包含 `item`（ref/role/name）和内层步骤的 `results`；列表被快照上限截断时带 `snapshotTruncated`。批处理压缩的是 host 往返；高风险站点请在条目之间保留 300-800 毫秒等待并保持拟人输入开启。详情区异步加载时务必在内层加 `wait`（`time` 或 `load networkidle`），否则 `get` 可能读到上一条内容。条目 ref 失效（页面重渲染）时循环在该条停止，可重新取快照后用 `skip` 从下一段继续。
 
 ## 接管与页面交互
 
-普通浏览和自动操作均不调用窗口聚焦，也不会把标签切到前台；需要人工介入时，用户在 Chrome 标签栏展开本轮的 `✨️` 分组并切到该标签，再点页面边缘的「人工接管」。页面内没有接管入口（例如正在跳转或当前页面无法注入）时，先等页面完成加载或导航回原来源。接管发生在每个标签的操作边界：已执行的动作不会撤销，排队的动作在执行前检查控制权。接管期间不允许 Agent 操作；其他标签不暂停。
+普通浏览和自动操作均不调用窗口聚焦，也不会把标签切到前台。标签交给人工时，本轮分组会变成橙色，标题变为 `✋ 需要人工 · <轮次>`，分组自动展开，扩展图标出现 `✋` 角标；最后一个标签交还后恢复原分组状态。需要接管时切到该标签，再点页面边缘的「人工接管」（原本已展开的分组保持展开）。页面内没有接管入口（例如正在跳转或当前页面无法注入）时，先等页面完成加载或导航回原来源。接管发生在每个标签的操作边界：已执行的动作不会撤销，排队的动作在执行前检查控制权。接管期间不允许 Agent 操作；其他标签不暂停。
 
 页面自动跳到其他来源时，TabFerre 会断开该页的调试连接，操作返回 `ORIGIN_MISMATCH`，并提示原来源与当前来源。这类跳转不会被当作人工接管；回到原来源后重新获取快照即可继续，旧引用不可复用。若页面停留在新来源，需要为目标地址新开会话；登录、验证码等仍需交给人工。显式 `handoff` 或用户主动接管后，必须由用户点击「交还 Agent」才能继续，重复 `handoff` 可安全调用。已关闭和仍在打开的会话分别返回 `NO_SUCH_TAB` 和 `DOCUMENT_LOADING`。
 
@@ -49,7 +49,7 @@ README 讲定位与快速开始；安装、修复、升级与卸载见 [INSTALL.
 
 TabFerre 不自动录制页面画面。需要核对 Agent 做了什么时，用 `inspect SESSION --sections logs` 查看有界动作日志，或用 `inspect SESSION --sections ax` 查看最近一次显式快照的 AX 树；`screenshot` 仍可生成当前画面。
 
-页面识别通过扩展的 `chrome.debugger` 读取 Chrome 原生无障碍树，由浏览器计算角色、名称和控件状态。元素引用绑定文档、控制周期和浏览器节点；操作前重新校验节点语义。只有显式 `snapshot` 会发布新的可操作引用。页面脚本负责接管界面、输入隔离和文档身份。
+页面识别通过扩展的 `chrome.debugger` 读取 Chrome 原生无障碍树，由浏览器计算角色、名称和控件状态。元素引用绑定文档、控制周期和浏览器节点；操作前重新校验节点语义。只有显式 `snapshot` 会发布新的可操作引用。页面脚本负责接管界面、输入隔离和文档身份。 快照先读顶层 frame，再读子 frame；每个 frame 有 4 秒上限、整体 12 秒预算，慢或卡住的子 frame 会被跳过，对应 iframe 节点标记 `frameUnavailable`。广告/iframe 多的页面可用 `frames=top` 完全跳过子 frame。
 
 元素操作在专用隔离世界或 Chrome 原生输入协议中执行固定动作。点击先滚动到元素并检查遮挡；同站链接和表单即使指定新窗口，也会在当前会话标签中打开，点击后恢复临时修改的目标属性。`javascript:;` 和 `javascript:void(0)` 这类空操作链接可触发站点处理器，其他 JavaScript URL 仍拒绝执行。填写、追加、勾选和选择后核对状态；键盘、鼠标和拖拽使用受控的 CDP 输入命令。外站表单、文件选择、密码和验证码等仍交给人处理。所有页面脚本均由扩展固定提供，CLI 和 MCP 不开放任意 JavaScript 或 CDP 指令。
 

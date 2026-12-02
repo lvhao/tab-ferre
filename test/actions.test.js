@@ -36,6 +36,8 @@ test('validation rejects missing, unknown, malformed and out-of-range values', (
   assert.throws(() => validate(inputs.screenshot, { quality:0 }), /Invalid quality/);
   assert.throws(() => validate(inputs.keep_live, { enabled:'yes' }), /Invalid enabled/);
   assert.throws(() => validate(inputs.select, { ref:'r', values:['a', 2] }), /Invalid values/);
+  assert.deepEqual(validateAction('snapshot', { frames:'top' }), { frames:'top' });
+  assert.throws(() => validateAction('snapshot', { frames:'side' }), /Invalid frames/);
 });
 
 test('action constraints validate cross-field requirements', () => {

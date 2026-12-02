@@ -36,13 +36,34 @@ tab-ferre round-end
 Do not spend one turn per item. A `for_each` step inside `run` takes one snapshot, matches elements by `role`/`name` (`*` is a wildcard; a loose match is a case-insensitive substring) and runs its inner steps per match, injecting the item ref into any selector action that omits `ref`:
 
 ```json
-[{"action":"for_each","args":{"role":"button","name":"职位*","limit":10,
+[{"action":"for_each","args":{"selector":".job-list","frames":"top","role":"button","name":"职位*","limit":10,
   "steps":[{"action":"click"},
            {"action":"wait","args":{"condition":"time","value":"400"}},
            {"action":"get","args":{"kind":"text","selector":".job-detail-box"}}]}}]
 ```
 
 `selector` scopes the snapshot to a list container. `skip`/`limit` continue where a previous call stopped (max 20 items, 10 steps per item, 100 inner actions). Each inner action keeps the normal execution path, including humanized input on high-risk sites. If the detail pane loads asynchronously, keep a `wait` step (time or `load networkidle`) between click and read, otherwise `get` can return the previous item's content. If a ref goes stale mid-list, the loop stops at that item; take a fresh snapshot and continue with `skip`.
+
+## Screenshots and list work
+
+Do not screenshot as part of the normal action loop. `snapshot`, `read` and `get` are the observation path; screenshots are not used to compute clicks or fills.
+
+Use `screenshot` only when:
+
+- the user asks to see the page, or
+- the target is visual-only (canvas, map, chart, image) and the accessibility tree cannot represent it, or
+- you need one layout check on an unfamiliar page. Prefer `--annotated` once, then return to snapshot refs.
+
+For list work, especially on heavy or high-risk sites:
+
+- take one scoped snapshot (`--selector`, and `--frames top` when iframes are slow), then use `run` + `for_each` (`for_each` accepts `frames:"top"` for its single snapshot);
+- add a `wait` step for the detail pane (text change or 300-800 ms) and read it with `get text`; do not screenshot per item;
+- keep humanized input on high-risk sites; never pass `humanize=false` there, and do not parallelize actions;
+- if a ref goes stale, re-snapshot the list container and continue with `skip`;
+- if the target is inside a frame marked `frameUnavailable`, do not guess: use `frames=all`, take one screenshot, or hand off;
+- if a login, captcha or slider appears, `handoff`; do not screenshot it, retry it or try to solve it.
+
+Avoid screenshots on login, captcha, payment and personal pages: the image is page content, enters the model context and may contain sensitive data.
 
 ## Rules
 
@@ -62,6 +83,7 @@ Do not spend one turn per item. A `for_each` step inside `run` takes one snapsho
 | `HUMAN_CONTROL` | The user owns this tab; stop acting on it. |
 | `CHALLENGE` | Hand off; do not retry. |
 | `TAB_BUSY` | Another command is running; wait and retry. |
+| `COMMAND_TIMEOUT` | For `snapshot`, retry with `--compact`, `--selector` or `--frames top`; for an action, observe the tab before retrying. |
 | `OUTCOME_UNKNOWN` | Inspect the page before retrying; the action may have run. |
 | `EXTENSION_OFFLINE` | Open Chrome and reload TabFerre. |
 | `CHROME_OFFLINE` | Run `tab-ferre open URL` to start Chrome. |
