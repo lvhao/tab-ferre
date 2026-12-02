@@ -12,8 +12,8 @@ README 讲定位与快速开始；安装、修复、升级与卸载见 [INSTALL.
 | --- | --- |
 | 连接管理 | `setup --json`（安装或修复本地程序、skill 与客户端）、`update --json`（手动更新）、`uninstall --json [--keep-state]`（卸载本地集成，可选保留状态）、`install-guide [--zh-CN]`（Agent 安装说明）、`start`（启动 Chrome 并等待扩展连接）、`status`、`doctor`（只读自检并给出修复命令） |
 | 打开与轮次 | `open URL [NAME] [--new-round]`：`NAME` 是本轮名字，Chrome 分组标题为 `✨️ NAME`；连续 `open` 加入当前轮，`--new-round` 结束上一轮并新建分组；`round-end` 结束当前轮 |
-| 枚举与读取 | `list`、`inspect SESSION [--sections logs,ax,console,errors]`、`snapshot SESSION [--interactive] [--compact] [--depth N] [--selector CSS] [--frames all|top] [--since ID]`、`read SESSION`、`get SESSION KIND ...`、`is SESSION STATE REF` |
-| 定位与等待 | `find SESSION BY VALUE ACTION ...`、`wait SESSION time/text/url/load/ref VALUE`；`load networkidle` 等待网络静默 |
+| 枚举与读取 | `list`、`inspect SESSION [--sections logs,ax,console,errors]`、`snapshot SESSION [--interactive] [--compact] [--depth N] [--selector CSS] [--frames all|top] [--since ID]`、`read SESSION [--selector CSS] [--max-chars N]`、`get SESSION KIND ... [--max-chars N]`、`is SESSION STATE REF` |
+| 定位与等待 | `find SESSION BY VALUE ACTION ...`、`wait SESSION time/text/url/load/ref/selector/network VALUE`；selector 支持 `--min-chars`，network 支持 `--count`/`--since`；`load networkidle` 等待网络静默 |
 | 批量执行 | `run SESSION FILE\|- [--snapshot]`：按顺序执行 JSON 步骤数组（最多 20 步，`[{"action":"fill","args":{...}}, ...]`），首个失败即停并返回已完成结果；`--snapshot` 在末尾追加一次快照；步骤支持 `for_each`，一次调用遍历一组列表项（见下节） |
 | 页面操作 | `click`、`tap`、`dblclick`、`fill`、`type`、`press`、`keyboard`、`hover`、`focus`、`check`、`uncheck`、`select`、`scroll`、`scrollintoview`、`drag`、`mouse`；`type` 默认按键串输入（英文逐键、中文整段上屏），`fill ... --humanize` 同样按键串输入，`--humanize=false` 回到最快的赋值方式；高危站点默认启用拟人输入；同源链接可用 `click ... --new-tab` 创建新的受管会话，子标签自动加入本轮分组、继承父标签的 `keep-live` 状态，并以父页面 URL 作为 referrer |
 | 导航与 frame | `navigate`、`back`、`forward`、`reload`、`frame`、`frame-main` |
@@ -38,6 +38,42 @@ README 讲定位与快速开始；安装、修复、升级与卸载见 [INSTALL.
 ```
 
 结果里每个条目包含 `item`（ref/role/name）和内层步骤的 `results`；列表被快照上限截断时带 `snapshotTruncated`。批处理压缩的是 host 往返；高风险站点请在条目之间保留 300-800 毫秒等待并保持拟人输入开启。详情区异步加载时务必在内层加 `wait`（`time` 或 `load networkidle`），否则 `get` 可能读到上一条内容。条目 ref 失效（页面重渲染）时循环在该条停止，可重新取快照后用 `skip` 从下一段继续。
+
+## 单标签顺序采集（`batch`）
+
+`tab_ferre_batch` / `tab-ferre batch SESSION FILE|-` 在**扩展端**遍历最多 50 个快照 ref，每条运行同一个模板；不是每步再发一次 host/MCP 请求。先取列表的 scoped snapshot 并开启 `keep_live`，只操作已有标签、严格顺序、不创建子标签、不重试失败操作。此能力用于明确授权的有界采集，不是无限爬虫，也不绕过站点风控。
+
+```json
+{
+  "session":"SESSION",
+  "items":["REF_1","REF_2"],
+  "steps":[
+    {"action":"click"},
+    {"action":"wait","args":{"condition":"network","expect":[{"match":"/api/detail","count":1},{"match":"/api/comments","count":1}],"timeout":3000}},
+    {"action":"capture","args":{"match":["/api/detail","/api/comments"],"max":2}},
+    {"action":"get","args":{"kind":"text","selector":".detail","maxChars":1600}},
+    {"action":"back"}
+  ],
+  "options":{"jitterMs":[100,300],"pauseEvery":10,"pauseMs":[1500,2500]}
+}
+```
+
+CLI 的 JSON 文件不写 `session`。`items` 也接受 `{ "ref":"..." }`；每项支持 1–12 步：`click`、`wait`（`network`/`selector`/`time`）、`capture`、`get`、`read`、`back`。未写点击 ref 时使用当前 item 的 ref。适合详情/返回不替换列表节点的单文档页面；文档或节点失效就停，不猜测替代目标。
+
+- **trusted 快点**：batch 默认 `humanize:false`，经 CDP `Input.dispatchMouseEvent` 注入，Chrome 中 `isTrusted=true`，不允许 `element.click()` 回退；原生事件失败即停。`click.args.fast:false` 或 `options.fastClick:false` 可恢复拟人 CDP 输入，但仍禁止合成回退。普通 click 默认不变，显式 `humanize:false` 同样要求 CDP。约 0.2 秒是预算，不是固定等待。batch 拒绝要求打开其他 target 的链接。
+- **节奏/期限**：默认项间抖动 100–300ms，每 10 项暂停 1500–2500ms，最后一项后不暂停。默认墙钟预算 60000ms，`options.timeoutMs` 可设 1000–90000；只有 batch 扩大传输层超时，普通命令仍保留原 20 秒配置。
+- **自适应等待**：`wait network` 接受 URL 正则 `match`（或 `value`）+ `count`，或 `expect:[{match,count},...]`。每项开头记录请求游标，旧请求晚到的响应不会满足下一项。`wait selector` 用 `value` 指定 CSS，等待可见且达到可选 `minChars`；降级时应选加载期间会重置的就绪元素，不能把上一条残留文本当成新条目已加载。
+- **紧凑输出**：`get`/`read` 新增 `selector` + `maxChars`，batch 默认限制为 4000 字符；`capture` 返回当前项匹配到的响应（默认 4 条，最多 8 条）。返回的是页面自身响应的 JSON，不额外发 HTTP 请求；扩展不内置情绪模型，Agent 可根据正文/评论一次判断情绪。
+- **部分结果与耗时**：`successes`、`failures` 分开，失败条目保留已完成步骤；`completed` 表示完整采集数，`error.code`/`error.type` 标识中断原因。每项提供 click/wait/extract/back/jitter/pause 耗时，汇总含 p50/p90。
+- **熔断**：新 batch 每 100ms 运行只读 DOM 检查，等待和抖动期间也检查；HTTP 461 在 `Network.responseReceived` 到达时立即触发，不等 body。验证码、滑块、访问频繁返回 `CHALLENGE` 与 `HTTP_461`/`CAPTCHA`/`SLIDER`/`RATE_LIMIT` 类型，保留已采结果并复用已有人工 handoff，待处理输入被取消和隔离；只允许用户交还控制。原 snapshot/read 风控检测未改动。
+
+### 被动响应捕获（`network`）
+
+`tab_ferre_network` / `tab-ferre network SESSION start '/api/detail' '/api/comments' --max 100` 开始环形缓冲，`list` 读取、`stop` 停止。MCP 参数为 `op:"start"|"list"|"stop"`、`match:[正则,...]`、`max`（1–500）、`maxBodyChars`（1024–200000，默认 50000）。`body:false` 只记元数据，`includeBody:false` 只在输出时省略 body；`since` 用返回的游标增量读取，`limit` 限制条数。单独调用 `wait network` 默认从 capture start 计数，也可传 `since`。
+
+捕获只用 CDP Network 事件与 `Network.getResponseBody`，不注入页面 hook、不改 `window.fetch`/`XMLHttpRequest`、不拦截/直连/重放请求、不伪造签名、不导出 cookies、请求正文或 headers。可匹配该页面自然请求的跨源 API；响应可能含敏感信息，必须缩小匹配范围并当作不可信页面数据。环形缓冲另有 200 万 JSON 字符总上限，过大/非 JSON/不可读取的 body 会明确标记；断开调试器或重启后清空，不进 archive。batch 从 wait/capture 的正则自动启停临时缓冲，也可使用已开始的捕获；Network 域不可用就用 selector wait + 紧凑 get/read，不安装页面 hook 冒充。
+
+本地验收：`node scripts/benchmark-collection.js --count 50 --output RESULT.json` 自动启动 loopback fixture，通过已运行且更新过的 TabFerre 扩展发出**一次** batch MCP 调用；页面拒绝非 trusted 点击，每条恰好自行发起 2 个 XHR，确定性延迟 300–500ms。`--fallback` 验证 selector 降级；`--fail-at 4 --failure 461|captcha|slider|rate` 注入熔断。脚本不启动其他浏览器、不访问真实站；熔断后留下人工控制的 fixture 标签，由用户关闭。
 
 ## 接管与页面交互
 

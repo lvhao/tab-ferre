@@ -336,7 +336,7 @@ export function createWorkspace({ archive, bridge, policy, now = () => Date.now(
           });
           result.newTab = summary(child);
         }
-        if (['handoff', 'close'].includes(action) && result?.mode) session.mode = result.mode;
+        if (['handoff', 'close', 'batch'].includes(action) && result?.mode) session.mode = result.mode;
         if (action === 'snapshot') {
           const snapshotId = randomUUID();
           const full = { ...result, snapshotId };

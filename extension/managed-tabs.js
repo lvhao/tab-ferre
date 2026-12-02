@@ -3,6 +3,8 @@ import { codes, TabError, codeFor } from './errors.js';
 import { isHighRisk } from './policy.js';
 import { Command } from './command.js';
 import { NativeInput } from './input.js';
+import { PassiveNetwork } from './network.js';
+import { batchBudget, batchPatterns, collectBatch } from './batch.js';
 
 const sleep = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds));
 // While a human drags a tab, Chrome rejects tab-strip edits with "Tabs cannot be edited
@@ -33,6 +35,7 @@ const commandTimeouts = { normal:10_000, heavy:18_000, wait:14_000, input:2_500,
 const heavyCommands = new Set(['open','snapshot','screenshot','pdf']);
 const textCommands = new Set(['type','fill','keyboard']);
 const limitFor = (action, timeouts, args) => {
+  if (action === 'batch') return batchBudget(args) + 5000;
   // Per-key typing spends real time between characters; size the deadline to the text so
   // long inputs do not look like a wedged tab.
   if (textCommands.has(action) && typeof args?.text === 'string')
@@ -104,6 +107,8 @@ export class ManagedTabs {
     chrome.debugger.onDetach.addListener(({ tabId }) => {
       const entry = [...this.#sessions.values()].find(item => item.tab === tabId);
       if (!entry?.attached) return;
+      entry.batch?.abort(new TabError(codes.HUMAN_CONTROL, 'Human has control'));
+      entry.network?.stop();
       entry.attached = false;
       entry.page = undefined;
       entry.mode = 'human';
@@ -112,6 +117,7 @@ export class ManagedTabs {
     chrome.debugger.onEvent?.addListener(({ tabId }, method, params = {}) => {
       const entry = [...this.#sessions.values()].find(item => item.tab === tabId);
       if (!entry) return;
+      if (method.startsWith('Network.')) void entry.network?.event(method, params).catch(() => {});
       if (method === 'Page.javascriptDialogOpening') {
         entry.dialog = {
           type:text(params.type), message:text(params.message), defaultPrompt:text(params.defaultPrompt), url:text(params.url)
@@ -169,6 +175,7 @@ export class ManagedTabs {
   }
   async execute(id, action, args = {}) {
     await this.#ready;
+    if (action === 'handoff') this.#sessions.get(id)?.batch?.abort(new TabError(codes.HUMAN_CONTROL, 'Human has control'));
     return this.#execute(id, action, args, async () => {
       if (!this.#connection.connected()) throw new TabError(codes.DAEMON_OFFLINE, 'Host is offline');
       try { return await this.#run(id, action, args); }
@@ -214,6 +221,8 @@ export class ManagedTabs {
     if (sender.id !== this.#chrome.runtime.id || message.type !== 'switch' || !entry ||
         entry.tab !== sender.tab?.id || sender.frameId !== 0 || new URL(sender.url).origin !== entry.origin)
       throw new Error('Not a managed tab');
+    if (message.expected === 'agent' && entry.mode === 'agent')
+      entry.batch?.abort(new TabError(codes.HUMAN_CONTROL, 'Human has control'));
     return this.#execute(entry.id, 'switch', {}, () => {
       if (this.#sessions.get(entry.id) !== entry) throw new Error('Not a managed tab');
       if (entry.mode !== message.expected) throw new Error('Control changed; try again');
@@ -273,6 +282,8 @@ export class ManagedTabs {
   }
   #notify(entry) { this.#connection.notify({ type: 'event', session: entry.id, mode: entry.mode }); }
   #forget(entry) {
+    entry.batch?.abort(new TabError(codes.NO_SUCH_TAB, 'No such managed tab'));
+    entry.network?.stop();
     entry.page = undefined;
     entry.attached = false;
     entry.dialog = null;
@@ -374,6 +385,9 @@ export class ManagedTabs {
     return result;
   }
   async #detach(entry, strict = false) {
+    entry.network?.stop();
+    entry.network = undefined;
+    entry.networkEnabled = false;
     entry.page = undefined;
     entry.diagnostics = false;
     if (!entry.attached) return;
@@ -404,10 +418,11 @@ export class ManagedTabs {
         () => entry.attached ? undefined : this.#chrome.debugger.detach(target)
       );
       entry.attached = true;
-      await Promise.allSettled([
+      const enabled = await Promise.allSettled([
         chrome.debugger.sendCommand(target, 'Page.enable'),
         chrome.debugger.sendCommand(target, 'Network.enable')
       ]);
+      entry.networkEnabled = enabled[1].status === 'fulfilled';
       await this.#applyKeepLive(entry);
       await this.#applySettings(entry);
     }
@@ -604,7 +619,98 @@ export class ManagedTabs {
     await this.#send(entry, 'Page.navigateToHistoryEntry', { entryId:target.id });
     return { ok:true, url:target.url };
   }
-  async #wait(entry, identity, args) {
+  #passive(entry) {
+    entry.network ||= new PassiveNetwork((method, args) =>
+      this.#chrome.debugger.sendCommand({ tabId: entry.tab }, method, args), detail => {
+      if (!entry.batch) return;
+      const error = new TabError(codes.CHALLENGE, `Challenge detected (${detail.type}); hand off to the human instead of retrying`);
+      error.type = detail.type;
+      error.detail = detail;
+      entry.batch.abort(error);
+    });
+    return entry.network;
+  }
+  async #network(entry, args) {
+    await this.#page(entry);
+    if (!entry.networkEnabled) throw new TabError(codes.UNAVAILABLE, 'CDP Network domain unavailable; use wait selector with compact get/read instead');
+    const network = this.#passive(entry);
+    if (args.op === 'start') return network.start(args);
+    if (args.op === 'stop') return network.stop();
+    return network.list(args);
+  }
+  async #batch(entry, args) {
+    const controller = new AbortController();
+    const started = performance.now();
+    const timeout = batchBudget(args);
+    const deadlineError = new TabError(codes.COMMAND_TIMEOUT, 'Batch deadline reached; completed items are preserved');
+    deadlineError.type = 'BATCH_TIMEOUT';
+    const timer = setTimeout(() => controller.abort(deadlineError), timeout);
+    const network = this.#passive(entry), cursor = network.mark();
+    const ownsNetwork = !network.active;
+    const command = this.#commands.get(entry.id);
+    let monitor, stopped = false, result;
+    entry.batch = controller;
+    const check = async () => {
+      controller.signal.throwIfAborted();
+      if (!this.#connection.connected()) throw new TabError(codes.DAEMON_OFFLINE, 'Host is offline');
+      if (entry.mode !== 'agent') throw new TabError(codes.HUMAN_CONTROL, 'Human has control');
+      const identity = await this.#identity(entry);
+      await (await this.#page(entry)).probe(identity);
+    };
+    try {
+      await this.#page(entry);
+      const patterns = batchPatterns(args.steps, args.options);
+      if (ownsNetwork && patterns.length) {
+        if (!entry.networkEnabled) throw new TabError(codes.UNAVAILABLE, 'CDP Network domain unavailable; use wait selector and compact get/read');
+        network.start({ ...args.options?.network, match: patterns });
+      }
+      if (args.steps.some(step => step.action === 'capture') && !network.active)
+        throw new TabError(codes.INVALID_REQUEST, 'capture requires a URL match or an active network capture');
+      result = await command.scope(controller.signal, async () => {
+        monitor = (async () => {
+          while (!stopped && !controller.signal.aborted) {
+            try { await check(); }
+            catch (error) {
+              if (codeFor(error) !== codes.DOCUMENT_LOADING) { controller.abort(error); break; }
+            }
+            try { await this.#pause(entry, 100); } catch { break; }
+          }
+        })();
+        return collectBatch(args, {
+          network, signal: controller.signal, check,
+          pause: milliseconds => this.#pause(entry, milliseconds),
+          perform: async (action, input, { cursor: itemCursor }) => {
+            if (action === 'capture') return network.list({
+              ...input, since: itemCursor, limit: input.max || 4, includeBody: input.includeBody !== false
+            });
+            if (action === 'wait') return this.#wait(entry, await this.#identity(entry), input, { cursor: itemCursor, batch: true });
+            return this.#run(entry.id, action, action === 'click' ? { ...input, trustedOnly: true } : input);
+          }
+        });
+      });
+    } catch (error) {
+      result = {
+        ok: false, completed: 0, total: args.items?.length || 0, successes: [], failures: [], aborted: true,
+        error: { code: codeFor(error), error: error.message, ...(error.type && { type: error.type }) },
+        timing: { wallMs: performance.now() - started, phases: {} }
+      };
+    } finally {
+      stopped = true;
+      clearTimeout(timer);
+      controller.abort(new Error('Batch finished'));
+      await monitor;
+      entry.batch = undefined;
+      result.network = { available: Boolean(entry.networkEnabled), ...network.list({ since: cursor, includeBody: false }) };
+      if (ownsNetwork) { network.stop(); result.network.active = false; }
+    }
+    if (result.error?.code === codes.CHALLENGE) {
+      await this.#setMode(entry, 'human');
+      result.mode = entry.mode;
+    }
+    result.timing.wallMs = Math.round((performance.now() - started) * 100) / 100;
+    return result;
+  }
+  async #wait(entry, identity, args, context = {}) {
     const condition = args.condition;
     const timeout = Math.max(100, Math.min(Number(args.timeout) || 8_000, 20_000));
     const deadline = Date.now() + timeout;
@@ -622,7 +728,18 @@ export class ManagedTabs {
           await this.#pause(entry, elapsed);
           return { ok:true, condition, elapsed };
         }
-        if (condition === 'ref') {
+        if (condition === 'network') {
+          if (!entry.networkEnabled || !entry.network?.active)
+            throw new TabError(codes.INVALID_REQUEST, 'wait network requires an active network capture');
+          const expect = args.expect || [{ match: args.match || args.value, count: args.count || 1 }];
+          const result = entry.network.ready(expect, context.cursor ?? args.since ?? 0);
+          if (!context.batch) await page.probe(identity);
+          if (result.ok) return { ok: true, condition, ...result, cursor: entry.network.mark() };
+        } else if (condition === 'selector') {
+          const result = await page.probe(identity, { selector: args.value });
+          if (result.visible && result.textLength >= (args.minChars || 0))
+            return { ok: true, condition, selector: args.value, textLength: result.textLength };
+        } else if (condition === 'ref') {
           const state = args.state || 'visible';
           const result = await page.is(identity, { state, ref:args.value });
           if (result?.value === true) return { ok:true, condition, state, ref:args.value };
@@ -650,7 +767,8 @@ export class ManagedTabs {
         if (codeFor(error) !== codes.DOCUMENT_LOADING) throw error;
         lastError = error;
       }
-      await this.#pause(entry, Math.min(250, Math.max(1, deadline - Date.now())));
+      const interval = ['selector', 'network'].includes(condition) ? 40 : 250;
+      await this.#pause(entry, Math.min(interval, Math.max(1, deadline - Date.now())));
     }
     throw new TabError(codes.WAIT_TIMEOUT, `Wait for ${condition} timed out${lastError ? `: ${lastError.message}` : ''}`);
   }
@@ -877,6 +995,8 @@ export class ManagedTabs {
       return { mode: 'closed' };
     }
     await this.#scope(entry);
+    if (action === 'batch') return this.#batch(entry, args);
+    if (action === 'network') return this.#network(entry, args);
     if (['back','forward','reload'].includes(action)) return this.#navigate(entry, action);
     if (action === 'keep_live') {
       entry.keepLive = Boolean(args.enabled);
@@ -900,7 +1020,7 @@ export class ManagedTabs {
     }
     const identity = await this.#identity(entry);
     if (action === 'wait') return this.#wait(entry, identity, args);
-    if (action === 'read') return (await this.#page(entry)).read(identity);
+    if (action === 'read') return (await this.#page(entry)).read(identity, args);
     if (action === 'get') return (await this.#page(entry)).get(identity, args);
     if (action === 'is') return (await this.#page(entry)).is(identity, args);
     if (action === 'find') return this.#withInput(entry, () => this.#find(entry, identity, args));

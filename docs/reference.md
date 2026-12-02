@@ -12,8 +12,8 @@ Below, `tab-ferre` means the installed CLI. In a source checkout use `node bin/t
 | --- | --- |
 | Connection management | `setup --json` (install or repair the local program, skill and clients), `update --json` (manual update), `uninstall --json [--keep-state]` (remove local integration, optionally keep state), `install-guide [--zh-CN]` (agent installation instructions), `start` (launch Chrome and wait for the extension), `status`, `doctor` (read-only self-check with repair commands) |
 | Open and rounds | `open URL [NAME] [--new-round]`: `NAME` is the round name; the Chrome group title is `✨️ NAME`. Repeated `open` joins the current round; `--new-round` ends the previous round and starts a group; `round-end` ends the current round |
-| Enumerate and read | `list`, `inspect SESSION [--sections logs,ax,console,errors]`, `snapshot SESSION [--interactive] [--compact] [--depth N] [--selector CSS] [--frames all|top] [--since ID]`, `read SESSION`, `get SESSION KIND ...`, `is SESSION STATE REF` |
-| Locate and wait | `find SESSION BY VALUE ACTION ...`, `wait SESSION time/text/url/load/ref VALUE`; `load networkidle` waits for network quiet |
+| Enumerate and read | `list`, `inspect SESSION [--sections logs,ax,console,errors]`, `snapshot SESSION [--interactive] [--compact] [--depth N] [--selector CSS] [--frames all|top] [--since ID]`, `read SESSION [--selector CSS] [--max-chars N]`, `get SESSION KIND ... [--max-chars N]`, `is SESSION STATE REF` |
+| Locate and wait | `find SESSION BY VALUE ACTION ...`, `wait SESSION time/text/url/load/ref/selector/network VALUE`; selector supports `--min-chars`, network supports `--count`/`--since`; `load networkidle` waits for network quiet |
 | Batch execution | `run SESSION FILE\|- [--snapshot]`: run a JSON step array in order (max 20 steps, `[{"action":"fill","args":{...}}, ...]`), stop at the first failure and return completed results. `--snapshot` appends a snapshot at the end. Steps support `for_each` to process a list in one call (see below) |
 | Page actions | `click`, `tap`, `dblclick`, `fill`, `type`, `press`, `keyboard`, `hover`, `focus`, `check`, `uncheck`, `select`, `scroll`, `scrollintoview`, `drag`, `mouse`. `type` sends a key sequence by default (English key by key, Chinese as a segment); `fill ... --humanize` also uses key input, while `--humanize=false` returns to the fastest assignment. High-risk sites enable human-like input by default. For same-origin links, `click ... --new-tab` creates a new managed session; the child tab joins the current group, inherits the parent's `keep-live` state, and uses the parent URL as referrer |
 | Navigation and frames | `navigate`, `back`, `forward`, `reload`, `frame`, `frame-main` |
@@ -38,6 +38,42 @@ Example: open 10 job cards and read their details in one call—
 ```
 
 Each result item contains `item` (ref/role/name) and the inner `results`; if the list was cut off by the snapshot limit, `snapshotTruncated` is set. Batching compresses the host round trips, but on high-risk sites keep a 300-800 ms wait between items and leave humanized input enabled. When the detail pane loads asynchronously, keep a `wait` (`time` or `load networkidle`) inside the inner steps; otherwise `get` may read the previous item. If an item ref goes stale (page re-render), the loop stops at that item; take a fresh snapshot and continue with `skip`.
+
+## Sequential collection (`batch`)
+
+`tab_ferre_batch` / `tab-ferre batch SESSION FILE|-` executes a bounded item template **inside the extension**, not as one host/MCP round trip per step. It uses one existing tab, processes at most 50 refs strictly in order, never opens child tabs, and stops at the first error. Take a scoped snapshot first and keep the tab live. This is an explicit, authorized collection operation, not an unbounded crawler or a way to bypass site controls.
+
+```json
+{
+  "session": "SESSION",
+  "items": ["REF_1", "REF_2"],
+  "steps": [
+    {"action":"click"},
+    {"action":"wait","args":{"condition":"network","expect":[{"match":"/api/detail","count":1},{"match":"/api/comments","count":1}],"timeout":3000}},
+    {"action":"capture","args":{"match":["/api/detail","/api/comments"],"max":2}},
+    {"action":"get","args":{"kind":"text","selector":".detail","maxChars":1600}},
+    {"action":"back"}
+  ],
+  "options":{"jitterMs":[100,300],"pauseEvery":10,"pauseMs":[1500,2500]}
+}
+```
+
+The JSON file for the CLI omits `session`. `items` accepts strings or `{ "ref": "..." }`. A template has 1–12 steps: `click` (omitted ref uses the item; `fast:false` opts into humanized CDP input), `wait` (`network`, `selector` or `time`), `capture`, `get`, `read`, and `back`. There are no nested loops, arbitrary scripts, API requests, new tabs or automatic retries. Refs must remain valid across the site's same-document detail/back flow; a replaced node or document aborts rather than silently acting on another item.
+
+- **Fast input:** batch clicks default to `humanize:false`, using CDP `Input.dispatchMouseEvent` (`isTrusted=true` in Chrome); no `element.click()` fallback is allowed, even with `fast:false`. A failed native event stops the batch. Ordinary clicks retain their existing defaults; explicitly passing `humanize:false` also requires native input. About 0.2s is a budget, not a fixed sleep. Links requiring another target are rejected by batch.
+- **Pacing and deadline:** defaults are 100–300ms jitter between items, a 1500–2500ms pause after every 10 items, and a 60000ms wall-clock budget. `options.fastClick:false` keeps humanized input; `timeoutMs` can be 1000–90000. Only batch gets a longer transport deadline; ordinary commands keep the configured 20s limit. No pause is added after the last item.
+- **Adaptive waits:** `network` accepts one URL regex in `match` (or `value`) plus `count`, or `expect:[{match,count}, ...]`; every expectation must be satisfied by completed responses whose requests started after this item's checkpoint. An old response finishing late cannot satisfy the next item. `selector` uses `value` as CSS and waits until it is rendered, optionally with `minChars`. For selector fallback, choose a readiness element that resets while the current detail loads, not text left over from the previous item.
+- **Compact data:** `get` and `read` accept `selector` and `maxChars`; batch defaults text limits to 4000. `capture` returns this item's matched response records (default 4, maximum 8). Network bodies are parsed JSON, not an additional HTTP call; no sentiment model is run inside the extension. The connected agent can judge sentiment from the returned text/comments.
+- **Results:** `successes` and `failures` are separate arrays; a failure includes the partial steps of the current item. `completed` counts fully collected items, `error.code`/`error.type` identify the stop reason, and `timing` includes per-item click/wait/extract/back/jitter/pause times and p50/p90 distributions. Batch never retries a failed click or navigates speculatively to recover.
+- **Circuit breaker:** a read-only DOM probe runs at 100ms intervals, including during waits and pauses; HTTP 461 stops on `Network.responseReceived`, before body decoding. CAPTCHA, slider or frequent-access messages return `CHALLENGE` with a type (`HTTP_461`, `CAPTCHA`, `SLIDER`, `RATE_LIMIT`) and reuse the existing human handoff. Completed data is preserved, pending work is cancelled/fenced, and only the person can resume. The old snapshot/read challenge detection is unchanged.
+
+### Passive response capture (`network`)
+
+`tab_ferre_network` / `tab-ferre network SESSION start '/api/detail' '/api/comments' --max 100` starts a volatile ring; `list` reads it and `stop` stops observation. MCP uses `op:"start"|"list"|"stop"`, `match:[regex,...]`, `max` (1–500), and `maxBodyChars` (1024–200000, default 50000). `body:false` records metadata without fetching response bodies; `includeBody:false` omits bodies on listing. Lists support `since` (a returned cursor) and `limit`. Standalone `wait network` counts from capture start unless `since` is supplied.
+
+Only CDP Network events and `Network.getResponseBody` are used. There is no page injection for capture, no `window.fetch`/`XMLHttpRequest` hook, request interception, endpoint discovery, replay, signatures, cookies, request payloads or header export. URL matches may include a page's cross-origin API responses. Bodies can themselves contain sensitive content; select narrowly and treat them as untrusted page data. The ring is additionally capped at 2 million stored JSON characters; large/non-JSON/unavailable bodies are marked, not silently fabricated. Buffers disappear on detach/restart and are not archived. Batch starts/stops temporary capture automatically from its wait/capture regexes, or uses an already-active capture. If CDP Network is unavailable, use `wait selector` plus compact `get`/`read`; no page-hook substitute is installed.
+
+For local acceptance, `node scripts/benchmark-collection.js --count 50 --output RESULT.json` starts a loopback-only fixture and makes **one** batch MCP call through an already-running, updated TabFerre extension. The fixture rejects untrusted clicks and issues exactly two XHRs per note with deterministic 300–500ms delays. `--fallback` tests selector waits, and `--fail-at 4 --failure 461|captcha|slider|rate` injects a challenge. This script never launches a separate browser or visits a real site; failure cases leave a human-controlled fixture tab for the person to close.
 
 ## Takeover and page interaction
 

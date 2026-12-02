@@ -56,3 +56,26 @@ test('action constraints validate cross-field requirements', () => {
     condition:'ref', value:'r', state:'visible'
   }), { condition:'ref', value:'r', state:'visible' });
 });
+
+test('bounded batch, adaptive waits and compact extraction validate before the first click', () => {
+  const request = { items: ['r1', { ref: 'r2' }], steps: [
+    { action: 'click' },
+    { action: 'wait', args: { condition: 'network', expect: [{ match: '/detail/' }, { match: '/comments/', count: 1 }] } },
+    { action: 'capture', args: { match: ['/detail/', '/comments/'] } },
+    { action: 'get', args: { kind: 'text', selector: '.detail', maxChars: 1200 } },
+    { action: 'back' }
+  ], options: { jitterMs: [100, 300], pauseEvery: 10, pauseMs: [1500, 2500] } };
+  assert.deepEqual(validateAction('batch', request), request);
+  assert.deepEqual(validateSchema(schema(inputs.batch), request), request);
+  assert.throws(() => validateAction('batch', { ...request, items: Array(51).fill('r') }), /Invalid items/);
+  assert.throws(() => validateAction('batch', { ...request, steps: [{ action: 'batch' }] }), /Invalid steps/);
+  assert.throws(() => validateAction('batch', { ...request, steps: [{ action: 'click', args: { new_tab: true } }] }), /Unexpected/);
+  assert.throws(() => validateAction('batch', { ...request, steps: [{ action: 'click', args: { modifiers: 'Control' } }] }), /Unexpected/);
+  assert.throws(() => validateAction('batch', { ...request, options: { jitterMs: [300, 100] } }), /min <= max/);
+  assert.throws(() => validateAction('batch', { ...request, steps: [{ action: 'wait', args: { condition: 'network', match: '[' } }] }), /regular expression/);
+  assert.throws(() => validateAction('network', { op: 'start' }), /requires match/);
+  assert.throws(() => validateAction('wait', { condition: 'network' }), /requires match or expect/);
+  assert.throws(() => validateAction('get', { kind: 'text', selector: 'main', maxChars: 0 }), /Invalid maxChars/);
+  assert.deepEqual(validateAction('read', { selector: '.detail', maxChars: 100 }), { selector: '.detail', maxChars: 100 });
+  assert.deepEqual(validateAction('wait', { condition: 'selector', value: '.detail', minChars: 10 }), { condition: 'selector', value: '.detail', minChars: 10 });
+});

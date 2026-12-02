@@ -1,6 +1,11 @@
 import { randomUUID } from 'node:crypto';
 import { codes, fail, statusFor } from './errors.js';
 import { protocolVersion } from './config.js';
+import { batchBudget } from '../extension/batch.js';
+
+// Only the explicitly bounded batch envelope gets a longer transport deadline. Ordinary
+// commands retain their configured limits; the extension owns the batch's partial timeout.
+export const bridgeTimeout = (action, args, normal) => action === 'batch' ? batchBudget(args) + 10000 : normal;
 
 // Bridges the workspace to the extension over Chrome's native messaging channel. `ws` is the
 // connected port (null while the extension is offline); `info` and `error` describe its state.
@@ -60,7 +65,7 @@ export class NativeBridge {
       const timer = setTimeout(() => {
         this.pending.delete(id);
         reject(fail('Native channel timed out; outcome unknown, inspect the tab before retrying', 504, codes.OUTCOME_UNKNOWN));
-      }, this.timeoutMs);
+      }, bridgeTimeout(action, args, this.timeoutMs));
       timer.unref?.();
       this.pending.set(id, { resolve, reject, timer });
       this.send({ type: 'command', id, session, action, args });

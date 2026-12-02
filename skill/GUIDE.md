@@ -44,6 +44,10 @@ Do not spend one turn per item. A `for_each` step inside `run` takes one snapsho
 
 `selector` scopes the snapshot to a list container. `skip`/`limit` continue where a previous call stopped (max 20 items, 10 steps per item, 100 inner actions). Each inner action keeps the normal execution path, including humanized input on high-risk sites. If the detail pane loads asynchronously, keep a `wait` step (time or `load networkidle`) between click and read, otherwise `get` can return the previous item's content. If a ref goes stale mid-list, the loop stops at that item; take a fresh snapshot and continue with `skip`.
 
+## Authorized sequential collection
+
+When the user explicitly authorizes bounded collection of detail pages, use `tab_ferre_batch` (CLI: `batch SESSION FILE|-`) rather than one call per item. Read the **Sequential collection** section of [the reference](../docs/reference.md) for the template, Network capture and result contract. It runs up to 50 snapshot refs inside the extension, sequentially in one tab, with trusted CDP clicks, adaptive network/selector waits, compact extraction and partial results. Batch defaults to fast input and bounded jitter; set `options.fastClick:false` when the site needs humanized input. Every batch click is native-only, and a challenge stops collection and hands control to the person; inspect `error.code`, `error.type` and `completed` instead of retrying. Ordinary browsing and `run/for_each` retain the pacing guidance below.
+
 ## Screenshots and list work
 
 Do not screenshot as part of the normal action loop. `snapshot`, `read` and `get` are the observation path; screenshots are not used to compute clicks or fills.

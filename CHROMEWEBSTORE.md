@@ -13,7 +13,7 @@
 
 TabFerre lets your AI agent read and interact with websites in separate background tabs in your everyday Chrome browser.
 
-Keep related research in named tab groups. Let your agent read pages, follow links, fill supported fields and take screenshots. Detected verification challenges stop the agent and start a handoff to you; incomplete handoffs are reported clearly. Take over any managed tab to handle sign-in or verification, then return control to your agent. Existing personal tabs remain outside the agent's managed workspace.
+Keep related research in named tab groups. Let your agent read pages, follow links, fill supported fields and take screenshots. Collect an explicitly selected set of detail pages sequentially in one tab, with compact results. Detected verification challenges stop the agent and start a handoff to you; incomplete handoffs are reported clearly. Take over any managed tab to handle sign-in or verification, then return control to your agent. Existing personal tabs remain outside the agent's managed workspace.
 
 Ask your agent to follow the TabFerre installation instructions. It installs the local companion and connects supported clients. Add this extension to Chrome, confirm its permissions, and let the agent finish verifying the connection. The local companion currently supports macOS and Linux; Windows is not supported yet.
 
@@ -38,7 +38,7 @@ TabFerre has no built-in AI model. Requested page content and screenshots are re
 
 | Permission | Reason |
 | --- | --- |
-| `debugger` | Read the browser's accessibility information, deliver input, take screenshots and generate PDFs in tabs created for the agent. No general debugging interface is exposed to the client. |
+| `debugger` | Read accessibility information, deliver trusted input, take screenshots, generate PDFs and optionally observe selected responses already requested by the page in agent-created tabs. This supports compact sequential collection without creating or replaying site requests; no general debugging interface is exposed. |
 | `scripting` | Add the manual takeover controls and execute fixed interactions in managed tabs. |
 | `storage` | Remember managed tab bindings and user control state across extension worker restarts. |
 | `tabGroups` | Group each user request's managed tabs and remove those groups when the request finishes. |
@@ -51,7 +51,12 @@ TabFerre has no built-in AI model. Requested page content and screenshots are re
 ## Privacy and data use
 
 The extension processes website content, URLs, titles, accessibility information,
-screenshots and requested interactions. These go through the local companion to
+screenshots, requested interactions and optionally selected JSON responses already
+requested by a managed page. Response observation is opt-in (or scoped to an explicitly
+requested collection batch), bounded in memory and discarded on detach/restart;
+response bodies are not written to action archives. Request bodies, authentication
+headers and cookies are not exported. Selected response bodies can still contain
+personal or sensitive website content. These go through the local companion to
 the user-selected agent client. The agent provider may receive this content.
 Do not declare that page information can never leave the device.
 
@@ -100,6 +105,7 @@ including retention, deletion, the connected client's role and publisher contact
 
 | Version | Date | Changes | Status |
 | --- | --- | --- | --- |
+| Unreleased | 2026-12-02 | Bounded one-tab sequential collection, compact reads, passive selected-response observation and challenge circuit breaker; no new permissions | Development |
 | Unreleased | 2026-12-02 | Stop agent actions on detected verification challenges, start human handoff and report incomplete handoffs clearly | Draft |
 | 0.1.1 | 2026-12-01 | Bilingual documentation and extension UI, uninstall command, package-content hygiene, dependency fix and explicit Windows-unsupported messaging | Draft |
 | 0.1.0 | 2026-11-30 | Agent-driven installation, store-ID support, local automatic updates and protocol compatibility | Draft |

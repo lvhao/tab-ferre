@@ -24,10 +24,10 @@ A lightweight MCP plugin that ferries agent commands to concurrent browser tabs.
   tab-ferre guide | install-guide [--zh-CN] | extension-path | version
   tab-ferre open URL [NAME] [--new-round] | list | inspect SESSION [--sections LIST]
   tab-ferre snapshot SESSION [--interactive] [--compact] [--depth N] [--selector CSS] [--frames all|top] [--since ID]
-  tab-ferre read SESSION | get SESSION KIND [REF|SELECTOR] [--attr NAME]
+  tab-ferre read SESSION [--selector CSS] [--max-chars N] | get SESSION KIND [REF] [--selector CSS] [--attr NAME] [--max-chars N]
   tab-ferre is SESSION visible|enabled|checked REF
   tab-ferre find SESSION BY VALUE ACTION [TEXT] [--exact] [--name NAME]
-  tab-ferre wait SESSION time|text|url|load|ref [VALUE] [--state STATE] [--timeout MS]
+  tab-ferre wait SESSION time|text|url|load|ref|selector|network [VALUE] [--state STATE] [--timeout MS] [--min-chars N] [--count N] [--since N]
   tab-ferre click SESSION REF [--button left|right|middle] [--modifiers LIST] [--new-tab] [--humanize=false]
   tab-ferre tap|dblclick SESSION REF | type SESSION REF TEXT [--humanize[=false]] | fill SESSION REF TEXT [--humanize]
   tab-ferre press SESSION KEY | keyboard SESSION type|inserttext TEXT [--humanize=false]
@@ -44,6 +44,9 @@ A lightweight MCP plugin that ferries agent commands to concurrent browser tabs.
   tab-ferre set SESSION viewport|device|geo|offline|media|headers|credentials ARGS...
   tab-ferre handoff SESSION | close [SESSION] | round-end
   tab-ferre run SESSION FILE|- [--snapshot]
+  tab-ferre batch SESSION FILE|-  (JSON object: items, steps, options)
+  tab-ferre network SESSION start MATCH... [--max N] [--max-body-chars N] [--body=false]
+  tab-ferre network SESSION list|stop [--since N] [--limit N] [--include-body=false]
   tab-ferre skill list | skill run NAME@VERSION SESSION
   tab-ferre mcp
 
@@ -185,6 +188,27 @@ async function main() {
     try { steps = JSON.parse(text); } catch { throw new Error('Steps must be a JSON array'); }
     return runSteps(call, session, steps, { snapshot: Boolean(values.snapshot) });
   }
+  if (command === 'batch') {
+    if (args.length !== 2) throw new Error('Expected SESSION FILE|-');
+    const text = args[1] === '-' ? await stdin() : readFileSync(args[1], 'utf8');
+    let request;
+    try { request = JSON.parse(text); } catch { throw new Error('Batch must be a JSON object'); }
+    return action(call, command, args[0], request);
+  }
+  if (command === 'network') {
+    const { positional, values } = options(args, ['body', 'include-body']);
+    required(positional, 2);
+    const [session, op, ...match] = positional;
+    return action(call, command, session, {
+      op, ...(match.length ? { match } : {}),
+      ...(values.max !== undefined ? { max: integer(values.max, 'max') } : {}),
+      ...(values['max-body-chars'] !== undefined ? { maxBodyChars: integer(values['max-body-chars'], 'max-body-chars') } : {}),
+      ...(values.body !== undefined ? { body: values.body } : {}),
+      ...(values['include-body'] !== undefined ? { includeBody: values['include-body'] } : {}),
+      ...(values.since !== undefined ? { since: integer(values.since, 'since') } : {}),
+      ...(values.limit !== undefined ? { limit: integer(values.limit, 'limit') } : {})
+    });
+  }
   if (command === 'close' && args.length === 0) return call('release');
   if (command === 'round-end') return call('round_end');
   if (command === 'skill' && args[0] === 'list') return (await import('../src/skills.js')).listSkills();
@@ -215,9 +239,12 @@ async function main() {
     });
   }
   if (command === 'read') {
-    required(args, 1);
-    if (args.length !== 1) throw new Error('Expected SESSION');
-    return action(call, command, args[0]);
+    const { positional, values } = options(args);
+    if (positional.length !== 1) throw new Error('Expected SESSION');
+    return action(call, command, positional[0], {
+      ...(values.selector !== undefined ? { selector: values.selector } : {}),
+      ...(values['max-chars'] !== undefined ? { maxChars: integer(values['max-chars'], 'max-chars') } : {})
+    });
   }
   if (command === 'get') {
     const { positional, values } = options(args);
@@ -226,7 +253,8 @@ async function main() {
     const parsed = {
       kind,
       ...(values.attr || attribute ? { attribute: values.attr || attribute } : {}),
-      ...(values.selector !== undefined ? { selector: values.selector } : {})
+      ...(values.selector !== undefined ? { selector: values.selector } : {}),
+      ...(values['max-chars'] !== undefined ? { maxChars: integer(values['max-chars'], 'max-chars') } : {})
     };
     if (kind === 'count' && operand !== undefined) parsed.selector = operand;
     else if (!['title', 'url'].includes(kind) && operand !== undefined && !parsed.selector) parsed.ref = operand;
@@ -256,7 +284,10 @@ async function main() {
       condition,
       ...(value !== undefined ? { value } : {}),
       ...(values.state !== undefined ? { state: values.state } : {}),
-      ...(values.timeout !== undefined ? { timeout: integer(values.timeout, 'timeout') } : {})
+      ...(values.timeout !== undefined ? { timeout: integer(values.timeout, 'timeout') } : {}),
+      ...(values['min-chars'] !== undefined ? { minChars: integer(values['min-chars'], 'min-chars') } : {}),
+      ...(values.count !== undefined ? { count: integer(values.count, 'count') } : {}),
+      ...(values.since !== undefined ? { since: integer(values.since, 'since') } : {})
     });
   }
   if (command === 'click') {

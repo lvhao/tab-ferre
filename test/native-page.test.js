@@ -511,6 +511,48 @@ test('a stalled pointer dispatch falls back to the DOM click instead of wedging 
   assert.equal(clicks,1);
 });
 
+test('fast clicks and every batch click require CDP input, with no synthetic fallback', async context => {
+  const f = fixture(context);
+  const button = find(await f.page.snapshot(f.identity()), 'button');
+  let synthetic = 0;
+  f.win.document.querySelector('button').onclick = () => synthetic++;
+  for (const args of [{ humanize: false }, { humanize: true, trustedOnly: true }]) {
+    await assert.rejects(f.page.act(f.identity(), 'click', { ref: button.ref, ...args }), /no synthetic click/);
+  }
+  assert.equal(synthetic, 0);
+  f.cdp.nativeInput = true;
+  assert.equal((await f.page.act(f.identity(), 'click', { ref: button.ref, humanize: false })).native, true);
+  assert.equal(synthetic, 0);
+});
+
+test('selector probes wait for rendered content and compact reads/gets honor maxChars', async context => {
+  const f = fixture(context, '<section class="detail" hidden>Long first paragraph goes here</section><p>Do not export the rest of this page</p>');
+  const identity = f.identity();
+  assert.equal((await f.page.probe(identity, { selector: '.detail' })).visible, false);
+  f.win.document.querySelector('.detail').hidden = false;
+  const probe = await f.page.probe(identity, { selector: '.detail' });
+  assert.equal(probe.visible, true);
+  assert.equal(probe.textLength, 30);
+  const read = await f.page.read(identity, { selector: '.detail', maxChars: 10 });
+  assert.equal(read.text, 'Long first');
+  assert.equal(read.truncated, true);
+  assert.doesNotMatch(JSON.stringify(read), /Do not export/);
+  assert.equal((await f.page.get(identity, { kind: 'text', selector: '.detail', maxChars: 7 })).value, 'Long fi');
+  assert.equal((await f.page.read(identity, { maxChars: 5 })).text.length, 5);
+});
+
+test('scoped reads retain URL credential redaction', async context => {
+  const f = fixture(context, '<section class="detail">Safe text</section>', 'https://fixture-user:fixture-only@fixture.test');
+  const result = await f.page.read(f.identity(), { selector: '.detail', maxChars: 20 });
+  assert.equal(result.url, 'https://fixture.test/');
+});
+
+test('batch safety probes detect short rate-limit wording without changing ordinary snapshot semantics', async context => {
+  const f = fixture(context, '<p>访问频繁，请稍后再试</p>');
+  await assert.rejects(f.page.probe(f.identity()), error => error.code === 'CHALLENGE' && error.type === 'RATE_LIMIT');
+  assert.ok((await f.page.snapshot(f.identity())).nodes.length > 0);
+});
+
 test('type falls back to the value setter when native key input is unavailable', async context => {
   const f = fixture(context, '<label>Query<input></label>');
   const snap = await f.page.snapshot(f.identity());

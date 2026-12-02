@@ -230,7 +230,7 @@ async function elementAction(action, args, origin) {
 
   if (action === 'inspect') {
     const kind = String(args.kind || 'text');
-    const limit = Math.min(50000, Math.max(1, Number(args.maxLength) || 20000));
+    const limit = Math.min(100000, Math.max(1, Number(args.maxChars ?? args.maxLength) || 20000));
     if (kind === 'box') {
       const rect = node.getBoundingClientRect();
       return {
@@ -308,6 +308,11 @@ async function elementAction(action, args, origin) {
   if (action === 'safe') {
     ensureEnabled();
     safeNavigation();
+    if (args.singleTab) {
+      const target = node.closest('a[href]')?.getAttribute('target') || node.getAttribute('formtarget') || node.form?.target || '';
+      if ((target && target.toLowerCase() !== '_self') || args.button === 'middle' || args.modifiers)
+        throw new Error('Batch clicks must stay in the current tab');
+    }
     return { ok:true };
   }
   if (action === 'scrollintoview') {
@@ -548,6 +553,43 @@ function pageStatus() {
   return { readyState: document.readyState, title: String(document.title || '').slice(0, 1024), url, challenge };
 }
 
+// Fixed, read-only probe for adaptive waits and the batch circuit breaker. It does not patch
+// page APIs or install listeners; the existing snapshot/read challenge checks stay unchanged.
+function pageProbe(selector, maxChars) {
+  const maximum = Math.min(100000, Math.max(1, Number(maxChars) || 1));
+  const bodyText = String(document.body?.innerText ?? document.body?.textContent ?? '').slice(0, 20000);
+  const challenge = [];
+  let type;
+  if (/\/(?:captcha|challenge|antispider|_sec_check|punish|security[-_]?verify|verify[-_]?slider)(?:[/?#]|$)/i.test(location.href))
+    challenge.push('url');
+  if (/^(?:安全验证|人机验证|访问验证|Just a moment|Attention Required|Verify you are human)/i.test(String(document.title || '').trim()))
+    challenge.push('title');
+  if (document.querySelector('iframe[src*="captcha" i],[id*="nc_1_wrapper" i],[class*="geetest" i],[class*="captcha" i],[class*="slider-verify" i],[class*="verify-slider" i]'))
+    challenge.push('element');
+  if (/(?:请完成安全验证|请按住滑块|拖动滑块完成|人机验证|访问(?:过于)?频繁|请求(?:过于)?频繁|unusual traffic|Verify you are human|Press and hold)/i.test(bodyText))
+    challenge.push('text');
+  if (challenge.length) type = /滑块|slider|geetest/i.test(bodyText) ? 'SLIDER'
+    : /频繁|unusual traffic/i.test(bodyText) ? 'RATE_LIMIT' : 'CAPTCHA';
+  const url = new URL(location.href);
+  url.username = '';
+  url.password = '';
+  const result = {
+    title: String(document.title || '').slice(0, 1024), url: url.href,
+    readyState: document.readyState, challenge, type
+  };
+  if (!selector) return result;
+  const node = document.querySelector(String(selector));
+  if (!node) return { ...result, missing: true, visible: false, text: '', textLength: 0 };
+  let visible = node.getClientRects().length > 0;
+  for (let parent = node; parent; parent = parent.parentElement || parent.getRootNode().host) {
+    const style = getComputedStyle(parent);
+    if (parent.hidden || parent.inert || parent.getAttribute?.('aria-hidden') === 'true' ||
+        style.display === 'none' || style.visibility !== 'visible' || Number(style.opacity || 1) === 0) visible = false;
+  }
+  const text = String(node.innerText ?? node.textContent ?? '').replace(/\s+/g, ' ').trim();
+  return { ...result, visible, text: text.slice(0, maximum), textLength: text.length, truncated: text.length > maximum };
+}
+
 function selectorCount(selector) {
   return document.querySelectorAll(String(selector)).length;
 }
@@ -555,7 +597,7 @@ function selectorCount(selector) {
 function selectorInfo(selector, kind, attribute, styles, maxLength) {
   const node = document.querySelector(String(selector));
   if (!node) return { kind, value:null, missing:true };
-  const limit = Math.min(50000, Math.max(1, Number(maxLength) || 20000));
+  const limit = Math.min(100000, Math.max(1, Number(maxLength) || 20000));
   const textOf = () => String(node.innerText ?? node.textContent ?? '').replace(/\s+/g, ' ').trim().slice(0, limit);
   const sensitive = () => {
     if (!node.matches('input,textarea')) return false;
@@ -1187,7 +1229,22 @@ export class NativePage {
     return info;
   }
   async read(identity, options = {}) {
-    return this.pageInfo(identity, options);
+    if (!options.selector) return this.pageInfo(identity, options);
+    const { challenge, type, visible, textLength, ...info } = await this.probe(identity, { ...options, maxChars: options.maxChars ?? 20000 });
+    return { ...info, selector: options.selector };
+  }
+  async probe(identity, { selector, maxChars = 1 } = {}) {
+    await this.#prepare(identity);
+    const frame = this.#frames.get(this.#selectedFrame);
+    const value = await this.#callGlobal(pageProbe, [selector || null, maxChars], frame?.context);
+    await this.#verify(identity);
+    if (value.challenge?.length) {
+      const error = new TabError(codes.CHALLENGE,
+        `Challenge page detected (${value.challenge.join(', ')}); hand off to the human instead of retrying`);
+      error.type = value.type;
+      throw error;
+    }
+    return value;
   }
   async status(identity) {
     await this.#prepare(identity);
@@ -1220,7 +1277,7 @@ export class NativePage {
       const result = await this.#callGlobal(
         selectorInfo,
         [request.selector, request.kind, request.attribute || null,
-          request.styles || null, request.maxLength ?? null],
+          request.styles || null, request.maxChars ?? request.maxLength ?? null],
         frame.context
       );
       await this.#verify(identity);
@@ -1232,7 +1289,7 @@ export class NativePage {
       kind: request.kind || 'text',
       attribute: request.attribute,
       styles: request.styles,
-      maxLength: request.maxLength
+      maxLength: request.maxChars ?? request.maxLength
     });
     await this.#verify(identity);
     return { ref: request.ref, ...result };
@@ -1361,10 +1418,14 @@ export class NativePage {
       }
     }
     const native = ['hover', 'dblclick', 'click'].includes(normalized);
-    if (normalized === 'click') await this.#callElement(entry, 'safe');
-    const result = native ?
-      (await this.#dispatchPointer(entry, normalized, undefined, args) || await this.#callElement(entry, normalized, args)) :
-      await this.#callElement(entry, normalized, args);
+    if (normalized === 'click') await this.#callElement(entry, 'safe', { singleTab: Boolean(args.trustedOnly), button: args.button, modifiers: args.modifiers });
+    let result;
+    if (native) {
+      result = await this.#dispatchPointer(entry, normalized, undefined, args);
+      if (!result && normalized === 'click' && (args.humanize === false || args.trustedOnly))
+        throw new TabError(codes.ACTION_FAILED, 'Trusted CDP click failed; no synthetic click was sent');
+      result ||= await this.#callElement(entry, normalized, args);
+    } else result = await this.#callElement(entry, normalized, args);
     await this.#verify(identity);
     return result;
   }

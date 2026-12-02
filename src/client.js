@@ -5,6 +5,7 @@ import { fail, hostSocketPath, protocolVersion, settings } from './config.js';
 import { codes } from './errors.js';
 import { createFrameDecoder, encodeFrame } from './framing.js';
 import { lifecyclePolicy } from './lifecycle.js';
+import { bridgeTimeout } from './native-bridge.js';
 
 function retrying(once) {
   return async (action, session, args = {}) => {
@@ -21,7 +22,7 @@ function retrying(once) {
 
 export function client(owner) {
   const identity = () => owner || settings().cli;
-  const timeoutMs = lifecyclePolicy().commandMs + 6000;
+  const timeoutMs = lifecyclePolicy().commandMs;
   const once = (action, session, args = {}) => new Promise((resolve, reject) => {
     const socket = connect(hostSocketPath);
     let settled = false;
@@ -31,7 +32,7 @@ export function client(owner) {
       socket.destroy();
       if (error) reject(error); else resolve(value);
     };
-    socket.setTimeout(timeoutMs, () => finish(fail('Host timed out; inspect the page before retrying', 503, codes.DAEMON_TIMEOUT)));
+    socket.setTimeout(bridgeTimeout(action, args, timeoutMs) + 6000, () => finish(fail('Host timed out; inspect the page before retrying', 503, codes.DAEMON_TIMEOUT)));
     socket.on('error', error => {
       if (error.code === 'ENOENT' || error.code === 'ECONNREFUSED' || error.code === 'EPIPE')
         finish(fail('Chrome host offline', 503, codes.DAEMON_OFFLINE));

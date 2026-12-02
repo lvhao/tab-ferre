@@ -8,6 +8,7 @@ export class Command {
   #timeout;
   #error;
   #adapters = new WeakMap();
+  #scopeSignal;
   chrome;
 
   constructor(chrome, timeout, action) {
@@ -41,7 +42,15 @@ export class Command {
     this.#adapters.set(target, adapter);
     return adapter;
   }
-  async call(work, signal = this.#controller.signal) {
+  // A batch's safety/deadline signal cancels browser work, not the outer result envelope. This
+  // lets it return completed items after unwinding, while late work is still fenced off.
+  async scope(signal, work) {
+    const previous = this.#scopeSignal;
+    this.#scopeSignal = AbortSignal.any([this.#controller.signal, signal]);
+    try { return await work(); }
+    finally { this.#scopeSignal = previous; }
+  }
+  async call(work, signal = this.#scopeSignal || this.#controller.signal) {
     signal.throwIfAborted();
     return new Promise((resolve, reject) => {
       const aborted = () => reject(signal.reason);

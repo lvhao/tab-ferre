@@ -1,0 +1,3152 @@
+{
+  "measuredOn": "2026-12-02",
+  "browser": "Chrome 158.0.8127.89",
+  "node": "26.3.0",
+  "runtimeBuild": "fc6f3d5fe93d6375",
+  "measurementRuntimeVersion": "0.2.0",
+  "finalSourceBase": "6490ab1",
+  "finalSourcePackageVersion": "0.1.1",
+  "finalAutomatedTestsPassed": 210,
+  "finalPackagedFiles": 64,
+  "measurementBuildNote": "Measured before feature-only rebase; batch/Network path retained, scoped URL credential redaction added afterwards; final package not re-benchmarked.",
+  "singleTab": true,
+  "networkCapture": "CDP only; no page hooks or request replay",
+  "samples": [
+    {
+      "mode": "CDP Network",
+      "count": 50,
+      "batchCalls": 1,
+      "preparationMs": 269.21,
+      "mcpWallMs": 51118.34,
+      "totalWallMs": 51387.55,
+      "phases": {
+        "click": {
+          "count": 50,
+          "totalMs": 1299.4,
+          "p50Ms": 25.3,
+          "p90Ms": 33.6
+        },
+        "wait": {
+          "count": 50,
+          "totalMs": 29025.8,
+          "p50Ms": 581.1,
+          "p90Ms": 615.2
+        },
+        "extract": {
+          "count": 50,
+          "totalMs": 122.4,
+          "p50Ms": 2.4,
+          "p90Ms": 2.9
+        },
+        "back": {
+          "count": 50,
+          "totalMs": 82,
+          "p50Ms": 1.5,
+          "p90Ms": 2.1
+        },
+        "jitter": {
+          "count": 50,
+          "totalMs": 13063.6,
+          "p50Ms": 275,
+          "p90Ms": 363.3
+        },
+        "pause": {
+          "count": 50,
+          "totalMs": 7081.5,
+          "p50Ms": 0,
+          "p90Ms": 0
+        },
+        "total": {
+          "count": 50,
+          "totalMs": 51103.9,
+          "p50Ms": 892,
+          "p90Ms": 1041.3
+        }
+      },
+      "metrics": {
+        "trustedClicks": 50,
+        "untrustedClicks": 0,
+        "requests": 100,
+        "maxOpenDetails": 1
+      },
+      "items": [
+        {
+          "id": 1,
+          "timings": {
+            "click": 23.4,
+            "wait": 521.1,
+            "extract": 5.4,
+            "back": 1.9,
+            "jitter": 302.6,
+            "total": 860.8
+          },
+          "nativeClick": true,
+          "textChars": 175
+        },
+        {
+          "id": 2,
+          "timings": {
+            "click": 29,
+            "wait": 581.9,
+            "extract": 2.8,
+            "back": 1.7,
+            "jitter": 190.5,
+            "total": 814.2
+          },
+          "nativeClick": true,
+          "textChars": 191
+        },
+        {
+          "id": 3,
+          "timings": {
+            "click": 20.5,
+            "wait": 607.2,
+            "extract": 2.4,
+            "back": 1.5,
+            "jitter": 296.3,
+            "total": 936.1
+          },
+          "nativeClick": true,
+          "textChars": 175
+        },
+        {
+          "id": 4,
+          "timings": {
+            "click": 16.8,
+            "wait": 607.2,
+            "extract": 2,
+            "back": 2.3,
+            "jitter": 343.3,
+            "total": 983.2
+          },
+          "nativeClick": true,
+          "textChars": 191
+        },
+        {
+          "id": 5,
+          "timings": {
+            "click": 29.1,
+            "wait": 613.7,
+            "extract": 1.9,
+            "back": 1.2,
+            "jitter": 180.2,
+            "total": 832.9
+          },
+          "nativeClick": true,
+          "textChars": 175
+        },
+        {
+          "id": 6,
+          "timings": {
+            "click": 21.1,
+            "wait": 498.2,
+            "extract": 1.4,
+            "back": 1.1,
+            "jitter": 253.5,
+            "total": 782
+          },
+          "nativeClick": true,
+          "textChars": 191
+        },
+        {
+          "id": 7,
+          "timings": {
+            "click": 21.4,
+            "wait": 585.8,
+            "extract": 2.4,
+            "back": 1.8,
+            "jitter": 190.2,
+            "total": 808.6
+          },
+          "nativeClick": true,
+          "textChars": 175
+        },
+        {
+          "id": 8,
+          "timings": {
+            "click": 26,
+            "wait": 573,
+            "extract": 2.2,
+            "back": 1.3,
+            "jitter": 189.3,
+            "total": 801.2
+          },
+          "nativeClick": true,
+          "textChars": 191
+        },
+        {
+          "id": 9,
+          "timings": {
+            "click": 24.7,
+            "wait": 575,
+            "extract": 2.2,
+            "back": 1.4,
+            "jitter": 159.9,
+            "total": 772.7
+          },
+          "nativeClick": true,
+          "textChars": 175
+        },
+        {
+          "id": 10,
+          "timings": {
+            "click": 34.1,
+            "wait": 606.8,
+            "extract": 2.8,
+            "back": 1.7,
+            "jitter": 342.8,
+            "pause": 1646.5,
+            "total": 2641.9
+          },
+          "nativeClick": true,
+          "textChars": 195
+        },
+        {
+          "id": 11,
+          "timings": {
+            "click": 24.1,
+            "wait": 532.9,
+            "extract": 2.3,
+            "back": 2.2,
+            "jitter": 190.4,
+            "total": 762.1
+          },
+          "nativeClick": true,
+          "textChars": 179
+        },
+        {
+          "id": 12,
+          "timings": {
+            "click": 38.4,
+            "wait": 568.3,
+            "extract": 2.4,
+            "back": 1.6,
+            "jitter": 263.2,
+            "total": 882.3
+          },
+          "nativeClick": true,
+          "textChars": 195
+        },
+        {
+          "id": 13,
+          "timings": {
+            "click": 33.5,
+            "wait": 578.3,
+            "extract": 2.3,
+            "back": 1.6,
+            "jitter": 312.4,
+            "total": 936.3
+          },
+          "nativeClick": true,
+          "textChars": 179
+        },
+        {
+          "id": 14,
+          "timings": {
+            "click": 28.1,
+            "wait": 645.8,
+            "extract": 2.5,
+            "back": 1.8,
+            "jitter": 205.4,
+            "total": 892
+          },
+          "nativeClick": true,
+          "textChars": 195
+        },
+        {
+          "id": 15,
+          "timings": {
+            "click": 19.6,
+            "wait": 589.1,
+            "extract": 3.1,
+            "back": 1.8,
+            "jitter": 337.6,
+            "total": 958.7
+          },
+          "nativeClick": true,
+          "textChars": 179
+        },
+        {
+          "id": 16,
+          "timings": {
+            "click": 24.7,
+            "wait": 630.7,
+            "extract": 2.9,
+            "back": 1.5,
+            "jitter": 373.2,
+            "total": 1044.2
+          },
+          "nativeClick": true,
+          "textChars": 195
+        },
+        {
+          "id": 17,
+          "timings": {
+            "click": 28.2,
+            "wait": 552.6,
+            "extract": 2,
+            "back": 1.4,
+            "jitter": 179.2,
+            "total": 772.5
+          },
+          "nativeClick": true,
+          "textChars": 179
+        },
+        {
+          "id": 18,
+          "timings": {
+            "click": 20.6,
+            "wait": 543,
+            "extract": 2.7,
+            "back": 1.4,
+            "jitter": 324.1,
+            "total": 899.6
+          },
+          "nativeClick": true,
+          "textChars": 195
+        },
+        {
+          "id": 19,
+          "timings": {
+            "click": 25.9,
+            "wait": 610.1,
+            "extract": 1.9,
+            "back": 1.4,
+            "jitter": 307.1,
+            "total": 956.9
+          },
+          "nativeClick": true,
+          "textChars": 179
+        },
+        {
+          "id": 20,
+          "timings": {
+            "click": 33.9,
+            "wait": 574.6,
+            "extract": 1.6,
+            "back": 1.3,
+            "jitter": 190.7,
+            "pause": 1687.3,
+            "total": 2496.3
+          },
+          "nativeClick": true,
+          "textChars": 195
+        },
+        {
+          "id": 21,
+          "timings": {
+            "click": 24.9,
+            "wait": 614.3,
+            "extract": 2.6,
+            "back": 1.4,
+            "jitter": 183.2,
+            "total": 832.8
+          },
+          "nativeClick": true,
+          "textChars": 179
+        },
+        {
+          "id": 22,
+          "timings": {
+            "click": 17.2,
+            "wait": 521.9,
+            "extract": 2.9,
+            "back": 1.5,
+            "jitter": 327.9,
+            "total": 876.6
+          },
+          "nativeClick": true,
+          "textChars": 195
+        },
+        {
+          "id": 23,
+          "timings": {
+            "click": 25.9,
+            "wait": 559.8,
+            "extract": 3.2,
+            "back": 1.8,
+            "jitter": 348.5,
+            "total": 946.8
+          },
+          "nativeClick": true,
+          "textChars": 179
+        },
+        {
+          "id": 24,
+          "timings": {
+            "click": 30.6,
+            "wait": 589.6,
+            "extract": 3.1,
+            "back": 2,
+            "jitter": 180.3,
+            "total": 813.9
+          },
+          "nativeClick": true,
+          "textChars": 195
+        },
+        {
+          "id": 25,
+          "timings": {
+            "click": 27.5,
+            "wait": 564.3,
+            "extract": 2.5,
+            "back": 1.8,
+            "jitter": 327,
+            "total": 932.7
+          },
+          "nativeClick": true,
+          "textChars": 179
+        },
+        {
+          "id": 26,
+          "timings": {
+            "click": 33.6,
+            "wait": 595.9,
+            "extract": 2.7,
+            "back": 1.4,
+            "jitter": 389.3,
+            "total": 1030.2
+          },
+          "nativeClick": true,
+          "textChars": 195
+        },
+        {
+          "id": 27,
+          "timings": {
+            "click": 23.3,
+            "wait": 640,
+            "extract": 2.7,
+            "back": 1.6,
+            "jitter": 191.3,
+            "total": 867.6
+          },
+          "nativeClick": true,
+          "textChars": 179
+        },
+        {
+          "id": 28,
+          "timings": {
+            "click": 33.4,
+            "wait": 554.7,
+            "extract": 2.5,
+            "back": 2.2,
+            "jitter": 309.9,
+            "total": 911.9
+          },
+          "nativeClick": true,
+          "textChars": 195
+        },
+        {
+          "id": 29,
+          "timings": {
+            "click": 26.7,
+            "wait": 588,
+            "extract": 3.6,
+            "back": 2,
+            "jitter": 346.2,
+            "total": 975.5
+          },
+          "nativeClick": true,
+          "textChars": 179
+        },
+        {
+          "id": 30,
+          "timings": {
+            "click": 17.8,
+            "wait": 615.2,
+            "extract": 2.7,
+            "back": 2.1,
+            "jitter": 328.2,
+            "pause": 2097,
+            "total": 3073
+          },
+          "nativeClick": true,
+          "textChars": 195
+        },
+        {
+          "id": 31,
+          "timings": {
+            "click": 29.5,
+            "wait": 578.3,
+            "extract": 2.3,
+            "back": 1.4,
+            "jitter": 175.1,
+            "total": 794.8
+          },
+          "nativeClick": true,
+          "textChars": 179
+        },
+        {
+          "id": 32,
+          "timings": {
+            "click": 26.7,
+            "wait": 618.6,
+            "extract": 2.4,
+            "back": 1.3,
+            "jitter": 295.5,
+            "total": 952.2
+          },
+          "nativeClick": true,
+          "textChars": 195
+        },
+        {
+          "id": 33,
+          "timings": {
+            "click": 33,
+            "wait": 542.3,
+            "extract": 2.1,
+            "back": 1.5,
+            "jitter": 315,
+            "total": 901.8
+          },
+          "nativeClick": true,
+          "textChars": 179
+        },
+        {
+          "id": 34,
+          "timings": {
+            "click": 23.5,
+            "wait": 539.3,
+            "extract": 2.3,
+            "back": 1.5,
+            "jitter": 178.2,
+            "total": 751.7
+          },
+          "nativeClick": true,
+          "textChars": 195
+        },
+        {
+          "id": 35,
+          "timings": {
+            "click": 37.1,
+            "wait": 587.7,
+            "extract": 2,
+            "back": 1.3,
+            "jitter": 188,
+            "total": 826.5
+          },
+          "nativeClick": true,
+          "textChars": 179
+        },
+        {
+          "id": 36,
+          "timings": {
+            "click": 25.6,
+            "wait": 541.2,
+            "extract": 2.5,
+            "back": 2.1,
+            "jitter": 184.5,
+            "total": 767.6
+          },
+          "nativeClick": true,
+          "textChars": 195
+        },
+        {
+          "id": 37,
+          "timings": {
+            "click": 24.9,
+            "wait": 602.7,
+            "extract": 2,
+            "back": 1.3,
+            "jitter": 365.1,
+            "total": 1005.5
+          },
+          "nativeClick": true,
+          "textChars": 179
+        },
+        {
+          "id": 38,
+          "timings": {
+            "click": 21.4,
+            "wait": 644.5,
+            "extract": 2.6,
+            "back": 2.1,
+            "jitter": 363.3,
+            "total": 1041.3
+          },
+          "nativeClick": true,
+          "textChars": 195
+        },
+        {
+          "id": 39,
+          "timings": {
+            "click": 20.5,
+            "wait": 547.2,
+            "extract": 2.1,
+            "back": 1.4,
+            "jitter": 303.6,
+            "total": 883.7
+          },
+          "nativeClick": true,
+          "textChars": 179
+        },
+        {
+          "id": 40,
+          "timings": {
+            "click": 20.3,
+            "wait": 581.1,
+            "extract": 2.2,
+            "back": 1.8,
+            "jitter": 185.2,
+            "pause": 1650.7,
+            "total": 2451.6
+          },
+          "nativeClick": true,
+          "textChars": 195
+        },
+        {
+          "id": 41,
+          "timings": {
+            "click": 36.4,
+            "wait": 611.5,
+            "extract": 2.3,
+            "back": 1.5,
+            "jitter": 186.9,
+            "total": 848.8
+          },
+          "nativeClick": true,
+          "textChars": 179
+        },
+        {
+          "id": 42,
+          "timings": {
+            "click": 27.8,
+            "wait": 591.4,
+            "extract": 2.2,
+            "back": 2.1,
+            "jitter": 275,
+            "total": 908.6
+          },
+          "nativeClick": true,
+          "textChars": 195
+        },
+        {
+          "id": 43,
+          "timings": {
+            "click": 22.4,
+            "wait": 615,
+            "extract": 1.6,
+            "back": 1.1,
+            "jitter": 192.8,
+            "total": 841.3
+          },
+          "nativeClick": true,
+          "textChars": 179
+        },
+        {
+          "id": 44,
+          "timings": {
+            "click": 28.6,
+            "wait": 539.4,
+            "extract": 2.1,
+            "back": 2,
+            "jitter": 346.1,
+            "total": 927.5
+          },
+          "nativeClick": true,
+          "textChars": 195
+        },
+        {
+          "id": 45,
+          "timings": {
+            "click": 18.2,
+            "wait": 578.2,
+            "extract": 2.9,
+            "back": 2,
+            "jitter": 190.3,
+            "total": 799.3
+          },
+          "nativeClick": true,
+          "textChars": 179
+        },
+        {
+          "id": 46,
+          "timings": {
+            "click": 25.3,
+            "wait": 594.9,
+            "extract": 1.7,
+            "back": 1,
+            "jitter": 365.4,
+            "total": 995.9
+          },
+          "nativeClick": true,
+          "textChars": 195
+        },
+        {
+          "id": 47,
+          "timings": {
+            "click": 22.3,
+            "wait": 570.8,
+            "extract": 2.2,
+            "back": 1.5,
+            "jitter": 322.5,
+            "total": 927.6
+          },
+          "nativeClick": true,
+          "textChars": 179
+        },
+        {
+          "id": 48,
+          "timings": {
+            "click": 19.4,
+            "wait": 606.7,
+            "extract": 2.4,
+            "back": 1.5,
+            "jitter": 378.2,
+            "total": 1015.2
+          },
+          "nativeClick": true,
+          "textChars": 195
+        },
+        {
+          "id": 49,
+          "timings": {
+            "click": 21.2,
+            "wait": 529.5,
+            "extract": 2.4,
+            "back": 1.7,
+            "jitter": 189.2,
+            "total": 754
+          },
+          "nativeClick": true,
+          "textChars": 179
+        },
+        {
+          "id": 50,
+          "timings": {
+            "click": 31.3,
+            "wait": 566.5,
+            "extract": 2.4,
+            "back": 2.2,
+            "total": 613.5
+          },
+          "nativeClick": true,
+          "textChars": 195
+        }
+      ],
+      "requests": [
+        {
+          "id": 1,
+          "kind": "detail",
+          "url": "http://127.0.0.1:49735/api/detail?count=50&delayMin=300&delayMax=500&id=1",
+          "status": 200,
+          "delayMs": 337,
+          "elapsedMs": 351
+        },
+        {
+          "id": 1,
+          "kind": "comments",
+          "url": "http://127.0.0.1:49735/api/comments?count=50&delayMin=300&delayMax=500&id=1",
+          "status": 200,
+          "delayMs": 420,
+          "elapsedMs": 422
+        },
+        {
+          "id": 2,
+          "kind": "detail",
+          "url": "http://127.0.0.1:49735/api/detail?count=50&delayMin=300&delayMax=500&id=2",
+          "status": 200,
+          "delayMs": 374,
+          "elapsedMs": 374
+        },
+        {
+          "id": 2,
+          "kind": "comments",
+          "url": "http://127.0.0.1:49735/api/comments?count=50&delayMin=300&delayMax=500&id=2",
+          "status": 200,
+          "delayMs": 457,
+          "elapsedMs": 458
+        },
+        {
+          "id": 3,
+          "kind": "detail",
+          "url": "http://127.0.0.1:49735/api/detail?count=50&delayMin=300&delayMax=500&id=3",
+          "status": 200,
+          "delayMs": 411,
+          "elapsedMs": 411
+        },
+        {
+          "id": 3,
+          "kind": "comments",
+          "url": "http://127.0.0.1:49735/api/comments?count=50&delayMin=300&delayMax=500&id=3",
+          "status": 200,
+          "delayMs": 494,
+          "elapsedMs": 495
+        },
+        {
+          "id": 4,
+          "kind": "detail",
+          "url": "http://127.0.0.1:49735/api/detail?count=50&delayMin=300&delayMax=500&id=4",
+          "status": 200,
+          "delayMs": 448,
+          "elapsedMs": 449
+        },
+        {
+          "id": 4,
+          "kind": "comments",
+          "url": "http://127.0.0.1:49735/api/comments?count=50&delayMin=300&delayMax=500&id=4",
+          "status": 200,
+          "delayMs": 330,
+          "elapsedMs": 331
+        },
+        {
+          "id": 5,
+          "kind": "detail",
+          "url": "http://127.0.0.1:49735/api/detail?count=50&delayMin=300&delayMax=500&id=5",
+          "status": 200,
+          "delayMs": 485,
+          "elapsedMs": 487
+        },
+        {
+          "id": 5,
+          "kind": "comments",
+          "url": "http://127.0.0.1:49735/api/comments?count=50&delayMin=300&delayMax=500&id=5",
+          "status": 200,
+          "delayMs": 367,
+          "elapsedMs": 368
+        },
+        {
+          "id": 6,
+          "kind": "detail",
+          "url": "http://127.0.0.1:49735/api/detail?count=50&delayMin=300&delayMax=500&id=6",
+          "status": 200,
+          "delayMs": 321,
+          "elapsedMs": 322
+        },
+        {
+          "id": 6,
+          "kind": "comments",
+          "url": "http://127.0.0.1:49735/api/comments?count=50&delayMin=300&delayMax=500&id=6",
+          "status": 200,
+          "delayMs": 404,
+          "elapsedMs": 404
+        },
+        {
+          "id": 7,
+          "kind": "detail",
+          "url": "http://127.0.0.1:49735/api/detail?count=50&delayMin=300&delayMax=500&id=7",
+          "status": 200,
+          "delayMs": 358,
+          "elapsedMs": 358
+        },
+        {
+          "id": 7,
+          "kind": "comments",
+          "url": "http://127.0.0.1:49735/api/comments?count=50&delayMin=300&delayMax=500&id=7",
+          "status": 200,
+          "delayMs": 441,
+          "elapsedMs": 442
+        },
+        {
+          "id": 8,
+          "kind": "detail",
+          "url": "http://127.0.0.1:49735/api/detail?count=50&delayMin=300&delayMax=500&id=8",
+          "status": 200,
+          "delayMs": 395,
+          "elapsedMs": 396
+        },
+        {
+          "id": 8,
+          "kind": "comments",
+          "url": "http://127.0.0.1:49735/api/comments?count=50&delayMin=300&delayMax=500&id=8",
+          "status": 200,
+          "delayMs": 478,
+          "elapsedMs": 479
+        },
+        {
+          "id": 9,
+          "kind": "detail",
+          "url": "http://127.0.0.1:49735/api/detail?count=50&delayMin=300&delayMax=500&id=9",
+          "status": 200,
+          "delayMs": 432,
+          "elapsedMs": 433
+        },
+        {
+          "id": 9,
+          "kind": "comments",
+          "url": "http://127.0.0.1:49735/api/comments?count=50&delayMin=300&delayMax=500&id=9",
+          "status": 200,
+          "delayMs": 314,
+          "elapsedMs": 314
+        },
+        {
+          "id": 10,
+          "kind": "detail",
+          "url": "http://127.0.0.1:49735/api/detail?count=50&delayMin=300&delayMax=500&id=10",
+          "status": 200,
+          "delayMs": 469,
+          "elapsedMs": 470
+        },
+        {
+          "id": 10,
+          "kind": "comments",
+          "url": "http://127.0.0.1:49735/api/comments?count=50&delayMin=300&delayMax=500&id=10",
+          "status": 200,
+          "delayMs": 351,
+          "elapsedMs": 352
+        },
+        {
+          "id": 11,
+          "kind": "detail",
+          "url": "http://127.0.0.1:49735/api/detail?count=50&delayMin=300&delayMax=500&id=11",
+          "status": 200,
+          "delayMs": 305,
+          "elapsedMs": 306
+        },
+        {
+          "id": 11,
+          "kind": "comments",
+          "url": "http://127.0.0.1:49735/api/comments?count=50&delayMin=300&delayMax=500&id=11",
+          "status": 200,
+          "delayMs": 388,
+          "elapsedMs": 390
+        },
+        {
+          "id": 12,
+          "kind": "detail",
+          "url": "http://127.0.0.1:49735/api/detail?count=50&delayMin=300&delayMax=500&id=12",
+          "status": 200,
+          "delayMs": 342,
+          "elapsedMs": 343
+        },
+        {
+          "id": 12,
+          "kind": "comments",
+          "url": "http://127.0.0.1:49735/api/comments?count=50&delayMin=300&delayMax=500&id=12",
+          "status": 200,
+          "delayMs": 425,
+          "elapsedMs": 426
+        },
+        {
+          "id": 13,
+          "kind": "detail",
+          "url": "http://127.0.0.1:49735/api/detail?count=50&delayMin=300&delayMax=500&id=13",
+          "status": 200,
+          "delayMs": 379,
+          "elapsedMs": 379
+        },
+        {
+          "id": 13,
+          "kind": "comments",
+          "url": "http://127.0.0.1:49735/api/comments?count=50&delayMin=300&delayMax=500&id=13",
+          "status": 200,
+          "delayMs": 462,
+          "elapsedMs": 463
+        },
+        {
+          "id": 14,
+          "kind": "detail",
+          "url": "http://127.0.0.1:49735/api/detail?count=50&delayMin=300&delayMax=500&id=14",
+          "status": 200,
+          "delayMs": 416,
+          "elapsedMs": 417
+        },
+        {
+          "id": 14,
+          "kind": "comments",
+          "url": "http://127.0.0.1:49735/api/comments?count=50&delayMin=300&delayMax=500&id=14",
+          "status": 200,
+          "delayMs": 499,
+          "elapsedMs": 500
+        },
+        {
+          "id": 15,
+          "kind": "detail",
+          "url": "http://127.0.0.1:49735/api/detail?count=50&delayMin=300&delayMax=500&id=15",
+          "status": 200,
+          "delayMs": 453,
+          "elapsedMs": 454
+        },
+        {
+          "id": 15,
+          "kind": "comments",
+          "url": "http://127.0.0.1:49735/api/comments?count=50&delayMin=300&delayMax=500&id=15",
+          "status": 200,
+          "delayMs": 335,
+          "elapsedMs": 335
+        },
+        {
+          "id": 16,
+          "kind": "detail",
+          "url": "http://127.0.0.1:49735/api/detail?count=50&delayMin=300&delayMax=500&id=16",
+          "status": 200,
+          "delayMs": 490,
+          "elapsedMs": 490
+        },
+        {
+          "id": 16,
+          "kind": "comments",
+          "url": "http://127.0.0.1:49735/api/comments?count=50&delayMin=300&delayMax=500&id=16",
+          "status": 200,
+          "delayMs": 372,
+          "elapsedMs": 373
+        },
+        {
+          "id": 17,
+          "kind": "detail",
+          "url": "http://127.0.0.1:49735/api/detail?count=50&delayMin=300&delayMax=500&id=17",
+          "status": 200,
+          "delayMs": 326,
+          "elapsedMs": 327
+        },
+        {
+          "id": 17,
+          "kind": "comments",
+          "url": "http://127.0.0.1:49735/api/comments?count=50&delayMin=300&delayMax=500&id=17",
+          "status": 200,
+          "delayMs": 409,
+          "elapsedMs": 410
+        },
+        {
+          "id": 18,
+          "kind": "detail",
+          "url": "http://127.0.0.1:49735/api/detail?count=50&delayMin=300&delayMax=500&id=18",
+          "status": 200,
+          "delayMs": 363,
+          "elapsedMs": 364
+        },
+        {
+          "id": 18,
+          "kind": "comments",
+          "url": "http://127.0.0.1:49735/api/comments?count=50&delayMin=300&delayMax=500&id=18",
+          "status": 200,
+          "delayMs": 446,
+          "elapsedMs": 446
+        },
+        {
+          "id": 19,
+          "kind": "detail",
+          "url": "http://127.0.0.1:49735/api/detail?count=50&delayMin=300&delayMax=500&id=19",
+          "status": 200,
+          "delayMs": 400,
+          "elapsedMs": 401
+        },
+        {
+          "id": 19,
+          "kind": "comments",
+          "url": "http://127.0.0.1:49735/api/comments?count=50&delayMin=300&delayMax=500&id=19",
+          "status": 200,
+          "delayMs": 483,
+          "elapsedMs": 483
+        },
+        {
+          "id": 20,
+          "kind": "detail",
+          "url": "http://127.0.0.1:49735/api/detail?count=50&delayMin=300&delayMax=500&id=20",
+          "status": 200,
+          "delayMs": 437,
+          "elapsedMs": 438
+        },
+        {
+          "id": 20,
+          "kind": "comments",
+          "url": "http://127.0.0.1:49735/api/comments?count=50&delayMin=300&delayMax=500&id=20",
+          "status": 200,
+          "delayMs": 319,
+          "elapsedMs": 321
+        },
+        {
+          "id": 21,
+          "kind": "detail",
+          "url": "http://127.0.0.1:49735/api/detail?count=50&delayMin=300&delayMax=500&id=21",
+          "status": 200,
+          "delayMs": 474,
+          "elapsedMs": 475
+        },
+        {
+          "id": 21,
+          "kind": "comments",
+          "url": "http://127.0.0.1:49735/api/comments?count=50&delayMin=300&delayMax=500&id=21",
+          "status": 200,
+          "delayMs": 356,
+          "elapsedMs": 357
+        },
+        {
+          "id": 22,
+          "kind": "detail",
+          "url": "http://127.0.0.1:49735/api/detail?count=50&delayMin=300&delayMax=500&id=22",
+          "status": 200,
+          "delayMs": 310,
+          "elapsedMs": 311
+        },
+        {
+          "id": 22,
+          "kind": "comments",
+          "url": "http://127.0.0.1:49735/api/comments?count=50&delayMin=300&delayMax=500&id=22",
+          "status": 200,
+          "delayMs": 393,
+          "elapsedMs": 394
+        },
+        {
+          "id": 23,
+          "kind": "detail",
+          "url": "http://127.0.0.1:49735/api/detail?count=50&delayMin=300&delayMax=500&id=23",
+          "status": 200,
+          "delayMs": 347,
+          "elapsedMs": 348
+        },
+        {
+          "id": 23,
+          "kind": "comments",
+          "url": "http://127.0.0.1:49735/api/comments?count=50&delayMin=300&delayMax=500&id=23",
+          "status": 200,
+          "delayMs": 430,
+          "elapsedMs": 430
+        },
+        {
+          "id": 24,
+          "kind": "detail",
+          "url": "http://127.0.0.1:49735/api/detail?count=50&delayMin=300&delayMax=500&id=24",
+          "status": 200,
+          "delayMs": 384,
+          "elapsedMs": 385
+        },
+        {
+          "id": 24,
+          "kind": "comments",
+          "url": "http://127.0.0.1:49735/api/comments?count=50&delayMin=300&delayMax=500&id=24",
+          "status": 200,
+          "delayMs": 467,
+          "elapsedMs": 467
+        },
+        {
+          "id": 25,
+          "kind": "detail",
+          "url": "http://127.0.0.1:49735/api/detail?count=50&delayMin=300&delayMax=500&id=25",
+          "status": 200,
+          "delayMs": 421,
+          "elapsedMs": 422
+        },
+        {
+          "id": 25,
+          "kind": "comments",
+          "url": "http://127.0.0.1:49735/api/comments?count=50&delayMin=300&delayMax=500&id=25",
+          "status": 200,
+          "delayMs": 303,
+          "elapsedMs": 304
+        },
+        {
+          "id": 26,
+          "kind": "detail",
+          "url": "http://127.0.0.1:49735/api/detail?count=50&delayMin=300&delayMax=500&id=26",
+          "status": 200,
+          "delayMs": 458,
+          "elapsedMs": 458
+        },
+        {
+          "id": 26,
+          "kind": "comments",
+          "url": "http://127.0.0.1:49735/api/comments?count=50&delayMin=300&delayMax=500&id=26",
+          "status": 200,
+          "delayMs": 340,
+          "elapsedMs": 340
+        },
+        {
+          "id": 27,
+          "kind": "detail",
+          "url": "http://127.0.0.1:49735/api/detail?count=50&delayMin=300&delayMax=500&id=27",
+          "status": 200,
+          "delayMs": 495,
+          "elapsedMs": 496
+        },
+        {
+          "id": 27,
+          "kind": "comments",
+          "url": "http://127.0.0.1:49735/api/comments?count=50&delayMin=300&delayMax=500&id=27",
+          "status": 200,
+          "delayMs": 377,
+          "elapsedMs": 377
+        },
+        {
+          "id": 28,
+          "kind": "detail",
+          "url": "http://127.0.0.1:49735/api/detail?count=50&delayMin=300&delayMax=500&id=28",
+          "status": 200,
+          "delayMs": 331,
+          "elapsedMs": 331
+        },
+        {
+          "id": 28,
+          "kind": "comments",
+          "url": "http://127.0.0.1:49735/api/comments?count=50&delayMin=300&delayMax=500&id=28",
+          "status": 200,
+          "delayMs": 414,
+          "elapsedMs": 415
+        },
+        {
+          "id": 29,
+          "kind": "detail",
+          "url": "http://127.0.0.1:49735/api/detail?count=50&delayMin=300&delayMax=500&id=29",
+          "status": 200,
+          "delayMs": 368,
+          "elapsedMs": 369
+        },
+        {
+          "id": 29,
+          "kind": "comments",
+          "url": "http://127.0.0.1:49735/api/comments?count=50&delayMin=300&delayMax=500&id=29",
+          "status": 200,
+          "delayMs": 451,
+          "elapsedMs": 452
+        },
+        {
+          "id": 30,
+          "kind": "detail",
+          "url": "http://127.0.0.1:49735/api/detail?count=50&delayMin=300&delayMax=500&id=30",
+          "status": 200,
+          "delayMs": 405,
+          "elapsedMs": 406
+        },
+        {
+          "id": 30,
+          "kind": "comments",
+          "url": "http://127.0.0.1:49735/api/comments?count=50&delayMin=300&delayMax=500&id=30",
+          "status": 200,
+          "delayMs": 488,
+          "elapsedMs": 489
+        },
+        {
+          "id": 31,
+          "kind": "detail",
+          "url": "http://127.0.0.1:49735/api/detail?count=50&delayMin=300&delayMax=500&id=31",
+          "status": 200,
+          "delayMs": 442,
+          "elapsedMs": 443
+        },
+        {
+          "id": 31,
+          "kind": "comments",
+          "url": "http://127.0.0.1:49735/api/comments?count=50&delayMin=300&delayMax=500&id=31",
+          "status": 200,
+          "delayMs": 324,
+          "elapsedMs": 325
+        },
+        {
+          "id": 32,
+          "kind": "detail",
+          "url": "http://127.0.0.1:49735/api/detail?count=50&delayMin=300&delayMax=500&id=32",
+          "status": 200,
+          "delayMs": 479,
+          "elapsedMs": 480
+        },
+        {
+          "id": 32,
+          "kind": "comments",
+          "url": "http://127.0.0.1:49735/api/comments?count=50&delayMin=300&delayMax=500&id=32",
+          "status": 200,
+          "delayMs": 361,
+          "elapsedMs": 362
+        },
+        {
+          "id": 33,
+          "kind": "detail",
+          "url": "http://127.0.0.1:49735/api/detail?count=50&delayMin=300&delayMax=500&id=33",
+          "status": 200,
+          "delayMs": 315,
+          "elapsedMs": 316
+        },
+        {
+          "id": 33,
+          "kind": "comments",
+          "url": "http://127.0.0.1:49735/api/comments?count=50&delayMin=300&delayMax=500&id=33",
+          "status": 200,
+          "delayMs": 398,
+          "elapsedMs": 399
+        },
+        {
+          "id": 34,
+          "kind": "detail",
+          "url": "http://127.0.0.1:49735/api/detail?count=50&delayMin=300&delayMax=500&id=34",
+          "status": 200,
+          "delayMs": 352,
+          "elapsedMs": 353
+        },
+        {
+          "id": 34,
+          "kind": "comments",
+          "url": "http://127.0.0.1:49735/api/comments?count=50&delayMin=300&delayMax=500&id=34",
+          "status": 200,
+          "delayMs": 435,
+          "elapsedMs": 435
+        },
+        {
+          "id": 35,
+          "kind": "detail",
+          "url": "http://127.0.0.1:49735/api/detail?count=50&delayMin=300&delayMax=500&id=35",
+          "status": 200,
+          "delayMs": 389,
+          "elapsedMs": 390
+        },
+        {
+          "id": 35,
+          "kind": "comments",
+          "url": "http://127.0.0.1:49735/api/comments?count=50&delayMin=300&delayMax=500&id=35",
+          "status": 200,
+          "delayMs": 472,
+          "elapsedMs": 473
+        },
+        {
+          "id": 36,
+          "kind": "detail",
+          "url": "http://127.0.0.1:49735/api/detail?count=50&delayMin=300&delayMax=500&id=36",
+          "status": 200,
+          "delayMs": 426,
+          "elapsedMs": 427
+        },
+        {
+          "id": 36,
+          "kind": "comments",
+          "url": "http://127.0.0.1:49735/api/comments?count=50&delayMin=300&delayMax=500&id=36",
+          "status": 200,
+          "delayMs": 308,
+          "elapsedMs": 309
+        },
+        {
+          "id": 37,
+          "kind": "detail",
+          "url": "http://127.0.0.1:49735/api/detail?count=50&delayMin=300&delayMax=500&id=37",
+          "status": 200,
+          "delayMs": 463,
+          "elapsedMs": 464
+        },
+        {
+          "id": 37,
+          "kind": "comments",
+          "url": "http://127.0.0.1:49735/api/comments?count=50&delayMin=300&delayMax=500&id=37",
+          "status": 200,
+          "delayMs": 345,
+          "elapsedMs": 345
+        },
+        {
+          "id": 38,
+          "kind": "detail",
+          "url": "http://127.0.0.1:49735/api/detail?count=50&delayMin=300&delayMax=500&id=38",
+          "status": 200,
+          "delayMs": 500,
+          "elapsedMs": 502
+        },
+        {
+          "id": 38,
+          "kind": "comments",
+          "url": "http://127.0.0.1:49735/api/comments?count=50&delayMin=300&delayMax=500&id=38",
+          "status": 200,
+          "delayMs": 382,
+          "elapsedMs": 383
+        },
+        {
+          "id": 39,
+          "kind": "detail",
+          "url": "http://127.0.0.1:49735/api/detail?count=50&delayMin=300&delayMax=500&id=39",
+          "status": 200,
+          "delayMs": 336,
+          "elapsedMs": 337
+        },
+        {
+          "id": 39,
+          "kind": "comments",
+          "url": "http://127.0.0.1:49735/api/comments?count=50&delayMin=300&delayMax=500&id=39",
+          "status": 200,
+          "delayMs": 419,
+          "elapsedMs": 420
+        },
+        {
+          "id": 40,
+          "kind": "detail",
+          "url": "http://127.0.0.1:49735/api/detail?count=50&delayMin=300&delayMax=500&id=40",
+          "status": 200,
+          "delayMs": 373,
+          "elapsedMs": 374
+        },
+        {
+          "id": 40,
+          "kind": "comments",
+          "url": "http://127.0.0.1:49735/api/comments?count=50&delayMin=300&delayMax=500&id=40",
+          "status": 200,
+          "delayMs": 456,
+          "elapsedMs": 458
+        },
+        {
+          "id": 41,
+          "kind": "detail",
+          "url": "http://127.0.0.1:49735/api/detail?count=50&delayMin=300&delayMax=500&id=41",
+          "status": 200,
+          "delayMs": 410,
+          "elapsedMs": 412
+        },
+        {
+          "id": 41,
+          "kind": "comments",
+          "url": "http://127.0.0.1:49735/api/comments?count=50&delayMin=300&delayMax=500&id=41",
+          "status": 200,
+          "delayMs": 493,
+          "elapsedMs": 494
+        },
+        {
+          "id": 42,
+          "kind": "detail",
+          "url": "http://127.0.0.1:49735/api/detail?count=50&delayMin=300&delayMax=500&id=42",
+          "status": 200,
+          "delayMs": 447,
+          "elapsedMs": 448
+        },
+        {
+          "id": 42,
+          "kind": "comments",
+          "url": "http://127.0.0.1:49735/api/comments?count=50&delayMin=300&delayMax=500&id=42",
+          "status": 200,
+          "delayMs": 329,
+          "elapsedMs": 330
+        },
+        {
+          "id": 43,
+          "kind": "detail",
+          "url": "http://127.0.0.1:49735/api/detail?count=50&delayMin=300&delayMax=500&id=43",
+          "status": 200,
+          "delayMs": 484,
+          "elapsedMs": 485
+        },
+        {
+          "id": 43,
+          "kind": "comments",
+          "url": "http://127.0.0.1:49735/api/comments?count=50&delayMin=300&delayMax=500&id=43",
+          "status": 200,
+          "delayMs": 366,
+          "elapsedMs": 367
+        },
+        {
+          "id": 44,
+          "kind": "detail",
+          "url": "http://127.0.0.1:49735/api/detail?count=50&delayMin=300&delayMax=500&id=44",
+          "status": 200,
+          "delayMs": 320,
+          "elapsedMs": 321
+        },
+        {
+          "id": 44,
+          "kind": "comments",
+          "url": "http://127.0.0.1:49735/api/comments?count=50&delayMin=300&delayMax=500&id=44",
+          "status": 200,
+          "delayMs": 403,
+          "elapsedMs": 404
+        },
+        {
+          "id": 45,
+          "kind": "detail",
+          "url": "http://127.0.0.1:49735/api/detail?count=50&delayMin=300&delayMax=500&id=45",
+          "status": 200,
+          "delayMs": 357,
+          "elapsedMs": 357
+        },
+        {
+          "id": 45,
+          "kind": "comments",
+          "url": "http://127.0.0.1:49735/api/comments?count=50&delayMin=300&delayMax=500&id=45",
+          "status": 200,
+          "delayMs": 440,
+          "elapsedMs": 441
+        },
+        {
+          "id": 46,
+          "kind": "detail",
+          "url": "http://127.0.0.1:49735/api/detail?count=50&delayMin=300&delayMax=500&id=46",
+          "status": 200,
+          "delayMs": 394,
+          "elapsedMs": 395
+        },
+        {
+          "id": 46,
+          "kind": "comments",
+          "url": "http://127.0.0.1:49735/api/comments?count=50&delayMin=300&delayMax=500&id=46",
+          "status": 200,
+          "delayMs": 477,
+          "elapsedMs": 478
+        },
+        {
+          "id": 47,
+          "kind": "detail",
+          "url": "http://127.0.0.1:49735/api/detail?count=50&delayMin=300&delayMax=500&id=47",
+          "status": 200,
+          "delayMs": 431,
+          "elapsedMs": 432
+        },
+        {
+          "id": 47,
+          "kind": "comments",
+          "url": "http://127.0.0.1:49735/api/comments?count=50&delayMin=300&delayMax=500&id=47",
+          "status": 200,
+          "delayMs": 313,
+          "elapsedMs": 314
+        },
+        {
+          "id": 48,
+          "kind": "detail",
+          "url": "http://127.0.0.1:49735/api/detail?count=50&delayMin=300&delayMax=500&id=48",
+          "status": 200,
+          "delayMs": 468,
+          "elapsedMs": 469
+        },
+        {
+          "id": 48,
+          "kind": "comments",
+          "url": "http://127.0.0.1:49735/api/comments?count=50&delayMin=300&delayMax=500&id=48",
+          "status": 200,
+          "delayMs": 350,
+          "elapsedMs": 351
+        },
+        {
+          "id": 49,
+          "kind": "detail",
+          "url": "http://127.0.0.1:49735/api/detail?count=50&delayMin=300&delayMax=500&id=49",
+          "status": 200,
+          "delayMs": 304,
+          "elapsedMs": 305
+        },
+        {
+          "id": 49,
+          "kind": "comments",
+          "url": "http://127.0.0.1:49735/api/comments?count=50&delayMin=300&delayMax=500&id=49",
+          "status": 200,
+          "delayMs": 387,
+          "elapsedMs": 388
+        },
+        {
+          "id": 50,
+          "kind": "detail",
+          "url": "http://127.0.0.1:49735/api/detail?count=50&delayMin=300&delayMax=500&id=50",
+          "status": 200,
+          "delayMs": 341,
+          "elapsedMs": 342
+        },
+        {
+          "id": 50,
+          "kind": "comments",
+          "url": "http://127.0.0.1:49735/api/comments?count=50&delayMin=300&delayMax=500&id=50",
+          "status": 200,
+          "delayMs": 424,
+          "elapsedMs": 425
+        }
+      ]
+    },
+    {
+      "mode": "selector fallback",
+      "count": 50,
+      "batchCalls": 1,
+      "preparationMs": 321.14,
+      "mcpWallMs": 46406.47,
+      "totalWallMs": 46727.61,
+      "phases": {
+        "click": {
+          "count": 50,
+          "totalMs": 1403.1,
+          "p50Ms": 27.6,
+          "p90Ms": 36.2
+        },
+        "wait": {
+          "count": 50,
+          "totalMs": 23453.4,
+          "p50Ms": 453.6,
+          "p90Ms": 564.9
+        },
+        "extract": {
+          "count": 50,
+          "totalMs": 139.6,
+          "p50Ms": 2.3,
+          "p90Ms": 3.4
+        },
+        "back": {
+          "count": 50,
+          "totalMs": 81.5,
+          "p50Ms": 1.5,
+          "p90Ms": 2.3
+        },
+        "jitter": {
+          "count": 50,
+          "totalMs": 13350.5,
+          "p50Ms": 294.2,
+          "p90Ms": 346.1
+        },
+        "pause": {
+          "count": 50,
+          "totalMs": 7498.7,
+          "p50Ms": 0,
+          "p90Ms": 0
+        },
+        "total": {
+          "count": 50,
+          "totalMs": 46399.4,
+          "p50Ms": 796.6,
+          "p90Ms": 989
+        }
+      },
+      "metrics": {
+        "trustedClicks": 50,
+        "untrustedClicks": 0,
+        "requests": 100,
+        "maxOpenDetails": 1
+      },
+      "items": [
+        {
+          "id": 1,
+          "timings": {
+            "click": 27.7,
+            "wait": 427.9,
+            "extract": 2.2,
+            "back": 1.2,
+            "jitter": 318.7,
+            "total": 784.9
+          },
+          "nativeClick": true,
+          "textChars": 175
+        },
+        {
+          "id": 2,
+          "timings": {
+            "click": 22.3,
+            "wait": 564.9,
+            "extract": 3.4,
+            "back": 1.3,
+            "jitter": 337.5,
+            "total": 935.2
+          },
+          "nativeClick": true,
+          "textChars": 191
+        },
+        {
+          "id": 3,
+          "timings": {
+            "click": 16.7,
+            "wait": 499.9,
+            "extract": 2.3,
+            "back": 1.8,
+            "jitter": 229.9,
+            "total": 757.9
+          },
+          "nativeClick": true,
+          "textChars": 175
+        },
+        {
+          "id": 4,
+          "timings": {
+            "click": 25.8,
+            "wait": 453.5,
+            "extract": 2.4,
+            "back": 1.4,
+            "jitter": 161.4,
+            "total": 652.7
+          },
+          "nativeClick": true,
+          "textChars": 191
+        },
+        {
+          "id": 5,
+          "timings": {
+            "click": 26.7,
+            "wait": 615.8,
+            "extract": 1.8,
+            "back": 1.4,
+            "jitter": 336.4,
+            "total": 989
+          },
+          "nativeClick": true,
+          "textChars": 175
+        },
+        {
+          "id": 6,
+          "timings": {
+            "click": 24,
+            "wait": 408.9,
+            "extract": 3,
+            "back": 1.5,
+            "jitter": 331,
+            "total": 775.9
+          },
+          "nativeClick": true,
+          "textChars": 191
+        },
+        {
+          "id": 7,
+          "timings": {
+            "click": 33.7,
+            "wait": 446.7,
+            "extract": 2,
+            "back": 1.4,
+            "jitter": 304.3,
+            "total": 796
+          },
+          "nativeClick": true,
+          "textChars": 175
+        },
+        {
+          "id": 8,
+          "timings": {
+            "click": 19.5,
+            "wait": 483.1,
+            "extract": 2.3,
+            "back": 1.4,
+            "jitter": 258.9,
+            "total": 774.7
+          },
+          "nativeClick": true,
+          "textChars": 191
+        },
+        {
+          "id": 9,
+          "timings": {
+            "click": 28.7,
+            "wait": 438,
+            "extract": 2,
+            "back": 2.2,
+            "jitter": 190.2,
+            "total": 668.9
+          },
+          "nativeClick": true,
+          "textChars": 175
+        },
+        {
+          "id": 10,
+          "timings": {
+            "click": 24.6,
+            "wait": 475.5,
+            "extract": 2.5,
+            "back": 1.4,
+            "jitter": 188.3,
+            "pause": 1693.9,
+            "total": 2394
+          },
+          "nativeClick": true,
+          "textChars": 195
+        },
+        {
+          "id": 11,
+          "timings": {
+            "click": 24.1,
+            "wait": 395.3,
+            "extract": 1.8,
+            "back": 1.2,
+            "jitter": 334.9,
+            "total": 765.5
+          },
+          "nativeClick": true,
+          "textChars": 179
+        },
+        {
+          "id": 12,
+          "timings": {
+            "click": 29.3,
+            "wait": 428.4,
+            "extract": 2.7,
+            "back": 1.7,
+            "jitter": 350.8,
+            "total": 821.5
+          },
+          "nativeClick": true,
+          "textChars": 195
+        },
+        {
+          "id": 13,
+          "timings": {
+            "click": 30.8,
+            "wait": 462.6,
+            "extract": 2.1,
+            "back": 1.3,
+            "jitter": 288.4,
+            "total": 790.8
+          },
+          "nativeClick": true,
+          "textChars": 179
+        },
+        {
+          "id": 14,
+          "timings": {
+            "click": 29.5,
+            "wait": 503,
+            "extract": 2.2,
+            "back": 1.6,
+            "jitter": 305.9,
+            "total": 849.3
+          },
+          "nativeClick": true,
+          "textChars": 195
+        },
+        {
+          "id": 15,
+          "timings": {
+            "click": 20.7,
+            "wait": 459.7,
+            "extract": 2.3,
+            "back": 1.3,
+            "jitter": 183,
+            "total": 675
+          },
+          "nativeClick": true,
+          "textChars": 179
+        },
+        {
+          "id": 16,
+          "timings": {
+            "click": 30.4,
+            "wait": 597.4,
+            "extract": 1.9,
+            "back": 1.7,
+            "jitter": 179.5,
+            "total": 818.6
+          },
+          "nativeClick": true,
+          "textChars": 195
+        },
+        {
+          "id": 17,
+          "timings": {
+            "click": 19.9,
+            "wait": 411.3,
+            "extract": 13.8,
+            "back": 3.2,
+            "jitter": 147.6,
+            "total": 610.1
+          },
+          "nativeClick": true,
+          "textChars": 179
+        },
+        {
+          "id": 18,
+          "timings": {
+            "click": 30.9,
+            "wait": 450,
+            "extract": 2.5,
+            "back": 1.6,
+            "jitter": 325.5,
+            "total": 816.9
+          },
+          "nativeClick": true,
+          "textChars": 195
+        },
+        {
+          "id": 19,
+          "timings": {
+            "click": 29.8,
+            "wait": 486.6,
+            "extract": 2.4,
+            "back": 1.7,
+            "jitter": 199.9,
+            "total": 728.3
+          },
+          "nativeClick": true,
+          "textChars": 179
+        },
+        {
+          "id": 20,
+          "timings": {
+            "click": 21.8,
+            "wait": 564.9,
+            "extract": 3.1,
+            "back": 1.4,
+            "jitter": 333,
+            "pause": 1704.3,
+            "total": 2636.1
+          },
+          "nativeClick": true,
+          "textChars": 195
+        },
+        {
+          "id": 21,
+          "timings": {
+            "click": 20.5,
+            "wait": 485.2,
+            "extract": 2.6,
+            "back": 2.3,
+            "jitter": 351.5,
+            "total": 900.8
+          },
+          "nativeClick": true,
+          "textChars": 179
+        },
+        {
+          "id": 22,
+          "timings": {
+            "click": 22.2,
+            "wait": 400.5,
+            "extract": 3.3,
+            "back": 2.3,
+            "jitter": 296.2,
+            "total": 732.6
+          },
+          "nativeClick": true,
+          "textChars": 195
+        },
+        {
+          "id": 23,
+          "timings": {
+            "click": 29.5,
+            "wait": 435.7,
+            "extract": 3.5,
+            "back": 1.4,
+            "jitter": 326.9,
+            "total": 803.4
+          },
+          "nativeClick": true,
+          "textChars": 179
+        },
+        {
+          "id": 24,
+          "timings": {
+            "click": 27.3,
+            "wait": 468,
+            "extract": 2.2,
+            "back": 1.4,
+            "jitter": 294.3,
+            "total": 801.3
+          },
+          "nativeClick": true,
+          "textChars": 195
+        },
+        {
+          "id": 25,
+          "timings": {
+            "click": 35.1,
+            "wait": 428.9,
+            "extract": 3.4,
+            "back": 2.1,
+            "jitter": 186.7,
+            "total": 666.8
+          },
+          "nativeClick": true,
+          "textChars": 179
+        },
+        {
+          "id": 26,
+          "timings": {
+            "click": 23.4,
+            "wait": 464.4,
+            "extract": 2.5,
+            "back": 1.7,
+            "jitter": 369.7,
+            "total": 869.9
+          },
+          "nativeClick": true,
+          "textChars": 195
+        },
+        {
+          "id": 27,
+          "timings": {
+            "click": 28.1,
+            "wait": 631.7,
+            "extract": 2,
+            "back": 1.3,
+            "jitter": 190.3,
+            "total": 861.1
+          },
+          "nativeClick": true,
+          "textChars": 179
+        },
+        {
+          "id": 28,
+          "timings": {
+            "click": 29.8,
+            "wait": 419.3,
+            "extract": 2.3,
+            "back": 1.3,
+            "jitter": 293.1,
+            "total": 754.8
+          },
+          "nativeClick": true,
+          "textChars": 195
+        },
+        {
+          "id": 29,
+          "timings": {
+            "click": 28.3,
+            "wait": 453,
+            "extract": 5.2,
+            "back": 2.6,
+            "jitter": 187,
+            "total": 684.2
+          },
+          "nativeClick": true,
+          "textChars": 179
+        },
+        {
+          "id": 30,
+          "timings": {
+            "click": 26.4,
+            "wait": 528.4,
+            "extract": 2.3,
+            "back": 2.3,
+            "jitter": 171.7,
+            "pause": 2127.5,
+            "total": 2888
+          },
+          "nativeClick": true,
+          "textChars": 195
+        },
+        {
+          "id": 31,
+          "timings": {
+            "click": 36.2,
+            "wait": 446.8,
+            "extract": 3,
+            "back": 1.2,
+            "jitter": 367.4,
+            "total": 862.6
+          },
+          "nativeClick": true,
+          "textChars": 179
+        },
+        {
+          "id": 32,
+          "timings": {
+            "click": 19.4,
+            "wait": 480.7,
+            "extract": 2.5,
+            "back": 1.6,
+            "jitter": 329.8,
+            "total": 842.6
+          },
+          "nativeClick": true,
+          "textChars": 195
+        },
+        {
+          "id": 33,
+          "timings": {
+            "click": 74.4,
+            "wait": 406.8,
+            "extract": 2.4,
+            "back": 1.3,
+            "jitter": 200.4,
+            "total": 699
+          },
+          "nativeClick": true,
+          "textChars": 179
+        },
+        {
+          "id": 34,
+          "timings": {
+            "click": 34.5,
+            "wait": 438.2,
+            "extract": 2.2,
+            "back": 1.5,
+            "jitter": 327.3,
+            "total": 813.6
+          },
+          "nativeClick": true,
+          "textChars": 195
+        },
+        {
+          "id": 35,
+          "timings": {
+            "click": 20.7,
+            "wait": 478.8,
+            "extract": 5.3,
+            "back": 1.8,
+            "jitter": 184.4,
+            "total": 703.6
+          },
+          "nativeClick": true,
+          "textChars": 179
+        },
+        {
+          "id": 36,
+          "timings": {
+            "click": 28.4,
+            "wait": 429.5,
+            "extract": 3.1,
+            "back": 2.1,
+            "jitter": 261.9,
+            "total": 733.1
+          },
+          "nativeClick": true,
+          "textChars": 195
+        },
+        {
+          "id": 37,
+          "timings": {
+            "click": 28.5,
+            "wait": 585.6,
+            "extract": 2.4,
+            "back": 1.4,
+            "jitter": 379.3,
+            "total": 1007.7
+          },
+          "nativeClick": true,
+          "textChars": 179
+        },
+        {
+          "id": 38,
+          "timings": {
+            "click": 19.1,
+            "wait": 506.3,
+            "extract": 2.1,
+            "back": 1.3,
+            "jitter": 346.1,
+            "total": 881.4
+          },
+          "nativeClick": true,
+          "textChars": 195
+        },
+        {
+          "id": 39,
+          "timings": {
+            "click": 27.9,
+            "wait": 421.4,
+            "extract": 2.2,
+            "back": 1.7,
+            "jitter": 191.5,
+            "total": 653.1
+          },
+          "nativeClick": true,
+          "textChars": 179
+        },
+        {
+          "id": 40,
+          "timings": {
+            "click": 21.2,
+            "wait": 459.7,
+            "extract": 2.3,
+            "back": 1.1,
+            "jitter": 241.1,
+            "pause": 1973,
+            "total": 2709.4
+          },
+          "nativeClick": true,
+          "textChars": 195
+        },
+        {
+          "id": 41,
+          "timings": {
+            "click": 26.1,
+            "wait": 502.2,
+            "extract": 1.8,
+            "back": 1.3,
+            "jitter": 257.4,
+            "total": 796.6
+          },
+          "nativeClick": true,
+          "textChars": 179
+        },
+        {
+          "id": 42,
+          "timings": {
+            "click": 20.7,
+            "wait": 453.6,
+            "extract": 2.6,
+            "back": 1.9,
+            "jitter": 330.8,
+            "total": 817
+          },
+          "nativeClick": true,
+          "textChars": 195
+        },
+        {
+          "id": 43,
+          "timings": {
+            "click": 40.3,
+            "wait": 489.6,
+            "extract": 2.2,
+            "back": 1.3,
+            "jitter": 306.5,
+            "total": 847.1
+          },
+          "nativeClick": true,
+          "textChars": 179
+        },
+        {
+          "id": 44,
+          "timings": {
+            "click": 27.6,
+            "wait": 405,
+            "extract": 2.3,
+            "back": 1.1,
+            "jitter": 343.1,
+            "total": 786.7
+          },
+          "nativeClick": true,
+          "textChars": 195
+        },
+        {
+          "id": 45,
+          "timings": {
+            "click": 39.4,
+            "wait": 442.7,
+            "extract": 2.7,
+            "back": 1.6,
+            "jitter": 185.3,
+            "total": 681.9
+          },
+          "nativeClick": true,
+          "textChars": 179
+        },
+        {
+          "id": 46,
+          "timings": {
+            "click": 27.2,
+            "wait": 482.4,
+            "extract": 2.6,
+            "back": 1.7,
+            "jitter": 294.2,
+            "total": 816.9
+          },
+          "nativeClick": true,
+          "textChars": 195
+        },
+        {
+          "id": 47,
+          "timings": {
+            "click": 37.6,
+            "wait": 436.8,
+            "extract": 2.3,
+            "back": 1.2,
+            "jitter": 331.7,
+            "total": 818.7
+          },
+          "nativeClick": true,
+          "textChars": 179
+        },
+        {
+          "id": 48,
+          "timings": {
+            "click": 28,
+            "wait": 477.5,
+            "extract": 3.2,
+            "back": 1.6,
+            "jitter": 321.5,
+            "total": 839.1
+          },
+          "nativeClick": true,
+          "textChars": 195
+        },
+        {
+          "id": 49,
+          "timings": {
+            "click": 21.7,
+            "wait": 393.7,
+            "extract": 2.1,
+            "back": 1.9,
+            "jitter": 178.3,
+            "total": 606.6
+          },
+          "nativeClick": true,
+          "textChars": 179
+        },
+        {
+          "id": 50,
+          "timings": {
+            "click": 36.7,
+            "wait": 427.6,
+            "extract": 2.3,
+            "back": 2.5,
+            "total": 478.5
+          },
+          "nativeClick": true,
+          "textChars": 195
+        }
+      ],
+      "requests": [
+        {
+          "id": 1,
+          "kind": "detail",
+          "url": "http://127.0.0.1:51123/api/detail?count=50&delayMin=300&delayMax=500&id=1",
+          "status": 200,
+          "delayMs": 337,
+          "elapsedMs": 338
+        },
+        {
+          "id": 1,
+          "kind": "comments",
+          "url": "http://127.0.0.1:51123/api/comments?count=50&delayMin=300&delayMax=500&id=1",
+          "status": 200,
+          "delayMs": 420,
+          "elapsedMs": 420
+        },
+        {
+          "id": 2,
+          "kind": "detail",
+          "url": "http://127.0.0.1:51123/api/detail?count=50&delayMin=300&delayMax=500&id=2",
+          "status": 200,
+          "delayMs": 374,
+          "elapsedMs": 375
+        },
+        {
+          "id": 2,
+          "kind": "comments",
+          "url": "http://127.0.0.1:51123/api/comments?count=50&delayMin=300&delayMax=500&id=2",
+          "status": 200,
+          "delayMs": 457,
+          "elapsedMs": 458
+        },
+        {
+          "id": 3,
+          "kind": "detail",
+          "url": "http://127.0.0.1:51123/api/detail?count=50&delayMin=300&delayMax=500&id=3",
+          "status": 200,
+          "delayMs": 411,
+          "elapsedMs": 412
+        },
+        {
+          "id": 3,
+          "kind": "comments",
+          "url": "http://127.0.0.1:51123/api/comments?count=50&delayMin=300&delayMax=500&id=3",
+          "status": 200,
+          "delayMs": 494,
+          "elapsedMs": 495
+        },
+        {
+          "id": 4,
+          "kind": "detail",
+          "url": "http://127.0.0.1:51123/api/detail?count=50&delayMin=300&delayMax=500&id=4",
+          "status": 200,
+          "delayMs": 448,
+          "elapsedMs": 448
+        },
+        {
+          "id": 4,
+          "kind": "comments",
+          "url": "http://127.0.0.1:51123/api/comments?count=50&delayMin=300&delayMax=500&id=4",
+          "status": 200,
+          "delayMs": 330,
+          "elapsedMs": 331
+        },
+        {
+          "id": 5,
+          "kind": "detail",
+          "url": "http://127.0.0.1:51123/api/detail?count=50&delayMin=300&delayMax=500&id=5",
+          "status": 200,
+          "delayMs": 485,
+          "elapsedMs": 486
+        },
+        {
+          "id": 5,
+          "kind": "comments",
+          "url": "http://127.0.0.1:51123/api/comments?count=50&delayMin=300&delayMax=500&id=5",
+          "status": 200,
+          "delayMs": 367,
+          "elapsedMs": 368
+        },
+        {
+          "id": 6,
+          "kind": "detail",
+          "url": "http://127.0.0.1:51123/api/detail?count=50&delayMin=300&delayMax=500&id=6",
+          "status": 200,
+          "delayMs": 321,
+          "elapsedMs": 322
+        },
+        {
+          "id": 6,
+          "kind": "comments",
+          "url": "http://127.0.0.1:51123/api/comments?count=50&delayMin=300&delayMax=500&id=6",
+          "status": 200,
+          "delayMs": 404,
+          "elapsedMs": 405
+        },
+        {
+          "id": 7,
+          "kind": "detail",
+          "url": "http://127.0.0.1:51123/api/detail?count=50&delayMin=300&delayMax=500&id=7",
+          "status": 200,
+          "delayMs": 358,
+          "elapsedMs": 359
+        },
+        {
+          "id": 7,
+          "kind": "comments",
+          "url": "http://127.0.0.1:51123/api/comments?count=50&delayMin=300&delayMax=500&id=7",
+          "status": 200,
+          "delayMs": 441,
+          "elapsedMs": 443
+        },
+        {
+          "id": 8,
+          "kind": "detail",
+          "url": "http://127.0.0.1:51123/api/detail?count=50&delayMin=300&delayMax=500&id=8",
+          "status": 200,
+          "delayMs": 395,
+          "elapsedMs": 396
+        },
+        {
+          "id": 8,
+          "kind": "comments",
+          "url": "http://127.0.0.1:51123/api/comments?count=50&delayMin=300&delayMax=500&id=8",
+          "status": 200,
+          "delayMs": 478,
+          "elapsedMs": 479
+        },
+        {
+          "id": 9,
+          "kind": "detail",
+          "url": "http://127.0.0.1:51123/api/detail?count=50&delayMin=300&delayMax=500&id=9",
+          "status": 200,
+          "delayMs": 432,
+          "elapsedMs": 433
+        },
+        {
+          "id": 9,
+          "kind": "comments",
+          "url": "http://127.0.0.1:51123/api/comments?count=50&delayMin=300&delayMax=500&id=9",
+          "status": 200,
+          "delayMs": 314,
+          "elapsedMs": 315
+        },
+        {
+          "id": 10,
+          "kind": "detail",
+          "url": "http://127.0.0.1:51123/api/detail?count=50&delayMin=300&delayMax=500&id=10",
+          "status": 200,
+          "delayMs": 469,
+          "elapsedMs": 471
+        },
+        {
+          "id": 10,
+          "kind": "comments",
+          "url": "http://127.0.0.1:51123/api/comments?count=50&delayMin=300&delayMax=500&id=10",
+          "status": 200,
+          "delayMs": 351,
+          "elapsedMs": 352
+        },
+        {
+          "id": 11,
+          "kind": "detail",
+          "url": "http://127.0.0.1:51123/api/detail?count=50&delayMin=300&delayMax=500&id=11",
+          "status": 200,
+          "delayMs": 305,
+          "elapsedMs": 306
+        },
+        {
+          "id": 11,
+          "kind": "comments",
+          "url": "http://127.0.0.1:51123/api/comments?count=50&delayMin=300&delayMax=500&id=11",
+          "status": 200,
+          "delayMs": 388,
+          "elapsedMs": 389
+        },
+        {
+          "id": 12,
+          "kind": "detail",
+          "url": "http://127.0.0.1:51123/api/detail?count=50&delayMin=300&delayMax=500&id=12",
+          "status": 200,
+          "delayMs": 342,
+          "elapsedMs": 343
+        },
+        {
+          "id": 12,
+          "kind": "comments",
+          "url": "http://127.0.0.1:51123/api/comments?count=50&delayMin=300&delayMax=500&id=12",
+          "status": 200,
+          "delayMs": 425,
+          "elapsedMs": 426
+        },
+        {
+          "id": 13,
+          "kind": "detail",
+          "url": "http://127.0.0.1:51123/api/detail?count=50&delayMin=300&delayMax=500&id=13",
+          "status": 200,
+          "delayMs": 379,
+          "elapsedMs": 381
+        },
+        {
+          "id": 13,
+          "kind": "comments",
+          "url": "http://127.0.0.1:51123/api/comments?count=50&delayMin=300&delayMax=500&id=13",
+          "status": 200,
+          "delayMs": 462,
+          "elapsedMs": 462
+        },
+        {
+          "id": 14,
+          "kind": "detail",
+          "url": "http://127.0.0.1:51123/api/detail?count=50&delayMin=300&delayMax=500&id=14",
+          "status": 200,
+          "delayMs": 416,
+          "elapsedMs": 417
+        },
+        {
+          "id": 14,
+          "kind": "comments",
+          "url": "http://127.0.0.1:51123/api/comments?count=50&delayMin=300&delayMax=500&id=14",
+          "status": 200,
+          "delayMs": 499,
+          "elapsedMs": 499
+        },
+        {
+          "id": 15,
+          "kind": "detail",
+          "url": "http://127.0.0.1:51123/api/detail?count=50&delayMin=300&delayMax=500&id=15",
+          "status": 200,
+          "delayMs": 453,
+          "elapsedMs": 454
+        },
+        {
+          "id": 15,
+          "kind": "comments",
+          "url": "http://127.0.0.1:51123/api/comments?count=50&delayMin=300&delayMax=500&id=15",
+          "status": 200,
+          "delayMs": 335,
+          "elapsedMs": 336
+        },
+        {
+          "id": 16,
+          "kind": "detail",
+          "url": "http://127.0.0.1:51123/api/detail?count=50&delayMin=300&delayMax=500&id=16",
+          "status": 200,
+          "delayMs": 490,
+          "elapsedMs": 491
+        },
+        {
+          "id": 16,
+          "kind": "comments",
+          "url": "http://127.0.0.1:51123/api/comments?count=50&delayMin=300&delayMax=500&id=16",
+          "status": 200,
+          "delayMs": 372,
+          "elapsedMs": 373
+        },
+        {
+          "id": 17,
+          "kind": "detail",
+          "url": "http://127.0.0.1:51123/api/detail?count=50&delayMin=300&delayMax=500&id=17",
+          "status": 200,
+          "delayMs": 326,
+          "elapsedMs": 327
+        },
+        {
+          "id": 17,
+          "kind": "comments",
+          "url": "http://127.0.0.1:51123/api/comments?count=50&delayMin=300&delayMax=500&id=17",
+          "status": 200,
+          "delayMs": 409,
+          "elapsedMs": 410
+        },
+        {
+          "id": 18,
+          "kind": "detail",
+          "url": "http://127.0.0.1:51123/api/detail?count=50&delayMin=300&delayMax=500&id=18",
+          "status": 200,
+          "delayMs": 363,
+          "elapsedMs": 364
+        },
+        {
+          "id": 18,
+          "kind": "comments",
+          "url": "http://127.0.0.1:51123/api/comments?count=50&delayMin=300&delayMax=500&id=18",
+          "status": 200,
+          "delayMs": 446,
+          "elapsedMs": 446
+        },
+        {
+          "id": 19,
+          "kind": "detail",
+          "url": "http://127.0.0.1:51123/api/detail?count=50&delayMin=300&delayMax=500&id=19",
+          "status": 200,
+          "delayMs": 400,
+          "elapsedMs": 400
+        },
+        {
+          "id": 19,
+          "kind": "comments",
+          "url": "http://127.0.0.1:51123/api/comments?count=50&delayMin=300&delayMax=500&id=19",
+          "status": 200,
+          "delayMs": 483,
+          "elapsedMs": 484
+        },
+        {
+          "id": 20,
+          "kind": "detail",
+          "url": "http://127.0.0.1:51123/api/detail?count=50&delayMin=300&delayMax=500&id=20",
+          "status": 200,
+          "delayMs": 437,
+          "elapsedMs": 437
+        },
+        {
+          "id": 20,
+          "kind": "comments",
+          "url": "http://127.0.0.1:51123/api/comments?count=50&delayMin=300&delayMax=500&id=20",
+          "status": 200,
+          "delayMs": 319,
+          "elapsedMs": 320
+        },
+        {
+          "id": 21,
+          "kind": "detail",
+          "url": "http://127.0.0.1:51123/api/detail?count=50&delayMin=300&delayMax=500&id=21",
+          "status": 200,
+          "delayMs": 474,
+          "elapsedMs": 476
+        },
+        {
+          "id": 21,
+          "kind": "comments",
+          "url": "http://127.0.0.1:51123/api/comments?count=50&delayMin=300&delayMax=500&id=21",
+          "status": 200,
+          "delayMs": 356,
+          "elapsedMs": 356
+        },
+        {
+          "id": 22,
+          "kind": "detail",
+          "url": "http://127.0.0.1:51123/api/detail?count=50&delayMin=300&delayMax=500&id=22",
+          "status": 200,
+          "delayMs": 310,
+          "elapsedMs": 311
+        },
+        {
+          "id": 22,
+          "kind": "comments",
+          "url": "http://127.0.0.1:51123/api/comments?count=50&delayMin=300&delayMax=500&id=22",
+          "status": 200,
+          "delayMs": 393,
+          "elapsedMs": 394
+        },
+        {
+          "id": 23,
+          "kind": "detail",
+          "url": "http://127.0.0.1:51123/api/detail?count=50&delayMin=300&delayMax=500&id=23",
+          "status": 200,
+          "delayMs": 347,
+          "elapsedMs": 349
+        },
+        {
+          "id": 23,
+          "kind": "comments",
+          "url": "http://127.0.0.1:51123/api/comments?count=50&delayMin=300&delayMax=500&id=23",
+          "status": 200,
+          "delayMs": 430,
+          "elapsedMs": 431
+        },
+        {
+          "id": 24,
+          "kind": "detail",
+          "url": "http://127.0.0.1:51123/api/detail?count=50&delayMin=300&delayMax=500&id=24",
+          "status": 200,
+          "delayMs": 384,
+          "elapsedMs": 386
+        },
+        {
+          "id": 24,
+          "kind": "comments",
+          "url": "http://127.0.0.1:51123/api/comments?count=50&delayMin=300&delayMax=500&id=24",
+          "status": 200,
+          "delayMs": 467,
+          "elapsedMs": 467
+        },
+        {
+          "id": 25,
+          "kind": "detail",
+          "url": "http://127.0.0.1:51123/api/detail?count=50&delayMin=300&delayMax=500&id=25",
+          "status": 200,
+          "delayMs": 421,
+          "elapsedMs": 421
+        },
+        {
+          "id": 25,
+          "kind": "comments",
+          "url": "http://127.0.0.1:51123/api/comments?count=50&delayMin=300&delayMax=500&id=25",
+          "status": 200,
+          "delayMs": 303,
+          "elapsedMs": 303
+        },
+        {
+          "id": 26,
+          "kind": "detail",
+          "url": "http://127.0.0.1:51123/api/detail?count=50&delayMin=300&delayMax=500&id=26",
+          "status": 200,
+          "delayMs": 458,
+          "elapsedMs": 459
+        },
+        {
+          "id": 26,
+          "kind": "comments",
+          "url": "http://127.0.0.1:51123/api/comments?count=50&delayMin=300&delayMax=500&id=26",
+          "status": 200,
+          "delayMs": 340,
+          "elapsedMs": 341
+        },
+        {
+          "id": 27,
+          "kind": "detail",
+          "url": "http://127.0.0.1:51123/api/detail?count=50&delayMin=300&delayMax=500&id=27",
+          "status": 200,
+          "delayMs": 495,
+          "elapsedMs": 496
+        },
+        {
+          "id": 27,
+          "kind": "comments",
+          "url": "http://127.0.0.1:51123/api/comments?count=50&delayMin=300&delayMax=500&id=27",
+          "status": 200,
+          "delayMs": 377,
+          "elapsedMs": 378
+        },
+        {
+          "id": 28,
+          "kind": "detail",
+          "url": "http://127.0.0.1:51123/api/detail?count=50&delayMin=300&delayMax=500&id=28",
+          "status": 200,
+          "delayMs": 331,
+          "elapsedMs": 331
+        },
+        {
+          "id": 28,
+          "kind": "comments",
+          "url": "http://127.0.0.1:51123/api/comments?count=50&delayMin=300&delayMax=500&id=28",
+          "status": 200,
+          "delayMs": 414,
+          "elapsedMs": 414
+        },
+        {
+          "id": 29,
+          "kind": "detail",
+          "url": "http://127.0.0.1:51123/api/detail?count=50&delayMin=300&delayMax=500&id=29",
+          "status": 200,
+          "delayMs": 368,
+          "elapsedMs": 369
+        },
+        {
+          "id": 29,
+          "kind": "comments",
+          "url": "http://127.0.0.1:51123/api/comments?count=50&delayMin=300&delayMax=500&id=29",
+          "status": 200,
+          "delayMs": 451,
+          "elapsedMs": 451
+        },
+        {
+          "id": 30,
+          "kind": "detail",
+          "url": "http://127.0.0.1:51123/api/detail?count=50&delayMin=300&delayMax=500&id=30",
+          "status": 200,
+          "delayMs": 405,
+          "elapsedMs": 406
+        },
+        {
+          "id": 30,
+          "kind": "comments",
+          "url": "http://127.0.0.1:51123/api/comments?count=50&delayMin=300&delayMax=500&id=30",
+          "status": 200,
+          "delayMs": 488,
+          "elapsedMs": 489
+        },
+        {
+          "id": 31,
+          "kind": "detail",
+          "url": "http://127.0.0.1:51123/api/detail?count=50&delayMin=300&delayMax=500&id=31",
+          "status": 200,
+          "delayMs": 442,
+          "elapsedMs": 442
+        },
+        {
+          "id": 31,
+          "kind": "comments",
+          "url": "http://127.0.0.1:51123/api/comments?count=50&delayMin=300&delayMax=500&id=31",
+          "status": 200,
+          "delayMs": 324,
+          "elapsedMs": 324
+        },
+        {
+          "id": 32,
+          "kind": "detail",
+          "url": "http://127.0.0.1:51123/api/detail?count=50&delayMin=300&delayMax=500&id=32",
+          "status": 200,
+          "delayMs": 479,
+          "elapsedMs": 479
+        },
+        {
+          "id": 32,
+          "kind": "comments",
+          "url": "http://127.0.0.1:51123/api/comments?count=50&delayMin=300&delayMax=500&id=32",
+          "status": 200,
+          "delayMs": 361,
+          "elapsedMs": 362
+        },
+        {
+          "id": 33,
+          "kind": "detail",
+          "url": "http://127.0.0.1:51123/api/detail?count=50&delayMin=300&delayMax=500&id=33",
+          "status": 200,
+          "delayMs": 315,
+          "elapsedMs": 316
+        },
+        {
+          "id": 33,
+          "kind": "comments",
+          "url": "http://127.0.0.1:51123/api/comments?count=50&delayMin=300&delayMax=500&id=33",
+          "status": 200,
+          "delayMs": 398,
+          "elapsedMs": 400
+        },
+        {
+          "id": 34,
+          "kind": "detail",
+          "url": "http://127.0.0.1:51123/api/detail?count=50&delayMin=300&delayMax=500&id=34",
+          "status": 200,
+          "delayMs": 352,
+          "elapsedMs": 353
+        },
+        {
+          "id": 34,
+          "kind": "comments",
+          "url": "http://127.0.0.1:51123/api/comments?count=50&delayMin=300&delayMax=500&id=34",
+          "status": 200,
+          "delayMs": 435,
+          "elapsedMs": 436
+        },
+        {
+          "id": 35,
+          "kind": "detail",
+          "url": "http://127.0.0.1:51123/api/detail?count=50&delayMin=300&delayMax=500&id=35",
+          "status": 200,
+          "delayMs": 389,
+          "elapsedMs": 390
+        },
+        {
+          "id": 35,
+          "kind": "comments",
+          "url": "http://127.0.0.1:51123/api/comments?count=50&delayMin=300&delayMax=500&id=35",
+          "status": 200,
+          "delayMs": 472,
+          "elapsedMs": 474
+        },
+        {
+          "id": 36,
+          "kind": "detail",
+          "url": "http://127.0.0.1:51123/api/detail?count=50&delayMin=300&delayMax=500&id=36",
+          "status": 200,
+          "delayMs": 426,
+          "elapsedMs": 427
+        },
+        {
+          "id": 36,
+          "kind": "comments",
+          "url": "http://127.0.0.1:51123/api/comments?count=50&delayMin=300&delayMax=500&id=36",
+          "status": 200,
+          "delayMs": 308,
+          "elapsedMs": 309
+        },
+        {
+          "id": 37,
+          "kind": "detail",
+          "url": "http://127.0.0.1:51123/api/detail?count=50&delayMin=300&delayMax=500&id=37",
+          "status": 200,
+          "delayMs": 463,
+          "elapsedMs": 463
+        },
+        {
+          "id": 37,
+          "kind": "comments",
+          "url": "http://127.0.0.1:51123/api/comments?count=50&delayMin=300&delayMax=500&id=37",
+          "status": 200,
+          "delayMs": 345,
+          "elapsedMs": 346
+        },
+        {
+          "id": 38,
+          "kind": "detail",
+          "url": "http://127.0.0.1:51123/api/detail?count=50&delayMin=300&delayMax=500&id=38",
+          "status": 200,
+          "delayMs": 500,
+          "elapsedMs": 500
+        },
+        {
+          "id": 38,
+          "kind": "comments",
+          "url": "http://127.0.0.1:51123/api/comments?count=50&delayMin=300&delayMax=500&id=38",
+          "status": 200,
+          "delayMs": 382,
+          "elapsedMs": 382
+        },
+        {
+          "id": 39,
+          "kind": "detail",
+          "url": "http://127.0.0.1:51123/api/detail?count=50&delayMin=300&delayMax=500&id=39",
+          "status": 200,
+          "delayMs": 336,
+          "elapsedMs": 336
+        },
+        {
+          "id": 39,
+          "kind": "comments",
+          "url": "http://127.0.0.1:51123/api/comments?count=50&delayMin=300&delayMax=500&id=39",
+          "status": 200,
+          "delayMs": 419,
+          "elapsedMs": 420
+        },
+        {
+          "id": 40,
+          "kind": "detail",
+          "url": "http://127.0.0.1:51123/api/detail?count=50&delayMin=300&delayMax=500&id=40",
+          "status": 200,
+          "delayMs": 373,
+          "elapsedMs": 374
+        },
+        {
+          "id": 40,
+          "kind": "comments",
+          "url": "http://127.0.0.1:51123/api/comments?count=50&delayMin=300&delayMax=500&id=40",
+          "status": 200,
+          "delayMs": 456,
+          "elapsedMs": 457
+        },
+        {
+          "id": 41,
+          "kind": "detail",
+          "url": "http://127.0.0.1:51123/api/detail?count=50&delayMin=300&delayMax=500&id=41",
+          "status": 200,
+          "delayMs": 410,
+          "elapsedMs": 411
+        },
+        {
+          "id": 41,
+          "kind": "comments",
+          "url": "http://127.0.0.1:51123/api/comments?count=50&delayMin=300&delayMax=500&id=41",
+          "status": 200,
+          "delayMs": 493,
+          "elapsedMs": 495
+        },
+        {
+          "id": 42,
+          "kind": "detail",
+          "url": "http://127.0.0.1:51123/api/detail?count=50&delayMin=300&delayMax=500&id=42",
+          "status": 200,
+          "delayMs": 447,
+          "elapsedMs": 447
+        },
+        {
+          "id": 42,
+          "kind": "comments",
+          "url": "http://127.0.0.1:51123/api/comments?count=50&delayMin=300&delayMax=500&id=42",
+          "status": 200,
+          "delayMs": 329,
+          "elapsedMs": 330
+        },
+        {
+          "id": 43,
+          "kind": "detail",
+          "url": "http://127.0.0.1:51123/api/detail?count=50&delayMin=300&delayMax=500&id=43",
+          "status": 200,
+          "delayMs": 484,
+          "elapsedMs": 484
+        },
+        {
+          "id": 43,
+          "kind": "comments",
+          "url": "http://127.0.0.1:51123/api/comments?count=50&delayMin=300&delayMax=500&id=43",
+          "status": 200,
+          "delayMs": 366,
+          "elapsedMs": 367
+        },
+        {
+          "id": 44,
+          "kind": "detail",
+          "url": "http://127.0.0.1:51123/api/detail?count=50&delayMin=300&delayMax=500&id=44",
+          "status": 200,
+          "delayMs": 320,
+          "elapsedMs": 321
+        },
+        {
+          "id": 44,
+          "kind": "comments",
+          "url": "http://127.0.0.1:51123/api/comments?count=50&delayMin=300&delayMax=500&id=44",
+          "status": 200,
+          "delayMs": 403,
+          "elapsedMs": 404
+        },
+        {
+          "id": 45,
+          "kind": "detail",
+          "url": "http://127.0.0.1:51123/api/detail?count=50&delayMin=300&delayMax=500&id=45",
+          "status": 200,
+          "delayMs": 357,
+          "elapsedMs": 358
+        },
+        {
+          "id": 45,
+          "kind": "comments",
+          "url": "http://127.0.0.1:51123/api/comments?count=50&delayMin=300&delayMax=500&id=45",
+          "status": 200,
+          "delayMs": 440,
+          "elapsedMs": 441
+        },
+        {
+          "id": 46,
+          "kind": "detail",
+          "url": "http://127.0.0.1:51123/api/detail?count=50&delayMin=300&delayMax=500&id=46",
+          "status": 200,
+          "delayMs": 394,
+          "elapsedMs": 395
+        },
+        {
+          "id": 46,
+          "kind": "comments",
+          "url": "http://127.0.0.1:51123/api/comments?count=50&delayMin=300&delayMax=500&id=46",
+          "status": 200,
+          "delayMs": 477,
+          "elapsedMs": 478
+        },
+        {
+          "id": 47,
+          "kind": "detail",
+          "url": "http://127.0.0.1:51123/api/detail?count=50&delayMin=300&delayMax=500&id=47",
+          "status": 200,
+          "delayMs": 431,
+          "elapsedMs": 432
+        },
+        {
+          "id": 47,
+          "kind": "comments",
+          "url": "http://127.0.0.1:51123/api/comments?count=50&delayMin=300&delayMax=500&id=47",
+          "status": 200,
+          "delayMs": 313,
+          "elapsedMs": 313
+        },
+        {
+          "id": 48,
+          "kind": "detail",
+          "url": "http://127.0.0.1:51123/api/detail?count=50&delayMin=300&delayMax=500&id=48",
+          "status": 200,
+          "delayMs": 468,
+          "elapsedMs": 469
+        },
+        {
+          "id": 48,
+          "kind": "comments",
+          "url": "http://127.0.0.1:51123/api/comments?count=50&delayMin=300&delayMax=500&id=48",
+          "status": 200,
+          "delayMs": 350,
+          "elapsedMs": 351
+        },
+        {
+          "id": 49,
+          "kind": "detail",
+          "url": "http://127.0.0.1:51123/api/detail?count=50&delayMin=300&delayMax=500&id=49",
+          "status": 200,
+          "delayMs": 304,
+          "elapsedMs": 304
+        },
+        {
+          "id": 49,
+          "kind": "comments",
+          "url": "http://127.0.0.1:51123/api/comments?count=50&delayMin=300&delayMax=500&id=49",
+          "status": 200,
+          "delayMs": 387,
+          "elapsedMs": 388
+        },
+        {
+          "id": 50,
+          "kind": "detail",
+          "url": "http://127.0.0.1:51123/api/detail?count=50&delayMin=300&delayMax=500&id=50",
+          "status": 200,
+          "delayMs": 341,
+          "elapsedMs": 342
+        },
+        {
+          "id": 50,
+          "kind": "comments",
+          "url": "http://127.0.0.1:51123/api/comments?count=50&delayMin=300&delayMax=500&id=50",
+          "status": 200,
+          "delayMs": 424,
+          "elapsedMs": 425
+        }
+      ]
+    }
+  ],
+  "circuitBreakers": [
+    {
+      "type": "HTTP_461",
+      "completed": 2,
+      "mcpWallMs": 2202.92,
+      "circuitBreakerMs": 12,
+      "mode": "human",
+      "highestClickedItem": 3,
+      "errorCode": "CHALLENGE"
+    },
+    {
+      "type": "CAPTCHA",
+      "completed": 1,
+      "mcpWallMs": 1205.76,
+      "circuitBreakerMs": 11,
+      "mode": "human",
+      "highestClickedItem": 2,
+      "errorCode": "CHALLENGE"
+    }
+  ],
+  "toolRegression": {
+    "driver": "real Chrome via TabFerre MCP",
+    "ok": true,
+    "actions": [
+      {
+        "action": "open",
+        "ok": true,
+        "elapsedMs": 34.97
+      },
+      {
+        "action": "snapshot",
+        "ok": true,
+        "elapsedMs": 203.49
+      },
+      {
+        "action": "keep_live",
+        "ok": true,
+        "elapsedMs": 3.03
+      },
+      {
+        "action": "wait",
+        "ok": true,
+        "elapsedMs": 6.64
+      },
+      {
+        "action": "snapshot",
+        "ok": true,
+        "elapsedMs": 20.91
+      },
+      {
+        "action": "click",
+        "ok": true,
+        "elapsedMs": 33.17
+      },
+      {
+        "action": "wait",
+        "ok": true,
+        "elapsedMs": 342.86
+      },
+      {
+        "action": "wait",
+        "ok": true,
+        "elapsedMs": 81.65
+      },
+      {
+        "action": "read",
+        "ok": true,
+        "elapsedMs": 5.01
+      },
+      {
+        "action": "run",
+        "ok": true,
+        "elapsedMs": 8.89
+      },
+      {
+        "action": "back",
+        "ok": true,
+        "elapsedMs": 4.02
+      },
+      {
+        "action": "close",
+        "ok": true,
+        "elapsedMs": 16.82
+      },
+      {
+        "action": "round_end",
+        "ok": true,
+        "elapsedMs": 0.77
+      }
+    ],
+    "pageXhrs": 2
+  },
+  "realSiteSmoke": {
+    "entryUrl": "https://www.xiaohongshu.com/explore",
+    "outcome": "blocked-by-homepage-challenge",
+    "notesClicked": 0,
+    "notesCollected": 0,
+    "snapshotError": "COMMAND_TIMEOUT at the 18s extension deadline",
+    "readError": "CHALLENGE (url, element)",
+    "handoff": {
+      "path": "read detects CHALLENGE; agent immediately invokes handoff",
+      "mode": "human"
+    },
+    "noteApiInventory": null,
+    "perNoteTimings": null
+  }
+}
