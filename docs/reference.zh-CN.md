@@ -152,7 +152,7 @@ claude mcp add --scope user --transport stdio tab-ferre -- "/绝对路径/node" 
 
 `tab_ferre_run` 用一次调用执行最多 20 个顺序动作（`steps: [{"action":"fill","args":{...}}, ...]`），首个失败即停并返回已完成结果，适合 fill → click → wait 这类短序列；部分失败以 `{"ok":false,"completed":N,"failed":{...}}` 返回，而不是 `isError`，便于读取已完成的部分；`screenshot` 和 `pdf` 仍用单独工具。`tab_ferre_snapshot` 返回的 `snapshotId` 可在下一次调用时作为 `since` 传入，只返回 `added`、`removed`、`changed` 节点；`since` 失效（文档变化或不是最近一次快照）时返回完整快照并带 `sinceStale: true`。默认 MCP 暴露全部工具；设置 `TAB_FERRE_MCP_PROFILE=core` 可以只暴露日常导航、观察、交互和轮次工具，减少客户端上下文占用。
 
-工具失败时返回 `isError`，内容为 `{"error":"...","code":"..."}`；`code` 是稳定标识（例如 `DOCUMENT_LOADING`、`HUMAN_CONTROL`、`CHALLENGE`、`TAB_BUSY`、`QUOTA_EXCEEDED`、`OUTCOME_UNKNOWN`、`RESULT_TOO_LARGE`），可据此决定重新快照、重试或交给人工，不要依赖错误文案。`CHALLENGE` 表示页面进入了验证码或人机验证：TabFerre 会立即把标签交给用户，Agent 应停止操作并等待，不要重试。`RESULT_TOO_LARGE` 表示截图或 PDF 超过桥接上限，改用视口截图、JPEG 或更低质量。`tab_ferre_inspect` 可传 `sections`（`logs`、`ax`、`console`、`errors`）只取需要的字段。`console`/`errors` 在首次请求时才开启诊断，之前的消息不会补发。CLI 的文本错误格式为 `tab-ferre: [CODE] ...`；安装、更新命令传入 `--json` 时，失败输出为包含 `ok: false`、`state`、`code`、`error` 的 JSON。
+工具失败时返回 `isError`，内容为 `{"error":"...","code":"..."}`；`code` 是稳定标识（例如 `DOCUMENT_LOADING`、`HUMAN_CONTROL`、`CHALLENGE`、`TAB_BUSY`、`QUOTA_EXCEEDED`、`OUTCOME_UNKNOWN`、`RESULT_TOO_LARGE`），可据此决定重新快照、重试或交给人工，不要依赖错误文案。`CHALLENGE` 表示页面进入了验证码或人机验证：TabFerre 会停止 Agent 操作并发起自动交接。若无法确认调试连接已释放或页面控制权已切换，错误会明确报告交接未确认，而不是宣称成功。Agent 应停止操作、等待人工处理，不要重试。`RESULT_TOO_LARGE` 表示截图或 PDF 超过桥接上限，改用视口截图、JPEG 或更低质量。`tab_ferre_inspect` 可传 `sections`（`logs`、`ax`、`console`、`errors`）只取需要的字段。`console`/`errors` 在首次请求时才开启诊断，之前的消息不会补发。CLI 的文本错误格式为 `tab-ferre: [CODE] ...`；安装、更新命令传入 `--json` 时，失败输出为包含 `ok: false`、`state`、`code`、`error` 的 JSON。
 
 ## YAML 流程（内部）
 
@@ -204,7 +204,7 @@ steps:
 
 安装与更新由 `src/setup.js`、`src/update.js` 编排，`src/runtime.js` 负责暂存、切换和恢复运行时，`src/install-state.js` 负责安装锁。JSON 读取和私有文件的原子写入统一在 `src/files.js`；稳定启动器 `src/native-launcher.cjs` 保持独立，以便在运行时无法加载时恢复旧版。Node 端协议号由 `src/config.js` 从 `package.json` 的 `tabFerre.protocol` 读取；扩展协议通过测试检查一致性。
 
-扩展侧 `extension/managed-tabs.js` 统一拥有后台标签的串行操作、等待、驱动生命周期、文档校验、控件隐藏恢复和控制权切换；`command.js` 拥有单次执行的时限、浏览器调用失效和有界清理，`input.js` 统一焦点输入与元素输入的键码、IME 分段、节奏和单事件时限；`connection.js` 负责通过 native messaging 自动连接与消息传递，`worker.js` 是扩展启动入口。命令超时后先退出旧执行、清理输入窗口和观察控件，再交给下一条命令；已经发送到 Chrome 的动作仍可能执行，需重新观察。等待只重试文档加载中的观察，验证码、文档变化等错误立即传播；检测到验证码时还会把该标签交给用户。动作清单集中在 `src/actions.js`，MCP 工具、Skill 允许清单和扩展动作集合由 `test/actions.test.js` 校验一致。标签状态通过 module 的操作与清单 interface 观察，内部集合和 CDP 编排不向调用方开放。
+扩展侧 `extension/managed-tabs.js` 统一拥有后台标签的串行操作、等待、驱动生命周期、文档校验、控件隐藏恢复和控制权切换；`command.js` 拥有单次执行的时限、浏览器调用失效和有界清理，`input.js` 统一焦点输入与元素输入的键码、IME 分段、节奏和单事件时限；`connection.js` 负责通过 native messaging 自动连接与消息传递，`worker.js` 是扩展启动入口。命令超时后先退出旧执行、清理输入窗口和观察控件，再交给下一条命令；已经发送到 Chrome 的动作仍可能执行，需重新观察。等待只重试文档加载中的观察，验证码、文档变化等错误立即传播。验证码交接保留标签的串行队列位置，使用独立且有界的命令预算；调试连接释放或页面控制权切换失败时，明确报告交接未确认。动作清单集中在 `src/actions.js`，MCP 工具、Skill 允许清单和扩展动作集合由 `test/actions.test.js` 校验一致。标签状态通过 module 的操作与清单 interface 观察，内部集合和 CDP 编排不向调用方开放。
 
 运行 `npm test` 验证。测试在独立临时目录中运行真实的 host、socket、CLI 和安装后的运行时，覆盖 Node 引导与校验、安装结果、空闲更新切换、扩展协议兼容、启动失败恢复。`test/workspace.test.js` 用内存 session store 和 bridge 替身覆盖轮次选择、配额、租约、轮次闲置与扩展清单对账；扩展测试直接 import 生产 module，Chrome、CDP 协议与页面宿主使用 adapter 替身，覆盖原生 AX 数据整理、稳定引用、遮挡与输入校验和控制权。工具清单与动作清单的一致性也有测试检查。测试没有连接真实 Chrome，**不能证明 Chrome 无障碍引擎的实际输出、日常登录态或系统焦点行为**。
 

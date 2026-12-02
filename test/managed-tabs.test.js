@@ -108,6 +108,142 @@ test('a challenge page hands the tab to the human immediately', async context =>
   assert.deepEqual(await tabs.inventory(), [{ id:'first', mode:'agent' }]);
 });
 
+test('emulation snapshot challenges stop input and hand the tab to the human', async context => {
+  const { tabs,host,browserTab,events } = await fixture(context);
+  const challenge = browserTab.dom.window.document.createElement('div');
+  challenge.className = 'captcha-panel';
+  browserTab.dom.window.document.body.append(challenge);
+  await assert.rejects(tabs.execute('first','set',{ setting:'media',value:'dark' }),
+    error => error.code === 'CHALLENGE');
+  assert.deepEqual(await tabs.inventory(), [{ id:'first',mode:'human' }]);
+  assert.ok(events.some(event => event.session === 'first' && event.mode === 'human'));
+  assert.equal(host.attached.has(browserTab.id), false);
+  const document = await host.chrome.tabs.sendMessage(browserTab.id, {
+    type:'page',origin:'https://fixture.test',session:'first',action:'document',args:{}
+  });
+  assert.match(document.error, /not under agent control/);
+  const inputs = host.inputs.length;
+  await assert.rejects(tabs.execute('first','press',{ key:'Escape' }),
+    error => error.code === 'HUMAN_CONTROL');
+  assert.equal(host.inputs.length, inputs);
+});
+
+test('new-tab URL challenges stop input and hand the tab to the human', async context => {
+  const { tabs,host,browserTab,events } = await fixture(context);
+  const { document } = browserTab.dom.window;
+  const link = document.createElement('a');
+  link.href = 'https://fixture.test/detail';
+  link.textContent = 'Detail';
+  document.body.append(link);
+  const ref = (await tabs.execute('first','snapshot')).nodes.find(node => node.role === 'link').ref;
+  const challenge = document.createElement('div');
+  challenge.className = 'captcha-panel';
+  document.body.append(challenge);
+  await assert.rejects(tabs.execute('first','click',{ ref,new_tab:true }),
+    error => error.code === 'CHALLENGE');
+  assert.deepEqual(await tabs.inventory(), [{ id:'first',mode:'human' }]);
+  assert.ok(events.some(event => event.session === 'first' && event.mode === 'human'));
+  assert.equal(host.attached.has(browserTab.id), false);
+  const state = await host.chrome.tabs.sendMessage(browserTab.id, {
+    type:'page',origin:'https://fixture.test',session:'first',action:'document',args:{}
+  });
+  assert.match(state.error, /not under agent control/);
+  const inputs = host.inputs.length;
+  await assert.rejects(tabs.execute('first','press',{ key:'Escape' }),
+    error => error.code === 'HUMAN_CONTROL');
+  assert.equal(host.inputs.length, inputs);
+});
+
+test('a challenge hands off after capture cleanup exhausts the command deadline', async context => {
+  const { tabs,host,browserTab,events } = await fixture(context, { timeouts:{ heavy:250 } });
+  const challenge = browserTab.dom.window.document.createElement('div');
+  challenge.className = 'captcha-panel';
+  browserTab.dom.window.document.body.append(challenge);
+  const send = host.chrome.tabs.sendMessage;
+  let delay = true;
+  host.chrome.tabs.sendMessage = async (id,message,options) => {
+    if (delay && message.action === 'capture-end') {
+      delay = false;
+      await new Promise(resolve => setTimeout(resolve,450));
+    }
+    return send(id,message,options);
+  };
+  context.after(() => { host.chrome.tabs.sendMessage = send; });
+  const snapshot = assert.rejects(tabs.execute('first','snapshot'), error =>
+    error.code === 'CHALLENGE' && /handed off to the human/.test(error.message));
+  const queuedInput = assert.rejects(tabs.execute('first','press',{ key:'Escape' }),
+    error => error.code === 'HUMAN_CONTROL');
+  await Promise.all([snapshot,queuedInput]);
+  assert.deepEqual(await tabs.inventory(), [{ id:'first',mode:'human' }]);
+  assert.ok(events.some(event => event.session === 'first' && event.mode === 'human'));
+  assert.equal(host.attached.has(browserTab.id), false, 'the actual debugger must be detached');
+  assert.equal(browserTab.shadow.querySelector('.dock').dataset.mode, 'human');
+  assert.equal(browserTab.shadow.querySelector('button').textContent, '交还 Agent');
+  const state = await send(browserTab.id, {
+    type:'page',origin:'https://fixture.test',session:'first',action:'document',args:{}
+  });
+  assert.match(state.error, /not under agent control/);
+  const inputs = host.inputs.length;
+  await assert.rejects(tabs.execute('first','press',{ key:'Escape' }),
+    error => error.code === 'HUMAN_CONTROL');
+  assert.equal(host.inputs.length, inputs);
+  challenge.remove();
+  await switchMode(tabs,host,browserTab,'first',browserTab.shadow.querySelector('.dock').dataset.mode);
+  assert.equal(browserTab.shadow.querySelector('.dock').dataset.mode, 'agent');
+  assert.equal(browserTab.shadow.querySelector('button').textContent, '人工接管');
+  const ref = field(await tabs.execute('first','snapshot'));
+  await tabs.execute('first','fill',{ ref,text:'Returned after challenge' });
+  assert.equal(browserTab.dom.window.document.querySelector('input').value, 'Returned after challenge');
+});
+
+test('challenge handoff does not report success when a critical control step fails', async context => {
+  for (const failure of ['detach','control']) await context.test(failure, { timeout:1500 }, async context => {
+    const { tabs,host,browserTab } = await fixture(context, { timeouts:{ handoff:80 } });
+    const challenge = browserTab.dom.window.document.createElement('div');
+    challenge.className = 'captcha-panel';
+    browserTab.dom.window.document.body.append(challenge);
+    const detach = host.chrome.debugger.detach, send = host.chrome.tabs.sendMessage;
+    if (failure === 'detach') host.chrome.debugger.detach = async () => { throw new Error('Detach failed'); };
+    else host.chrome.tabs.sendMessage = async (id,message,options) => {
+      if (message.action === 'control' && message.args.mode === 'human') return new Promise(() => {});
+      return send(id,message,options);
+    };
+    try {
+      await assert.rejects(tabs.execute('first','snapshot'), error =>
+        error.code === 'CHALLENGE' && /could not be confirmed/.test(error.message) &&
+        !/has been handed off/.test(error.message));
+      assert.deepEqual(await tabs.inventory(), [{ id:'first',mode:'human' }]);
+      const inputs = host.inputs.length;
+      await assert.rejects(tabs.execute('first','press',{ key:'Escape' }),
+        error => error.code === 'HUMAN_CONTROL');
+      assert.equal(host.inputs.length, inputs);
+    } finally {
+      host.chrome.debugger.detach = detach;
+      host.chrome.tabs.sendMessage = send;
+    }
+  });
+});
+
+test('challenge handoff stays bounded when the group indicator stalls', { timeout:1500 }, async context => {
+  const held = Promise.withResolvers();
+  context.after(held.resolve);
+  const { tabs,host,browserTab } = await fixture(context, { timeouts:{ handoff:80 } });
+  const challenge = browserTab.dom.window.document.createElement('div');
+  challenge.className = 'captcha-panel';
+  browserTab.dom.window.document.body.append(challenge);
+  const get = host.chrome.tabGroups.get;
+  host.chrome.tabGroups.get = async (...args) => { await held.promise; return get(...args); };
+  try {
+    await assert.rejects(tabs.execute('first','snapshot'), error =>
+      error.code === 'CHALLENGE' && /could not be confirmed/.test(error.message));
+    assert.equal(host.attached.has(browserTab.id), false);
+    assert.equal(browserTab.shadow.querySelector('.dock').dataset.mode, 'human');
+  } finally {
+    held.resolve();
+    host.chrome.tabGroups.get = get;
+  }
+});
+
 test('adding tabs preserves the group collapse state', async context => {
   const { tabs,host } = await fixture(context);
   const opened = await tabs.execute('second','open',{ url:'https://fixture.test/second', group:'round-a', title:'轮次', window:1 });

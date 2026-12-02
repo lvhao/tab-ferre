@@ -69,6 +69,12 @@ export function chromeFixture({ origin = extensionOrigin } = {}) {
           tab.dom?.window.close();
           tab.dom = new JSDOM('<main><h1>Research desk</h1><label>Query<input></label><button>Read</button><p>Unchanged</p></main>', { url: tab.url, runScripts: 'outside-only' });
           const { window } = tab.dom;
+          const attachShadow = window.Element.prototype.attachShadow;
+          window.Element.prototype.attachShadow = function (options) {
+            const shadow = attachShadow.call(this, options);
+            if (options.mode === 'closed') tab.shadow = shadow;
+            return shadow;
+          };
           tab.cdp = cdpFixture(window);
           Object.defineProperty(window.HTMLElement.prototype, 'innerText', { get() { return this.textContent; } });
           window.scrollBy = () => {};
