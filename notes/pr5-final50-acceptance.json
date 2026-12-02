@@ -1,0 +1,210 @@
+{
+  "measuredOn": "2026-12-02",
+  "sourceCommit": "b41e600",
+  "sourceBase": "af95825",
+  "runtimeBuild": "66c1a422172d9db9",
+  "packageVersion": "0.1.1",
+  "requested": 50,
+  "driver": "production TabFerre stdio MCP",
+  "batchCalls": 0,
+  "preparation": [
+    {
+      "phase": "open",
+      "action": "open",
+      "elapsedMs": 25.04
+    },
+    {
+      "phase": "keep-live",
+      "action": "keep_live",
+      "elapsedMs": 3.81
+    },
+    {
+      "phase": "keep-live",
+      "action": "keep_live",
+      "elapsedMs": 2.61
+    },
+    {
+      "phase": "keep-live",
+      "action": "keep_live",
+      "elapsedMs": 3.78
+    },
+    {
+      "phase": "keep-live",
+      "action": "keep_live",
+      "elapsedMs": 3.5
+    },
+    {
+      "phase": "keep-live",
+      "action": "keep_live",
+      "elapsedMs": 4.9
+    },
+    {
+      "phase": "keep-live",
+      "action": "keep_live",
+      "elapsedMs": 5.62
+    },
+    {
+      "phase": "keep-live",
+      "action": "keep_live",
+      "elapsedMs": 3.55
+    },
+    {
+      "phase": "keep-live",
+      "action": "keep_live",
+      "elapsedMs": 4.28
+    },
+    {
+      "phase": "keep-live",
+      "action": "keep_live",
+      "elapsedMs": 4.53
+    },
+    {
+      "phase": "keep-live",
+      "action": "keep_live",
+      "elapsedMs": 2.66
+    },
+    {
+      "phase": "keep-live",
+      "action": "keep_live",
+      "elapsedMs": 2.94
+    },
+    {
+      "phase": "keep-live",
+      "action": "keep_live",
+      "elapsedMs": 2.77
+    },
+    {
+      "phase": "keep-live",
+      "action": "keep_live",
+      "elapsedMs": 2.23
+    },
+    {
+      "phase": "keep-live",
+      "action": "keep_live",
+      "elapsedMs": 2.29
+    },
+    {
+      "phase": "keep-live",
+      "action": "keep_live",
+      "elapsedMs": 2.69
+    },
+    {
+      "phase": "keep-live",
+      "action": "keep_live",
+      "elapsedMs": 3.42
+    },
+    {
+      "phase": "keep-live",
+      "action": "keep_live",
+      "elapsedMs": 3.31
+    },
+    {
+      "phase": "keep-live",
+      "action": "keep_live",
+      "elapsedMs": 2.85
+    },
+    {
+      "phase": "keep-live",
+      "action": "keep_live",
+      "elapsedMs": 77.6
+    },
+    {
+      "phase": "start-broad-capture",
+      "action": "network",
+      "elapsedMs": 4.55
+    },
+    {
+      "phase": "initial-read",
+      "action": "wait",
+      "elapsedMs": 2184.3
+    },
+    {
+      "phase": "initial-read",
+      "action": "wait",
+      "elapsedMs": 4.03
+    },
+    {
+      "phase": "initial-read",
+      "action": "read",
+      "elapsedMs": 5.6
+    },
+    {
+      "phase": "initial-read",
+      "action": "get",
+      "elapsedMs": 3.72
+    },
+    {
+      "phase": "initial-read",
+      "action": "network",
+      "elapsedMs": 2.79
+    },
+    {
+      "phase": "feed-check",
+      "action": "reload",
+      "elapsedMs": 5.03
+    },
+    {
+      "phase": "feed-check",
+      "action": "wait",
+      "elapsedMs": 1.96
+    },
+    {
+      "phase": "feed-check",
+      "action": "wait",
+      "elapsedMs": 1.45
+    },
+    {
+      "phase": "feed-check",
+      "action": "network",
+      "elapsedMs": 1.07
+    },
+    {
+      "phase": "feed-check",
+      "action": "round_end",
+      "elapsedMs": 19.25
+    }
+  ],
+  "targetSelection": null,
+  "staleCandidates": 0,
+  "error": {
+    "phase": "feed-check",
+    "code": "DOCUMENT_LOADING",
+    "error": "Document loading; request a fresh snapshot"
+  },
+  "accepted": false,
+  "cleanup": {
+    "closed": 1,
+    "kept": 0,
+    "failed": 0
+  },
+  "finalAssessment": {
+    "batchCalls": 0,
+    "notesClicked": 0,
+    "targetsValidated": 0,
+    "collectionComplete": false,
+    "withinSixtySeconds": false,
+    "evidence": "insufficient",
+    "reason": "Feed preparation stopped on DOCUMENT_LOADING during the single reload check; no batch was submitted and no note was clicked.",
+    "retry": "none, per the one-attempt instruction"
+  },
+  "initialPageEvidence": {
+    "noteItemSelectorPresent": true,
+    "initialReadSucceeded": true,
+    "initialCountSucceeded": true,
+    "initialNetworkListSucceeded": true,
+    "feedEndpointObserved": false,
+    "exactNoteItemCountNotPersisted": true,
+    "afterReloadNetworkList": "DOCUMENT_LOADING"
+  },
+  "restore": {
+    "targetBuild": "0a5f86a3d5287e60",
+    "restored": true,
+    "actualBuild": "0a5f86a3d5287e60",
+    "loadedExtensionVersion": "0.1.1",
+    "secondReloadRequired": true,
+    "activeSessions": 0,
+    "busySessions": 0,
+    "pending": 0
+  },
+  "sensitiveData": "No real note IDs, titles, bodies, comments, or URL query values are included."
+}

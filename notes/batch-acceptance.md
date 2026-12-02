@@ -1,6 +1,6 @@
 # 顺序批量采集验收报告
 
-日期：2026-12-02。**结论：历史 fixture 50 条达到 ≤60s；本轮修复后的真实 3 条冒烟通过正文/评论和 6 个核心实际响应核对。真实 50 条两次尝试均未进入 batch（列表准备/测试程序观察检查点失败），没有真实 50 条性能数据，继续保持 Draft。共享 runtime 已恢复发布版 0.2.0 / `0a5f86a3d5287e60`，后续 status 已显示扩展也为 0.2.0，两端均已核对。**
+日期：2026-12-02。**结论：历史 fixture 50 条达到 ≤60s；修复后的真实 3 条冒烟通过正文/评论和 6 个核心实际响应核对，但三次真实 50 条准备均未进入 batch，最后一次在 reload 检查收到 `DOCUMENT_LOADING` 后按一次尝试规则停止。真实 50 条性能与每篇请求清单仍为 N/A，保持 Draft；host 已恢复发布版 0.2.0 / `0a5f86a3d5287e60`，扩展仍加载预览 0.1.1，需要第二次 reload。**
 
 ## 验收状态
 
@@ -13,10 +13,10 @@
 | 模拟 461 / 验证码 ≤1s 熔断 | 通过 | 真实 Chrome 中从风险响应到 MCP 返回分别 **12ms / 11ms**，保留 2 / 1 条并自动进入 `mode=human` |
 | 现有工具回归 | 通过 | 真实 Chrome 的 open/snapshot/click/read/run/back/close/round_end 全通过；本轮 rebase 后 222 项自动化测试通过 |
 | 修复后的真实 3 条冒烟 | 通过正文/评论与核心响应核对 | CLI 一次 batch，2097.9ms；3/3 native、详情 POST/评论 GET 各 3 个且均 200，评论非“加载中”；一条无独立标题保留为空 |
-| 真实 50 条 / 每条阶段分布 | **未执行，未验收** | 两次列表准备均未提交 batch，额外笔记点击为 0，不能提供真实 50 条 p50/p90 或声称 ≤60s |
-| 发布版恢复 | 已恢复，扩展版本已核对 | host build `0a5f86a3d5287e60`、扩展 0.2.0；核对时 active/busy/pending 均 0 |
+| 真实 50 条 / 每条阶段分布 | **三次准备均未进入 batch，未验收** | 前两次为端点观察/驱动门失败；最终 b41e600 在 reload 检查收到 `DOCUMENT_LOADING`，`batchCalls=0`、笔记点击=0，不能提供真实 50 条 p50/p90、请求清单或声称 ≤60s |
+| 发布版恢复 | host 已恢复，扩展待第二次 reload | host **0.2.0 / `0a5f86a3d5287e60`**、active/busy/pending 均 0；扩展仍加载预览 **0.1.1** |
 
-历史 fixture 的完整数据见 [batch-acceptance-data.json](batch-acceptance-data.json)；本轮真实 3 条的逐项阶段耗时、每条核心端点清单、附带请求计数、50 条准备失败和恢复证据见 [pr5-preview-acceptance.json](pr5-preview-acceptance.json)。后者不提交真实标题、正文、评论、笔记 ID 或 URL 查询参数。
+历史 fixture 的完整数据见 [batch-acceptance-data.json](batch-acceptance-data.json)；本轮真实 3 条的逐项阶段耗时、每条核心端点清单、附带请求计数、50 条准备失败和恢复证据见 [pr5-preview-acceptance.json](pr5-preview-acceptance.json) 与最终一次的 [pr5-final50-acceptance.json](pr5-final50-acceptance.json)。这些数据不提交真实标题、正文、评论、笔记 ID 或 URL 查询参数。
 
 ## 测量条件
 
@@ -134,12 +134,13 @@ GET  https://edith.xiaohongshu.com/api/sns/web/v2/comment/page
 
 本地修复将 OPTIONS 排除在观察缓冲和就绪计数之外，仍在跟踪筛选之前检查 HTTP 461，不削弱挑战熔断。新增 3 项回归先复现失败再转绿：预检不能占用捕获槽位或满足等待、预检 461 仍熔断，以及真实批处理链路必须读到评论而不是“加载中”。`npm test` **213/213 通过**，`npm run check-package` **64 files OK**，`git diff --check` 通过。该轮结束时修复尚未提交或推送，真实复测仍待新一轮有界授权；后续已纳入本轮分支并复测，结果如下，PR 仍保持 Draft、未合并。
 
-## 本轮分支预览：3 条通过，50 条未进入执行
+## 本轮分支预览：3 条通过，三次 50 条准备均未进入执行
 
 本轮只预览、不合并。分支 rebase 到 `origin/main` 的 `af95825`，保留已有自动 handoff 与严格 detach/control 确认，batch 的部分结果错误通过同一 `#handoffChallenge` 路径处理。新增回归确认 detach 失败时保留已采条目、阻止后续输入，并报告 automatic handoff could not be confirmed，不冒称接管已确认。
 
 - 保留原有本地 CORS 修复及其 3 项回归，rebase 后 221 项既有测试通过；新增严格 handoff 回归后 **222/222 通过**，包检查 **64 files OK**。
-- `af95825` 的实际 package 版本仍为 `0.1.1`；预览代码提交 `9e459fb`、运行 build `0a5069d07e79ae9b`，按指定提交构建，未代改版本或混入未发布的 Windows 提交。
+- `af95825` 的实际 package 版本仍为 `0.1.1`；3 条冒烟使用预览代码提交 `9e459fb`、运行 build `0a5069d07e79ae9b`，按指定提交构建，未代改版本或混入未发布的 Windows 提交。
+- 最终 50 条预览使用 `b41e600` / build `66c1a422172d9db9`；相比 `9e459fb` 仅把 batch capture 上限从 8 提到 100（默认仍 4，环形缓冲/结果上限不变），用于记录完整逐篇请求清单，未改变产品默认行为。
 - 经人工 reload 确认后才打开真实站点，本方始终单 tab 顺序，无点赞、评论或关注操作。仅通过 TabFerre 进行页面交互及 CDP 被动捕获，没有接口直连、重放或页面 fetch/XHR hook。
 
 ### 修复后的真实 3 条
@@ -158,7 +159,7 @@ GET  https://edith.xiaohongshu.com/api/sns/web/v2/comment/page
 
 **统计口径限制：** 本轮记录的是 **127 个 API 响应事件**，含上述 6 个核心响应以及统计/组件等附带响应（其中 collect 101 个）。CORS OPTIONS 按设计不进入缓冲；部分附带响应在截取时尚未完成。因此不能写成“总共只有 6 个请求”，也不能宣称获得全部网络请求的完整按篇归属。仅导出请求元数据，没有获取真实响应 body，原始页面文本不随 PR 提交。
 
-### 两次 50 条准备尝试：均没有提交 batch
+### 早期两次 50 条准备尝试：均没有提交 batch
 
 1. 第一次生产 stdio MCP 尝试在原生滚动后按未经确认的 `/homefeed` 等待，5006.75ms 后 `WAIT_TIMEOUT`。这是准备程序的错误假设；`batchCalls=0`，未点击额外笔记，自有标签已关闭。
 2. 负责人另外授权最后一次，改为滚动前开启宽范围被动捕获、用 network list 查看实际端点。该次观测有 96 个响应记录，API 包括配置、安全和组件端点，当时没有发现 homefeed/feed 端点；初始有 34 个空名 AX 链接（不等于 34 条笔记），滚动后 DOM 有 28 个 note-item，未准备出 50 个已验证目标。
@@ -166,9 +167,20 @@ GET  https://edith.xiaohongshu.com/api/sns/web/v2/comment/page
 
 这是一轮准备驱动/观察流程未完成，**不是一次真实 50 条性能测量**。一次列表观测也不足以证明站点没有 homefeed 请求、使用虚拟列表或无法加载 50 条；这些原因均未验证。真实 50 条总墙钟及 click/wait/extract/back p50/p90 仍为 **N/A**，本轮共只点击了冒烟的 3 条笔记。
 
+### 最终 50 条尝试（b41e600 / 66c1a422172d9db9，唯一一次）
+
+人工 reload 后确认扩展 **0.1.1**、host build **66c1a422172d9db9**，先做 1 条本地 loopback 预检（一次 batch、trusted 点击、2 个 fixture XHR，608.95ms）确认 `network`/`batch` 动作已加载，再打开唯一一次真实 50 条。过程严格单 tab、未点赞/评论/关注：
+
+1. 新 tab 打开 explore，`keep_live` 成功后，在滚动前以 `/api/` 宽匹配启动被动捕获。
+2. 首次 `wait load` 2184.3ms；`.note-item` selector、`read`、`get count`、`network list` 均返回成功。捕获中没有 feed 端点。
+3. 按规则执行一次 `reload`。`wait load` 与 `wait selector` 在新的 document 提交前就返回；随后 `network list` 返回 **`DOCUMENT_LOADING`（Document loading; request a fresh snapshot）**。
+4. 按“只这一次、失败不重试”的规则立即停止：`batchCalls=0`、笔记点击=0、已验证目标=0；cleanup 为 `closed=1, kept=0, failed=0`。没有可报告的真实 50 条阶段耗时或每篇请求清单。
+
+该失败是准备驱动在 reload 后没有等待 document 提交/新快照就调用 `network list`，不是 batch 性能超时，也不能据此判断站点无法提供 50 条。该次唯一的 50 条授权已用完，没有重试；后续若再做，需要新的授权并先修正 reload 后的 document 等待。
+
 ### 发布版恢复
 
-第一次恢复被共享会话的 `UPDATE_BUSY` 阻塞，没有查看或关闭其他租户标签。最后一次测试退出后，全局 active/busy/pending 已为 0，程序立即用事先备份且 fingerprint 精确匹配的发布源执行 `setup --client none`，确认 host 恢复 **0.2.0 / `0a5f86a3d5287e60`**。随后人工 reload 完成，最终 `status` 同时显示扩展 **0.2.0**、host build **`0a5f86a3d5287e60`**，active/busy/pending 均为 0；共享 runtime 已回到发布版。
+第一次恢复被共享会话的 `UPDATE_BUSY` 阻塞，没有查看或关闭其他租户标签；后续全局 active/busy/pending 为 0 时用备份恢复过一次并完成过人工 reload（历史）。最终 b41e600 测试退出后，再次用同一份 fingerprint 精确匹配的 `restore-source` 执行 `setup --client none`：host 已回到 **0.2.0 / `0a5f86a3d5287e60`**，active/busy/pending 均为 0；扩展内存仍是预览 **0.1.1**，因此需要主人**第二次 reload** 才能让扩展也回到发布版。最终一次的数据文件也记录了这个状态。
 
 ## 与旧流程的对比
 
