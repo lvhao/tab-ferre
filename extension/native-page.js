@@ -54,6 +54,16 @@ function bounded(value, fallback, minimum, maximum) {
   return Number.isFinite(number) ? Math.min(maximum, Math.max(minimum, Math.floor(number))) : fallback;
 }
 
+function withTimeout(promise, milliseconds, message) {
+  let timer;
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error(message)), milliseconds);
+    })
+  ]).finally(() => clearTimeout(timer));
+}
+
 // Runs in a dedicated isolated world. Only this fixed function and validated
 // arguments cross the CDP boundary; callers cannot supply JavaScript.
 async function elementAction(action, args, origin) {
@@ -979,12 +989,37 @@ export class NativePage {
     const compact = snapshotOptions.compact === true;
     const includeAll = snapshotOptions.includeAll === true;
     const trees = new Map(), errors = new Map();
-    for (const frame of this.#frames.values()) {
+    const topOnly = snapshotOptions.frames === 'top';
+    const frameTimeout = bounded(snapshotOptions.frameTimeout, 4_000, 250, 10_000);
+    const frameBudget = bounded(snapshotOptions.frameBudget, 12_000, 1_000, 15_000);
+    const frameDeadline = Date.now() + frameBudget;
+    if (topOnly) {
+      this.#selectedFrame = this.#topFrame;
+      for (const frame of this.#frames.values())
+        if (frame.id !== this.#topFrame) errors.set(frame.id, 'Skipped by frames=top');
+    }
+    const frames = topOnly
+      ? [this.#frames.get(this.#topFrame)].filter(Boolean)
+      : [...this.#frames.values()];
+    for (const frame of frames) {
+      const remaining = frameDeadline - Date.now();
+      if (remaining < 250) {
+        errors.set(frame.id, 'Snapshot frame budget exhausted');
+        continue;
+      }
       try {
-        const { nodes } = await this.#send('Accessibility.getFullAXTree', { frameId: frame.id });
+        const { nodes } = await withTimeout(
+          this.#send('Accessibility.getFullAXTree', { frameId: frame.id }),
+          frame.id === this.#topFrame ? remaining : Math.min(frameTimeout, remaining),
+          'Frame accessibility tree timed out'
+        );
         trees.set(frame.id, nodes);
       } catch (error) {
-        errors.set(frame.id, String(error?.message || error || 'Frame is unavailable'));
+        const message = String(error?.message || error || 'Frame is unavailable');
+        errors.set(frame.id, message);
+        if (frame.id === this.#topFrame && message === 'Frame accessibility tree timed out')
+          throw new TabError(codes.COMMAND_TIMEOUT,
+            'Snapshot timed out while reading the top frame; retry with compact, a scoped selector, or frames=top');
       }
       if (!frame.context) errors.set(frame.id, frame.error || 'Frame actions are unavailable');
     }

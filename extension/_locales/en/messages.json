@@ -84,5 +84,16 @@
         "content": "$1"
       }
     }
+  },
+  "groupNeedsHuman": {
+    "message": "✋ Needs you · $NAME$",
+    "placeholders": {
+      "name": {
+        "content": "$1"
+      }
+    }
+  },
+  "groupNeedsHumanBadgeTitle": {
+    "message": "A TabFerre tab needs you"
   }
 }

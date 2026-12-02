@@ -22,6 +22,7 @@ const forEachStepSpec = {
 };
 const forEachProperties = {
   selector: optional({ type: 'string', minLength: 1, maxLength: 2048 }),
+  frames: optional({ type: 'string', enum: ['all', 'top'] }),
   role: optional({ type: 'string', minLength: 1, maxLength: 40 }),
   name: optional({ type: 'string', minLength: 1, maxLength: 240 }),
   exact: optional({ type: 'boolean' }),
@@ -88,7 +89,11 @@ function matchesLocator(node, { role, name, exact }) {
 }
 
 async function runForEach(call, session, args) {
-  const snapshot = await call('snapshot', session, args.selector ? { selector: args.selector } : {});
+  const snapshotArgs = {
+    ...(args.selector && { selector: args.selector }),
+    ...(args.frames && { frames: args.frames })
+  };
+  const snapshot = await call('snapshot', session, snapshotArgs);
   const nodes = (snapshot?.nodes || []).filter(node => node && node.ref && matchesLocator(node, args));
   const skip = args.skip || 0;
   const items = nodes.slice(skip, skip + args.limit);

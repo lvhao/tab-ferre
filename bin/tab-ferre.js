@@ -23,7 +23,7 @@ A lightweight MCP plugin that ferries agent commands to concurrent browser tabs.
   setup, update and doctor print a human summary; pass --json for the structured result.
   tab-ferre guide | install-guide [--zh-CN] | extension-path | version
   tab-ferre open URL [NAME] [--new-round] | list | inspect SESSION [--sections LIST]
-  tab-ferre snapshot SESSION [--interactive] [--compact] [--depth N] [--selector CSS] [--since ID]
+  tab-ferre snapshot SESSION [--interactive] [--compact] [--depth N] [--selector CSS] [--frames all|top] [--since ID]
   tab-ferre read SESSION | get SESSION KIND [REF|SELECTOR] [--attr NAME]
   tab-ferre is SESSION visible|enabled|checked REF
   tab-ferre find SESSION BY VALUE ACTION [TEXT] [--exact] [--name NAME]
@@ -210,6 +210,7 @@ async function main() {
       ...(values.compact ? { compact: true } : {}),
       ...(values.depth !== undefined ? { depth: integer(values.depth, 'depth') } : {}),
       ...(values.selector !== undefined ? { selector: values.selector } : {}),
+      ...(values.frames !== undefined ? { frames: values.frames } : {}),
       ...(values.since !== undefined ? { since: values.since } : {})
     });
   }

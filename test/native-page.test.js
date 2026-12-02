@@ -113,6 +113,50 @@ test('snapshot output stays bounded and cyclic trees cannot authorize removed el
   await assert.rejects(f.page.act(f.identity(),'click',{ ref:snap.nodes[0].ref }),/Stale/);
 });
 
+test('snapshot frames=top skips child frame AX fetches and marks the iframe unavailable', async context => {
+  const f = fixture(context);
+  const frameEl = f.win.document.createElement('iframe');
+  f.win.document.body.append(frameEl);
+  f.cdp.tree = [
+    ax('root','RootWebArea','Top',{ frameId:'frame-1', childIds:['frame'] }),
+    ax('frame','Iframe','Child frame',{ backendDOMNodeId:f.cdp.backend(frameEl) })
+  ];
+  f.cdp.addFrame({
+    id:'frame-2', parentId:'frame-1', url:'https://child.test', owner:frameEl,
+    tree:[ax('child-root','RootWebArea','Child',{ frameId:'frame-2' })]
+  });
+  const snap = await f.page.snapshot(f.identity(), true, { frames:'top' });
+  const calls = f.cdp.calls.filter(call => call.method === 'Accessibility.getFullAXTree');
+  assert.deepEqual(calls.map(call => call.args.frameId), ['frame-1']);
+  assert.equal(snap.nodes.find(node => node.role === 'Iframe').frameUnavailable, true);
+});
+
+test('a slow child frame is skipped instead of failing the whole snapshot', async context => {
+  const f = fixture(context);
+  const frameEl = f.win.document.createElement('iframe');
+  f.win.document.body.append(frameEl);
+  f.cdp.tree = [
+    ax('root','RootWebArea','Top',{ frameId:'frame-1', childIds:['frame'] }),
+    ax('frame','Iframe','Slow child',{ backendDOMNodeId:f.cdp.backend(frameEl) })
+  ];
+  f.cdp.addFrame({
+    id:'frame-2', parentId:'frame-1', url:'https://slow.test', owner:frameEl,
+    tree:[ax('child-root','RootWebArea','Slow',{ frameId:'frame-2' })]
+  });
+  const send = f.cdp.send;
+  let slowCalls = 0;
+  const page = new NativePage(async (method,args) => {
+    if (method === 'Accessibility.getFullAXTree' && args.frameId === 'frame-2') {
+      slowCalls++;
+      return new Promise(() => {});
+    }
+    return send(method,args);
+  }, f.verify, f.win.location.origin);
+  const snap = await page.snapshot(f.identity(), true, { frameTimeout:250, frameBudget:1000 });
+  assert.equal(snap.nodes.find(node => node.role === 'Iframe').frameUnavailable, true);
+  assert.equal(slowCalls, 1);
+});
+
 test('click checks occlusion and form boundaries, and releases remote handles after failures', async context => {
   const f = fixture(context,'<button>Read</button><div id="cover"></div><a href="https://other.test">Other</a><form action="https://other.test"><button>Submit</button></form><input type="file">');
   const snap = await f.page.snapshot(f.identity());
