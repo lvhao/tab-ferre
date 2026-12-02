@@ -349,7 +349,7 @@ function validateBatchStep(step, index) {
         throw fail(`Invalid ${label} match`);
       for (const pattern of list) validateRegex(pattern);
     }
-    if (args.max !== undefined && (!Number.isInteger(args.max) || args.max < 1 || args.max > 8)) throw fail(`Invalid ${label} max`);
+    if (args.max !== undefined && (!Number.isInteger(args.max) || args.max < 1 || args.max > 100)) throw fail(`Invalid ${label} max`);
     if (args.includeBody !== undefined && typeof args.includeBody !== 'boolean') throw fail(`Invalid ${label} includeBody`);
     if (args.maxBodyChars !== undefined && (!Number.isInteger(args.maxBodyChars) || args.maxBodyChars < 1024 || args.maxBodyChars > 200000))
       throw fail(`Invalid ${label} maxBodyChars`);

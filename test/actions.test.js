@@ -71,6 +71,8 @@ test('bounded batch, adaptive waits and compact extraction validate before the f
   assert.throws(() => validateAction('batch', { ...request, steps: [{ action: 'batch' }] }), /Invalid steps/);
   assert.throws(() => validateAction('batch', { ...request, steps: [{ action: 'click', args: { new_tab: true } }] }), /Unexpected/);
   assert.throws(() => validateAction('batch', { ...request, steps: [{ action: 'click', args: { modifiers: 'Control' } }] }), /Unexpected/);
+  assert.deepEqual(validateAction('batch', { ...request, steps: [{ action: 'capture', args: { match: ['/api/'], max: 100 } }] }).steps[0].args.max, 100);
+  assert.throws(() => validateAction('batch', { ...request, steps: [{ action: 'capture', args: { max: 101 } }] }), /Invalid batch step 1 max/);
   assert.throws(() => validateAction('batch', { ...request, options: { jitterMs: [300, 100] } }), /min <= max/);
   assert.throws(() => validateAction('batch', { ...request, steps: [{ action: 'wait', args: { condition: 'network', match: '[' } }] }), /regular expression/);
   assert.throws(() => validateAction('network', { op: 'start' }), /requires match/);
