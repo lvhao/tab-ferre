@@ -100,11 +100,18 @@ function isMetadataKey(snake, joined) {
   return false;
 }
 
+// Plural fallback applies to strong segments only. A generic word that is a credential just
+// as a complete key (`session`, `key`, `code`, `state`, `ticket`, `sig`, `sso`) must not gain
+// a plural form: `sessions`/`keys`/`codes` are protocol field names (`open_many.sessions`,
+// `steps[].result.sessions`, the `keys` schema), and turning them into `redacted` would
+// destroy structure that AC-19 requires to survive.
 function isStrongSegment(segment) {
   if (strongSegments.has(segment)) return true;
   return segment.length > 1 && segment.endsWith('s') &&
     strongSegments.has(segment.slice(0, -1));
 }
+
+const hasSensitiveSuffix = form => sensitiveSuffixes.some(suffix => form.endsWith(suffix));
 
 export function sensitiveKey(key) {
   const { segments, snake, joined } = keyParts(key);
@@ -112,9 +119,10 @@ export function sensitiveKey(key) {
   if (isMetadataKey(snake, joined)) return false;
   if (segments.some(isStrongSegment)) return true;
   if (exactKeys.has(snake) || exactKeys.has(joined)) return true;
-  if (singularCandidates(snake).some(form => exactKeys.has(form))) return true;
-  if (singularCandidates(joined).some(form => exactKeys.has(form))) return true;
-  if (sensitiveSuffixes.some(suffix => joined.endsWith(suffix))) return true;
+  if (hasSensitiveSuffix(joined)) return true;
+  // Suffix rules also accept a plural: `apiKeys`, `accessTokens`, `privateKeys`. This stays a
+  // suffix rule, so it cannot revive the complete-key-only words above.
+  if (singularCandidates(joined).some(hasSensitiveSuffix)) return true;
   for (let i = 0; i < segments.length - 1; i += 1) {
     if ((segments[i] === 'token' || segments[i] === 'tokens') &&
       tokenValueFollowers.has(segments[i + 1])) return true;
@@ -186,7 +194,7 @@ function tryParseJson(text) {
 // parsed: an inner group is part of its parent's parse, and parsing at every closing bracket
 // would make a deeply nested block quadratic. A group that is not valid JSON is masked and
 // returned in `blocks` so the value-based passes can still process it.
-function redactJsonBlocks(text) {
+function redactJsonBlocks(text, mask) {
   if (!text.includes('{') && !text.includes('[')) return { text, blocks: [] };
   const frames = [];
   const groups = [];
@@ -210,24 +218,28 @@ function redactJsonBlocks(text) {
     }
   }
   if (!groups.length) return { text, blocks: [] };
-  // A valid JSON block is redacted here and its output must not be re-scanned by the
-  // header/key passes: doing so would let a header rule inside a string value break the JSON.
-  // Invalid blocks are masked as well and handed back for those passes.
-  const placeholders = [];
+  // Every block is replaced by an opaque sentinel and put aside, so the value-based passes
+  // only ever see prose. A valid block is redacted as data; an invalid one is kept verbatim
+  // and given the value-based passes on its own. Scanning the whole string instead is what
+  // let a `Cookie:` rule inside a JSON string eat the closing quote and break the JSON.
   const parts = [];
+  const blocks = [];
   let last = 0;
   for (const group of groups) {
     parts.push(text.slice(last, group.start));
     const raw = text.slice(group.start, group.end + 1);
     const parsed = tryParseJson(raw);
-    if (parsed === PARSE_FAILED) {
-      parts.push(`\u0000${placeholders.length}\u0000`);
-      placeholders.push(raw);
-    } else parts.push(JSON.stringify(redactDeep(parsed)));
+    parts.push(mask(blocks.length));
+    // A valid block is already redacted as data and must not be scanned again: a header rule
+    // over its JSON text would eat the closing quote. An invalid block gets the value-based
+    // passes on its own text instead.
+    blocks.push(parsed === PARSE_FAILED
+      ? { text: raw, valid: false }
+      : { text: JSON.stringify(redactDeep(parsed)), valid: true });
     last = group.end + 1;
   }
   parts.push(text.slice(last));
-  return { text: parts.join(''), blocks: placeholders };
+  return { text: parts.join(''), blocks };
 }
 
 // One linear pass that records, for each opener, the index of its matching closer. A lookup
@@ -283,7 +295,10 @@ function redactKeyedBlocks(text) {
 // quote and may contain escapes. Keys allow dots so `details.token=...` is recognised.
 const keyValueDouble = /(?<![A-Za-z0-9_$.-])([A-Za-z_$][A-Za-z0-9_$.-]{0,255})(\s*=\s*)(")((?:\\[\s\S]|[^"\\])*)"/g;
 const keyValueSingle = /(?<![A-Za-z0-9_$.-])([A-Za-z_$][A-Za-z0-9_$.-]{0,255})(\s*=\s*)(')((?:\\[\s\S]|[^'\\])*)'/g;
-const keyValueBare = /(?<![A-Za-z0-9_$.-])([A-Za-z_$][A-Za-z0-9_$.-]{0,255})(\s*=\s*)([^&\s"'<>{}#]+)/g;
+// A bare value stops at a brace or bracket: an object/array literal under a sensitive key is
+// the keyed-block rule's job, and letting this pattern eat the opening `[` would leave the
+// rest of the literal (and any secret in it) in the output.
+const keyValueBare = /(?<![A-Za-z0-9_$.-])([A-Za-z_$][A-Za-z0-9_$.-]{0,255})(\s*=\s*)([^&\s"'<>{}[\]#]+)/g;
 
 const redactKeyValue = (match, key, separator, quote) =>
   sensitiveKey(key) ? `${key}${separator}${quote}${REDACTED}${quote}` : match;
@@ -292,12 +307,12 @@ const redactKeyValueBare = (match, key, separator) =>
 
 const keyColonDouble = /(?<![A-Za-z0-9_$.-])(["']?)([A-Za-z_$][A-Za-z0-9_$.-]{0,255})\1(\s*:\s*)(")((?:\\[\s\S]|[^"\\])*)"/g;
 const keyColonSingle = /(?<![A-Za-z0-9_$.-])(["']?)([A-Za-z_$][A-Za-z0-9_$.-]{0,255})\1(\s*:\s*)(')((?:\\[\s\S]|[^'\\])*)'/g;
-const keyColonBare = /(?<![A-Za-z0-9_$.-])(["']?)([A-Za-z_$][A-Za-z0-9_$.-]{0,255})\1(\s*:\s*)([^\s"',<>&{}]+)/g;
+const keyColonBare = /(?<![A-Za-z0-9_$.-])(["']?)([A-Za-z_$][A-Za-z0-9_$.-]{0,255})\1(\s*:\s*)([^\s"',<>&{}[\]]+)/g;
 
 // These regexes must stay linear on hostile input. Three properties keep them so: identifier
 // runs are bounded, the lookbehind makes a key start only at a non-identifier boundary (so a
 // long run of letters is not retried from every offset), and bare values exclude quotes and
-// braces. Do not add a pattern that re-scans an unbounded run.
+// object/array openers. Do not add a pattern that re-scans an unbounded run.
 const redactKeyColon = (match, keyQuote, key, separator, valueQuote) =>
   sensitiveKey(key)
     ? `${keyQuote}${key}${keyQuote}${separator}${valueQuote}${REDACTED}${valueQuote}`
@@ -311,9 +326,23 @@ function redactProse(text) {
   return text
     .replace(/https?:\/\/[^\s"'<>]+/gi, match => redactUrl(match))
     // Header names keep their separator; the value stops at a comma/semicolon or line end so
-    // later fields on the same line survive.
-    .replace(/\b((?:proxy-)?authorization)(\s*[:=]\s*)(?!["'])[^\r\n,;"]+/gi,
-      (match, name, separator) => `${name}${separator}${REDACTED}`)
+    // later fields on the same line survive. The whole value goes, quoted or not. A trailing
+    // quote with no partner inside the value belongs to an enclosing string literal (prose
+    // such as `note: "Authorization: Bearer X"`), so it is put back; valid JSON never reaches
+    // this pass because it is masked first.
+    .replace(/\b((?:proxy-)?authorization)(\s*[:=]\s*)([^\r\n,;]*)/gi,
+      (match, name, separator, rawValue) => {
+        let value = rawValue;
+        let tail = '';
+        const quote = value.slice(-1);
+        if ((quote === '"' || quote === "'") &&
+          (value.split(quote).length - 1) % 2 === 1) {
+          tail = quote;
+          value = value.slice(0, -1);
+        }
+        if (!value.trim()) return match;
+        return `${name}${separator}${REDACTED}${tail}`;
+      })
     .replace(/\b((?:set-)?cookie)(\s*[:=]\s*)[^\r\n]+/gi,
       (match, name, separator) => `${name}${separator}${REDACTED}`)
     // Bare Bearer credentials: the scheme stays, the token does not.
@@ -326,6 +355,34 @@ function redactProse(text) {
     .replace(keyColonBare, redactKeyColonBare);
 }
 
+// A sentinel that cannot collide with the input. A fixed NUL+digit scheme can be typed or
+// smuggled into a page body, and a collision would splice a raw block back into the output.
+// The prefix is a run of NULs that does not occur in the text (lengthened until absent); no
+// string starting with it can occur either, so no block index can collide.
+function makeSentinel(text) {
+  let prefix = '\u0000';
+  while (text.includes(prefix)) prefix += '\u0000';
+  let counter = 0;
+  return {
+    prefix,
+    next: () => `${prefix}${counter++}\u0000`
+  };
+}
+
+// Restore masked blocks. A sentinel the prose passes consumed belonged to a sensitive key
+// (`token=[…]`) and stays dropped; a surviving one becomes its block, which is re-processed
+// only when it was not valid JSON.
+function restoreBlocks(text, blocks, prefix) {
+  // The prefix does not occur in the input, so the only matches are our sentinels. One pass
+  // keeps this linear even when a body holds thousands of small blocks.
+  const pattern = new RegExp(`${prefix}(\\d+)\u0000`, 'g');
+  return text.replace(pattern, (match, index) => {
+    const block = blocks[Number(index)];
+    if (!block) return match;
+    return block.valid ? block.text : redactKeyedBlocks(redactProse(block.text));
+  });
+}
+
 function redactString(text) {
   const trimmed = text.trim();
   if ((trimmed.startsWith('{') && trimmed.endsWith('}')) ||
@@ -333,13 +390,10 @@ function redactString(text) {
     const parsed = tryParseJson(trimmed);
     if (parsed !== PARSE_FAILED) return JSON.stringify(redactDeep(parsed));
   }
-  // Valid JSON blocks are already redacted and must not be re-scanned; prose around them and
-  // blocks that are not valid JSON still get the value-based passes.
-  const { text: scanned, blocks } = redactJsonBlocks(text);
+  const sentinel = makeSentinel(text);
+  const { text: scanned, blocks } = redactJsonBlocks(text, sentinel.next);
   if (!blocks.length) return redactKeyedBlocks(redactProse(scanned));
-  return redactKeyedBlocks(redactProse(scanned))
-    .replace(/\u0000(\d+)\u0000/g,
-      (match, index) => redactKeyedBlocks(redactProse(blocks[Number(index)] ?? '')));
+  return restoreBlocks(redactKeyedBlocks(redactProse(scanned)), blocks, sentinel.prefix);
 }
 
 export function redactText(value) {

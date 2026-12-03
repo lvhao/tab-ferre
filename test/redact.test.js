@@ -339,11 +339,22 @@ test('QA r1 B: indexed and plural keys are credentials in URL, object and JSON f
     code_0: REDACTED, state_0: REDACTED, keep: 1
   });
   const json = redactText('{"secrets":"A","codes":"B","keep":1}');
-  assert.deepEqual(JSON.parse(json), { secrets: REDACTED, codes: REDACTED, keep: 1 });
+  assert.deepEqual(JSON.parse(json), { secrets: REDACTED, codes: 'B', keep: 1 });
 
-  for (const key of ['secrets', 'passwords', 'cookies', 'sessions', 'tickets', 'states',
-    'codes', 'sigs', 'access_tokens'])
+  // Plural fallback is limited to strong segments (round-3 ruling): `secrets`/`cookies` are
+  // credentials, while a generic complete key (`code`, `session`, `key`, `state`, `ticket`,
+  // `sig`, `sso`) stays exact-only so protocol field names survive.
+  for (const key of ['secrets', 'passwords', 'cookies', 'apiKeys', 'accessTokens',
+    'privateKeys', 'accessKeys', 'access_tokens'])
     assert.equal(sensitiveKey(key), true, `${key} must be sensitive`);
+  // Plural fallback is limited to strong segments (round-3 ruling): `secrets`/`cookies` are
+  // credentials, while a generic complete key (`code`, `session`, `key`, `state`, `ticket`,
+  // `sig`, `sso`) stays exact-only so protocol field names survive.
+  for (const key of ['secrets', 'passwords', 'cookies', 'apiKeys', 'accessTokens',
+    'privateKeys', 'accessKeys', 'access_tokens'])
+    assert.equal(sensitiveKey(key), true, `${key} must be sensitive`);
+  for (const key of ['sessions', 'keys', 'codes', 'states', 'tickets', 'sigs', 'ssos'])
+    assert.equal(sensitiveKey(key), false, `${key} must not be sensitive`);
 
   // Plural forms must not drag the non-credential corpus along.
   for (const key of ['statusCode', 'sortKey', 'coupon_code', 'sessionCount', 'country_code',
@@ -362,6 +373,100 @@ test('QA r1 N6: a sensitive key assigned a JSON block is redacted', () => {
   assert.equal(redactText('token={"value":"SEED"}'), `token=${REDACTED}`);
   assert.equal(redactText('token={"value": SEED}'), `token=${REDACTED}`);
   assert.equal(redactText('token = {"value":"SEED"}'), `token = ${REDACTED}`);
+});
+
+test('QA r2 B1: a quoted header value is fully redacted, never partially', () => {
+  const cases = [
+    ['Authorization: Bearer "MARKER99"', `Authorization: ${REDACTED}`],
+    ['Authorization: Basic "MARKER99"', `Authorization: ${REDACTED}`],
+    ['proxy-authorization: Bearer "MARKER99"', `proxy-authorization: ${REDACTED}`],
+    ['Authorization: Bearer "MARKER99", next=keep', `Authorization: ${REDACTED}, next=keep`],
+    ['AUTHORIZATION: "MARKER99"', `AUTHORIZATION: ${REDACTED}`],
+    ['authorization = \'MARKER99\'', `authorization = ${REDACTED}`]
+  ];
+  for (const [input, expected] of cases) {
+    const out = redactText(input);
+    assert.equal(out, expected);
+    assert.ok(!out.includes('MARKER99'), `${input} leaked: ${out}`);
+  }
+});
+
+test('QA r2 B2: an array literal under a sensitive key is replaced whole', () => {
+  const cases = [
+    'token=[{"a":"MARKER99"}]',
+    'token=["MARKER99"]',
+    'token=[["MARKER99"]]',
+    'token: ["MARKER99"]',
+    'access_token=[{"a":"MARKER99"}]',
+    'tokens=[{"a":"MARKER99"}]',
+    'token=[MARKER99]'
+  ];
+  for (const input of cases) {
+    const out = redactText(input);
+    assert.ok(!out.includes('MARKER99'), `${input} leaked: ${out}`);
+    assert.match(out, /^(token|access_token|tokens)\s*[:=]\s*redacted$/, `${input} -> ${out}`);
+  }
+});
+
+test('QA r2 B3: plural fallback does not turn protocol field names into credentials', () => {
+  // `open_many.sessions`, `steps[].result.sessions` and the `keys` schema are structure, not
+  // secrets; AC-19 requires their keys and array lengths to survive.
+  const value = {
+    ok: true,
+    sessions: [{ id: 's1' }],
+    count: 1,
+    keys: ['a'],
+    codes: ['OK'],
+    states: [],
+    tickets: [],
+    sigs: []
+  };
+  const out = redactDeep(value);
+  assert.deepEqual(out, value);
+  assert.equal(Array.isArray(out.sessions), true);
+  assert.equal(out.sessions.length, 1);
+  assert.equal(JSON.stringify(out), JSON.stringify(value));
+  for (const key of ['sessions', 'keys', 'codes', 'states', 'tickets', 'sigs', 'ssos'])
+    assert.equal(sensitiveKey(key), false, `${key} must not be sensitive`);
+  for (const key of ['secrets', 'passwords', 'cookies', 'apiKeys', 'accessTokens',
+    'privateKeys', 'accessKeys'])
+    assert.equal(sensitiveKey(key), true, `${key} must be sensitive`);
+});
+
+test('QA r2 B4: a JSON block is masked before the prose passes, so Cookie cannot break it', () => {
+  // Each input is prose around one or more JSON blocks; every block must stay parseable and
+  // keep its non-credential fields, and no seed may survive.
+  const cases = [
+    'prefix {"note":"Cookie: MARKER99","keep":1} suffix',
+    'prefix {"note":"Set-Cookie: MARKER99","keep":1} suffix',
+    'prefix {"note":"cookie: MARKER99","keep":1} suffix',
+    'prefix {"note":"Authorization: Bearer MARKER99","keep":1} suffix',
+    '{"note":"Cookie: MARKER99","keep":1}',
+    'a {"x":{"note":"Cookie: MARKER99"},"keep":1} b {"y":"Set-Cookie: MARKER98","k":2} c'
+  ];
+  for (const input of cases) {
+    const out = redactText(input);
+    assert.ok(!/MARKER9\d/.test(out), `${input} leaked: ${out}`);
+    const blocks = out.match(/\{[\s\S]*?\}(?=\s|$|\s[a-z])/g) || [];
+    assert.ok(blocks.length > 0, `no block found in ${out}`);
+    for (const block of blocks) assert.doesNotThrow(() => JSON.parse(block), `${block}`);
+    assert.match(out, /keep|"k":2/, `${input} lost its fields: ${out}`);
+  }
+  const multi = redactText('a {"note":"Cookie: X1","keep":1} b {"y":"Set-Cookie: X2","k":2} c');
+  assert.equal(multi, `a {"note":"Cookie: ${REDACTED}","keep":1} b ` +
+    `{"y":"Set-Cookie: ${REDACTED}","k":2} c`);
+});
+
+test('QA r2 N15: a sentinel that appears in the input cannot splice a raw block back', () => {
+  // The old scheme was `\u0000N\u0000`; a page body containing it would collide and could
+  // pull a raw block into the output. The current sentinel is chosen to be absent from input.
+  const input = 'before \u00000\u0000 after token: {"a": SEED, broken}';
+  const out = redactText(input);
+  assert.ok(!out.includes('SEED'), out);
+  // The typed sentinel survives verbatim instead of being replaced by a block.
+  assert.ok(out.includes('\u00000\u0000'), JSON.stringify(out));
+  assert.ok(out.includes('before '), out);
+  assert.ok(out.includes(' after '), out);
 });
 
 test('QA r1 N2: functions are replaced, never executed or carried into JSON', () => {
@@ -437,6 +542,16 @@ test('redaction is idempotent for text, deep values and errors', () => {
   assert.deepEqual(redactDeep(error.details), error.details);
   assert.equal(error.code, 'C');
   assert.equal(error.hasSecret, true);
+});
+
+test('a body with thousands of small JSON blocks stays linear', () => {
+  // Restoring blocks one sentinel at a time used to rescan the whole string per block.
+  const body = '{"keep":1} '.repeat(8000);
+  const started = performance.now();
+  const out = redactText(body);
+  const elapsed = performance.now() - started;
+  assert.ok(out.startsWith('{"keep":1} '), out.slice(0, 20));
+  assert.ok(elapsed < 500, `8000 blocks took ${elapsed.toFixed(1)} ms`);
 });
 
 test('100 KB of text redacts well under the budget', () => {
