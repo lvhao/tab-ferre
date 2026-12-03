@@ -68,6 +68,8 @@ test('extract validates field names, kinds, attributes and required subsets', ()
     /Invalid field name/);
   assert.throws(() => validateAction('extract', { root:'section', fields:{ ['__proto__']:{ selector:'a', kind:'text' } } }),
     /Invalid field name/);
+  assert.throws(() => validateAction('extract', { root:'section', fields:{ rawHrefs:{ selector:'a', kind:'text' } } }),
+    /Invalid field name/, 'the internal raw sibling name cannot be used as a field');
   assert.throws(() => validateAction('extract', { root:'section', fields, required:['missing'] }),
     /not in fields/);
   assert.throws(() => validateAction('extract', { root:'section', fields, required:['title', 'title'] }), /unique/);

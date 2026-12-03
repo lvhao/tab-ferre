@@ -164,37 +164,34 @@ test('frames all shares one 100-row cap across frames', async context => {
   assert.equal(result.truncated, true);
 });
 
-test('extract treats plain OTP and payment inputs as sensitive, not just autocomplete', async context => {
+test('extract treats plain OTP and payment inputs as sensitive but ordinary fields keep their values', async context => {
   const f = fixture(context, `<section class="card">
-      <input id="otp-code" placeholder="6-digit code" value="123456">
-      <input name="card_number" value="4111111111111111">
-      <input aria-label="安全码" value="999">
-      <input name="cvv" value="737">
-      <input name="coupon" value="SAVE10">
+      <input id="otp-code" placeholder="6-digit code" title="otp-value" value="123456">
+      <input name="card_number" title="card-value" value="4111111111111111">
+      <input aria-label="安全码" title="cvc-value" value="999">
+      <input name="cvv" title="cvv-value" value="737">
+      <input name="coupon" title="SAVE10" value="coupon-value">
+      <textarea name="notes">hello world</textarea>
     </section>`);
   const result = JSON.parse(JSON.stringify(await f.page.extract(f.identity(), {
     root:'section.card',
     fields:{
       otp:{ selector:'#otp-code', kind:'attr', attribute:'title' },
       card:{ selector:'input[name=card_number]', kind:'attr', attribute:'title' },
-      cvc:{ selector:'input[name=cvv]', kind:'attr', attribute:'title' }
+      cvc:{ selector:'input[name=cvv]', kind:'attr', attribute:'title' },
+      coupon:{ selector:'input[name=coupon]', kind:'attr', attribute:'title' },
+      notes:{ selector:'textarea[name=notes]', kind:'text' }
     }
   })));
-  // The sensitive node never contributes a value, even for a harmless attribute.
-  assert.deepEqual(result.rows[0].missing, ['otp', 'card', 'cvc']);
+  // Sensitive nodes never contribute a value, even for a harmless attribute.
   assert.equal(result.rows[0].otp, null);
   assert.equal(result.rows[0].card, null);
-  const text = JSON.parse(JSON.stringify(await f.page.extract(f.identity(), {
-    root:'section.card',
-    fields:{
-      otp:{ selector:'#otp-code', kind:'text' },
-      card:{ selector:'input[name=card_number]', kind:'text' },
-      coupon:{ selector:'input[name=coupon]', kind:'attr', attribute:'title' }
-    }
-  })));
-  assert.equal(text.rows[0].otp, null);
-  assert.equal(text.rows[0].card, null);
-  assert.doesNotMatch(JSON.stringify(text), /123456|4111111111111111|737|999/);
+  assert.equal(result.rows[0].cvc, null);
+  assert.deepEqual(result.rows[0].missing, ['otp', 'card', 'cvc']);
+  // The hint heuristic must not swallow ordinary inputs or textareas.
+  assert.equal(result.rows[0].coupon, 'SAVE10');
+  assert.equal(result.rows[0].notes, 'hello world');
+  assert.doesNotMatch(JSON.stringify(result), /123456|4111111111111111|737|999/);
 });
 
 test('extract redacts token and auth query parameters in href and src', async context => {
@@ -246,6 +243,19 @@ test('extract internal raw hrefs are returned only when the caller asks for them
   assert.equal(internal.rows[0].href, 'https://fixture.test/n/1?xsec_token=redacted');
   assert.equal(internal.rows[0].rawHrefs.href, 'https://fixture.test/n/1?xsec_token=tok-raw');
   // The raw sibling is host-only; the host strips it before any client or archive sees it.
+});
+
+test('raw hrefs stay aligned with rows when only some rows have a URL', async context => {
+  const f = fixture(context, `<section class="card"><span class="t">No link</span></section>
+    <section class="card"><a class="t" href="/n/2?xsec_token=tok-two">Two</a></section>`);
+  const result = await f.page.extract(f.identity(), {
+    root:'section.card', raw:['href'],
+    fields:{ href:{ selector:'.t', kind:'attr', attribute:'href' } }
+  });
+  assert.equal(result.rows[0].href, null);
+  assert.equal('rawHrefs' in result.rows[0], false, 'a row with no URL carries no raw sibling');
+  assert.equal(result.rows[1].href, 'https://fixture.test/n/2?xsec_token=redacted');
+  assert.equal(result.rows[1].rawHrefs.href, 'https://fixture.test/n/2?xsec_token=tok-two');
 });
 
 test('invalid selectors fail with INVALID_SELECTOR instead of running page code', async context => {

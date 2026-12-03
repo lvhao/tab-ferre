@@ -44,9 +44,9 @@ test('snapshot include adds sanitized href/src to link and image nodes only', as
 });
 
 test('snapshot redacts token and auth query parameters on link href and image src', async context => {
-  const f = fixture(context, `<a href="https://www.xiaohongshu.com/explore/abc?xsec_token={{SECRET_c9n2v8kq}}&xsec_source=pc_feed">Note</a>
-    <img alt="Cover" src="https://cdn.test/c.jpg?access_token={{SECRET_fw3l2xq9}}&size=large">
-    <a href="/plain?sessionid={{SECRET_q1m8zr4v}}&api_key={{SECRET_hs4t9wpb}}&q=keep">Plain</a>`);
+  const f = fixture(context, `<a href="https://www.xiaohongshu.com/explore/abc?xsec_token=tok-1&xsec_source=pc_feed">Note</a>
+    <img alt="Cover" src="https://cdn.test/c.jpg?access_token=tok-2&size=large">
+    <a href="/plain?sessionid=tok-3&api_key=tok-4&q=keep">Plain</a>`);
   const snap = await f.page.snapshot(f.identity(), true, { include:['href', 'src'] });
   const byName = name => snap.nodes.find(node => node.name === name);
   assert.equal(byName('Note').href,
@@ -95,7 +95,8 @@ test('snapshot include redacts across frames and delta added/changed keep the re
 
 test('the shared URL sanitizer is site-agnostic and redacts token-like parameter names', () => {
   for (const name of ['xsec_token', 'access_token', 'accessToken', 'XSRF-TOKEN', 'sessionid',
-    'session_id', 'api_key', 'apiKey', 'sig', 'signature', 'client_secret', 'password', 'otp', 'jwt'])
+    'session_id', 'api_key', 'apiKey', 'sig', 'signature', 'client_secret', 'password', 'otp', 'jwt',
+    'sid', 'PHPSESSID', 'connect.sid', '_csrf', 'csrf', 'code', 'authorization_code'])
     assert.equal(sensitiveQueryParam(name), true, `expected ${name} to be sensitive`);
   for (const name of ['q', 'page', 'noteId', 'xsec_source', 'timestamp', 'user_id', 'lang'])
     assert.equal(sensitiveQueryParam(name), false, `expected ${name} to be preserved`);
@@ -104,6 +105,15 @@ test('the shared URL sanitizer is site-agnostic and redacts token-like parameter
   assert.equal(sanitizeUrl('javascript:alert(1)'), null);
   assert.equal(sanitizeUrl('data:text/html,x'), null);
   assert.equal(sanitizeUrl('not a url'), null);
+});
+
+test('hash fragments that look like query pairs get redacted without losing their route', () => {
+  assert.equal(sanitizeUrl('https://a.test/p#access_token=tok-hash'),
+    'https://a.test/p#access_token=redacted');
+  assert.equal(sanitizeUrl('https://a.test/p#/route?xsec_token=tok-route&state=ok'),
+    'https://a.test/p#/route?xsec_token=redacted&state=ok');
+  assert.equal(sanitizeUrl('https://a.test/p#section-2'), 'https://a.test/p#section-2');
+  assert.equal(sanitizeUrl('https://a.test/p#q=keep'), 'https://a.test/p#q=keep');
 });
 
 test('snapshot href/src stay within the 64 KiB budget and report linksTruncated', async context => {

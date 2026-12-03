@@ -20,10 +20,11 @@ const frameRoles = new Set(['Iframe', 'iframe', 'IframePresentational']);
 const snapshotLinkBudget = 64 * 1024;
 
 // Query parameters that carry credentials or signed access. Matching is by name segment, not
-// by site, so any *_token, accessToken, sig, api_key or session id is covered without a
-// site-specific constant.
+// by site, so any *_token, accessToken, sig, api_key, session id or OAuth code is covered
+// without a site-specific constant.
 const sensitiveParamSegments = new Set([
   'token', 'tokens', 'auth', 'authorization', 'authtoken', 'session', 'sessionid', 'sessiontoken',
+  'sid', 'phpsessid', 'csrf', 'xsrf', 'code',
   'sig', 'signature', 'sign', 'key', 'apikey', 'secret', 'clientsecret', 'password', 'passwd', 'pwd',
   'credential', 'credentials', 'otp', 'jwt', 'bearer', 'sso', 'ticket'
 ]);
@@ -38,10 +39,36 @@ export function sensitiveQueryParam(name) {
   return sensitiveParamSuffixes.some(suffix => joined.endsWith(suffix));
 }
 
+function redactParams(params) {
+  let changed = false;
+  for (const name of new Set(params.keys())) {
+    if (!sensitiveQueryParam(name)) continue;
+    params.set(name, 'redacted');
+    changed = true;
+  }
+  return changed;
+}
+// OAuth implicit flows and some signed links put credentials in the fragment. When the hash
+// looks like key=value pairs, redact those pairs while keeping any route prefix intact.
+function redactHash(hash) {
+  const raw = String(hash || '').replace(/^#/, '');
+  if (!raw.includes('=')) return hash;
+  const split = raw.indexOf('?');
+  const route = split >= 0 ? raw.slice(0, split) : '';
+  const source = split >= 0 ? raw.slice(split + 1) : raw;
+  if (!/(?:^|&)[^=&\s]+=/.test(`&${source}`)) return hash;
+  const params = new URLSearchParams(source);
+  if (!redactParams(params)) return hash;
+  const query = params.toString();
+  return `#${route}${route ? '?' : ''}${query}`;
+}
+
 // The one public URL sanitizer: extract and snapshot both use it. It keeps absolute HTTP(S)
-// URLs, strips credentials, redacts token/auth query parameters and only then truncates to
-// 2048 characters, so a cut can never leave half a token behind. javascript:/data: values
-// and unparsable input become null.
+// URLs, strips credentials, redacts token/auth query and hash parameters and only then
+// truncates to 2048 characters, so a cut can never leave half a token behind.
+// javascript:/data: values and unparsable input become null. Credentials embedded in a path
+// segment cannot be told apart from ordinary path text without site knowledge; C7/C9 own that
+// broader URL policy.
 export function sanitizeUrl(value) {
   if (typeof value !== 'string' || !value.trim()) return null;
   let url;
@@ -49,8 +76,9 @@ export function sanitizeUrl(value) {
   if (!['http:', 'https:'].includes(url.protocol)) return null;
   url.username = '';
   url.password = '';
-  for (const name of new Set(url.searchParams.keys()))
-    if (sensitiveQueryParam(name)) url.searchParams.set(name, 'redacted');
+  redactParams(url.searchParams);
+  const hash = redactHash(url.hash);
+  if (hash !== url.hash) url.hash = hash;
   return url.href.slice(0, 2048);
 }
 function normalizeSnapshotArgs(publish, options) {
@@ -693,7 +721,7 @@ function pageExtract(request) {
     const hints = ['name', 'id', 'autocomplete', 'placeholder', 'aria-label', 'data-testid']
       .map(attribute => String(node.getAttribute(attribute) || '')).join(' ').toLowerCase();
     return /(?:^|[^a-z])(?:otp|one[-_ ]?time|cvv|cvc|card[-_ ]?number|security[-_ ]?code|verification[-_ ]?code|auth[-_ ]?code)(?:[^a-z]|$)/.test(hints) ||
-      /验证码|短信验证|支付密码|卡号|安全码/.test
+      /验证码|短信验证|支付密码|卡号|安全码/.test(hints);
   };
   const absoluteUrl = raw => {
     try {
@@ -714,7 +742,7 @@ function pageExtract(request) {
   const fields = {};
   for (const [name, field] of Object.entries(request.fields || {}).slice(0, 10)) {
     if (!/^[A-Za-z_][A-Za-z0-9_-]{0,39}$/.test(name) ||
-        ['index', 'missing', 'valid', '__proto__', 'constructor', 'prototype'].includes(name)) continue;
+        ['index', 'missing', 'valid', 'rawHrefs', '__proto__', 'constructor', 'prototype'].includes(name)) continue;
     if (!field || typeof field !== 'object' || Array.isArray(field) || !selectable(field.selector))
       return { invalidSelector: String(field?.selector ?? '') };
     fields[name] = field;

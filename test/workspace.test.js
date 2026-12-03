@@ -32,13 +32,19 @@ function fakeBridge() {
       if (action === 'click' && args.new_tab)
         return { newTabUrl: 'https://fixture.test/child', referrer: 'https://fixture.test/' };
       if (action === 'snapshot') return snapshots.length ? snapshots.shift() : { nodes: [] };
-      if (action === 'extract') return {
-        ok:true, count:1, truncated:false, elapsedMs:1,
-        rows:[{ index:0, href:'https://fixture.test/n/1?xsec_token=redacted', missing:[], valid:true,
-          ...(Array.isArray(args.raw) && args.raw.includes('href') && {
-            rawHrefs:{ href:'https://fixture.test/n/1?xsec_token=tok-secret' }
-          }) }]
-      };
+      if (action === 'extract') {
+        const rows = args.root === 'two'
+          ? [
+            { index:0, href:null, missing:['href'], valid:false },
+            { index:1, href:'https://fixture.test/n/2?xsec_token=redacted', missing:[], valid:true,
+              ...(Array.isArray(args.raw) && { rawHrefs:{ href:'https://fixture.test/n/2?xsec_token=tok-two' } }) }
+          ]
+          : [{ index:0, href:'https://fixture.test/n/1?xsec_token=redacted', missing:[], valid:true,
+            ...(Array.isArray(args.raw) && args.raw.includes('href') && {
+              rawHrefs:{ href:'https://fixture.test/n/1?xsec_token=tok-secret' }
+            }) }];
+        return { ok:true, count:rows.length, truncated:false, elapsedMs:1, rows };
+      }
       return { ok: true };
     }
   };
@@ -193,10 +199,25 @@ test('extract keeps raw hrefs off the public result and only offers them to an i
   assert.deepEqual(bridge.calls.at(-1).args.raw, ['href'], 'an internal extract asks for raw hrefs');
   assert.equal(internal.rows[0].href, 'https://fixture.test/n/1?xsec_token=redacted');
   assert.equal(rawHrefsOf(internal)[0].href, 'https://fixture.test/n/1?xsec_token=tok-secret');
-  // Raw values live only behind a symbol: neither JSON nor structuredClone can serialize them.
+  // Raw values live only in a module-private WeakMap: nothing serializes them.
   assert.doesNotMatch(JSON.stringify(internal), /tok-secret|rawHrefs/);
   assert.doesNotMatch(JSON.stringify(structuredClone(internal)), /tok-secret/);
   assert.equal(rawHrefsOf(publicResult), undefined);
+  assert.equal(Object.getOwnPropertySymbols(internal).length, 0, 'no symbol key exposes the raw values');
+});
+
+test('raw hrefs stay aligned with their rows when some rows have no URL', async () => {
+  const { workspace, now } = fixture();
+  const opened = await workspace.open(owner, { url: 'https://fixture.test/one', name: '轮次', new_round: true }, now());
+  const result = await workspace.perform({ owner }, opened.id, 'extract', {
+    root:'two', fields:{ href:{ selector:'a', kind:'attr', attribute:'href' } }, [internalRaw]:true
+  });
+  const raws = rawHrefsOf(result);
+  assert.equal(raws.length, 2);
+  assert.equal(raws[0], null, 'a row without a URL keeps its position');
+  assert.equal(raws[1].href, 'https://fixture.test/n/2?xsec_token=tok-two');
+  assert.equal(result.rows[0].href, null);
+  assert.equal(result.rows[1].href, 'https://fixture.test/n/2?xsec_token=redacted');
 });
 
 test('snapshot deltas keep href on added and changed nodes but not on removed ones', async () => {
