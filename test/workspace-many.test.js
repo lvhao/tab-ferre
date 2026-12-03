@@ -71,12 +71,32 @@ function fakeBridge({ onRead, onOpen, onClose } = {}) {
   };
 }
 
+// These tests cover the batch primitive's quota, ramp and guard seam, not C4 pacing. A
+// permissive safety stub keeps plain opens and open_many unthrottled here; the real
+// safety integration (profile pacing, cooldown, stop-all) is covered by
+// test/workspace-safety.test.js and test/workspace-safety-many.test.js.
+function permissiveSafety() {
+  return {
+    maxTabs: 10,
+    status: () => ({ ok: true }),
+    guardBatch: () => ({ profile: 'test', maxTabs: 10, maxDetailTabs: 10, navigationsPerMinute: 120 }),
+    guardNavigation: async () => ({ profile: 'test', waitedMs: 0 }),
+    assertNotStopped() {},
+    assertHumanized() {},
+    challenge: () => ({
+      stopped: true, cooldownUntil: new Date(Date.now() + 86_400_000).toISOString(), persisted: true
+    }),
+    resume() {},
+    stopped: () => false
+  };
+}
+
 function fixture(env = {}, bridgeOptions = {}) {
   const archive = memoryArchive(), bridge = fakeBridge(bridgeOptions);
   let current = 1000;
   const sleeps = [];
   const workspace = createWorkspace({
-    archive, bridge,
+    archive, bridge, safety: permissiveSafety(),
     policy: lifecyclePolicy({ TAB_FERRE_MAX_TABS_PER_ROUND: '10', ...env }),
     now: () => current,
     sleep: async ms => {

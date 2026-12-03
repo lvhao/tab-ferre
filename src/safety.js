@@ -163,14 +163,16 @@ export function createSafety({ stateDir = home, now = () => Date.now(), sleep = 
   // Reserve one navigation from the owner's token bucket. Burst capacity is the profile's
   // total tab budget; the bucket refills at navigationsPerMinute. `waitMs` lets a batch wait
   // for the next token instead of failing; the interactive paths pass 0 and get RATE_LIMITED.
-  // The 120/minute sliding window is host-wide so parallel owners cannot multiply the rate.
+  // `count: 0` is a gate only (read_many): stop/cooldown/humanize/tabs are checked but no
+  // token or window slot is consumed. The 120/minute sliding window is host-wide so parallel
+  // owners cannot multiply the rate.
   //
   // The refill, window check, token consume and timestamp push all happen in one synchronous
   // section. A waiter that wakes up re-enters that section and only takes a token if it is
   // actually there, so concurrent waiters can neither overdraw the bucket nor slip past the
   // 120/minute window.
   async function guardNavigation(owner, {
-    origin, tabs = null, profile, humanize, allowFast = false, waitMs = 0
+    origin, tabs = null, profile, humanize, allowFast = false, waitMs = 0, count = 1
   } = {}) {
     const chosen = profile === undefined
       ? profiles[selected.get(owner)] || profiles[defaultProfile]
@@ -178,11 +180,17 @@ export function createSafety({ stateDir = home, now = () => Date.now(), sleep = 
     if (cooldownActive() && isHighRisk(origin)) throw cooldownFailure();
     if (stops.has(owner)) throw stoppedFailure();
     assertHumanized(origin, humanize);
+    if (!Number.isInteger(count) || count < 0 || count > 1)
+      throw fail('Invalid navigation count', 400, codes.INVALID_REQUEST);
     const limit = profile === undefined ? hardMaxTabs : Math.min(hardMaxTabs, chosen.totalTabs);
     if (tabs !== null && (!Number.isInteger(tabs) || tabs < 0))
       throw fail('Invalid tab count', 400, codes.INVALID_REQUEST);
     if (tabs !== null && tabs > limit)
       throw fail(`The ${chosen.name} profile allows at most ${limit} active tabs`, 409, codes.QUOTA_EXCEEDED);
+    if (count === 0) {
+      prune();
+      return { profile: chosen.name, waitedMs: 0, navigationsLastMinute: navigations.length, tabs, count };
+    }
     const perMillisecond = chosen.navigationsPerMinute / 60_000;
     const deadline = now() + waitMs;
     let waitedMs = 0;

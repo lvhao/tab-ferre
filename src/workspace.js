@@ -648,6 +648,14 @@ export function createWorkspace({
         const session = sessionFor(actor, id);
         // A batch never reads from a page the user holds.
         if (session.mode === 'human') return { ...item, skipped: 'human', elapsedMs: now() - itemStarted };
+        // Safety gate for reads: stop-all and a high-risk cooldown stop scheduling without
+        // charging a navigation token (count 0). Closing is never gated.
+        try {
+          await safety.guardNavigation(actor.owner, { origin: session.origin, count: 0 });
+        } catch (error) {
+          halt = halt || { reason: 'guard', error: error.message, code: error.code || codes.ACTION_FAILED };
+          return { ...item, skipped: 'stopped', elapsedMs: now() - itemStarted };
+        }
         const read = await readWithLoadingRetry(actor, id);
         const text = typeof read?.text === 'string' ? read.text : '';
         return {
@@ -746,6 +754,11 @@ export function createWorkspace({
     if (!referrer && isHighRisk(origin))
       throw fail('This site requires a same-origin referrer for open_many', 400, codes.INVALID_REQUEST);
     if (!bridge.ws) throw fail('Extension offline', 503, codes.EXTENSION_OFFLINE);
+    // Whole-batch safety gate, before any quota is reserved: profile validity, cooldown and
+    // stop-all reject the batch as a unit. This runs even when a workflow supplies its own
+    // guard, so the internal seam can add checks but never bypass the governor.
+    const explicitGuard = typeof options.guard === 'function' ? options.guard : null;
+    safety.guardBatch({ owner, origin, tabs: urls.length });
     const concurrency = batchConcurrency(args.concurrency, urls.length, options);
     const maxTabs = Math.max(1, Math.min(
       manyMaxTabs, Number.isInteger(options.maxTabs) ? options.maxTabs : manyMaxTabs
@@ -777,7 +790,14 @@ export function createWorkspace({
     const allowance = Math.min(urls.length, capacity);
     batchReserved += allowance;
     let remaining = allowance, exhausted = allowance < urls.length;
-    const guard = typeof options.guard === 'function' ? options.guard : null;
+    // Every actual open — and only an actual open, quota-skipped items never reach this
+    // callback — charges one navigation to the safety token bucket first. A workflow guard,
+    // when supplied, runs after the governor and can only add stops. A guard error halts the
+    // batch; unopened items are returned as partial/skipped.
+    const guard = async ({ action, count }) => {
+      await safety.guardNavigation(owner, { origin, count: action === 'open' ? count : 0 });
+      if (explicitGuard) await explicitGuard({ action, count });
+    };
     const cleanup = args.cleanup || 'close_opened';
     const pauseMs = args.batchPauseMs ?? manyDefaultPauseMs;
     const keepLive = Boolean(args.keepLive);
@@ -890,7 +910,7 @@ export function createWorkspace({
       failed: entries.filter(item => !item.ok && !item.skipped).length,
       skipped: entries.filter(item => item.skipped).length,
       concurrency, elapsedMs: now() - startedAt, roundId: round.id, round: round.name,
-      ...(halt ? { stopped: true, error: halt.error, code: halt.code } : {}),
+      ...(halt ? { stopped: true, partial: true, error: halt.error, code: halt.code } : {}),
       ...(quotaStopped ? {
         stopped: true, partial: true, code: codes.QUOTA_EXCEEDED,
         error: `Host batch quota reached: at most ${manyMaxTabs} active tabs`
