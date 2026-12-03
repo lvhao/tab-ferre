@@ -48,7 +48,7 @@ A lightweight MCP plugin that ferries agent commands to concurrent browser tabs.
   tab-ferre run SESSION FILE|- [--snapshot]
   tab-ferre read-many SESSION... [--concurrency N] [--max-chars N] [--no-text] [--fail-fast]
   tab-ferre close-many SESSION... [--concurrency N] [--no-keep-human]
-  tab-ferre workflow FILE|- | workflow-status RUN_ID
+  tab-ferre workflow FILE|- | workflow-status RUN_ID [--cancel]
   tab-ferre open-many URL... [--name NAME] [--new-round] [--referrer URL] [--keep-live]
                   [--concurrency N] [--ramp 3,6,9] [--batch-pause-ms N] [--keep-opened]
   tab-ferre skill list | skill run NAME@VERSION SESSION
@@ -233,8 +233,11 @@ async function main() {
   }
   if (command === 'workflow' || command === 'workflow-status') {
     if (command === 'workflow-status') {
-      if (args.length !== 1) throw new Error('Expected RUN_ID');
-      return call('workflow_status', null, { runId: args[0] });
+      const { positional, values } = options(args, ['cancel']);
+      if (positional.length !== 1) throw new Error('Expected RUN_ID');
+      return call('workflow_status', null, {
+        runId: positional[0], ...(values.cancel ? { cancel: true } : {})
+      });
     }
     if (args.length !== 1) throw new Error('Expected FILE|-');
     const text = args[0] === '-' ? await stdin() : readFileSync(args[0], 'utf8');

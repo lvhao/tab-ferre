@@ -20,7 +20,7 @@ export function createRpc({ workspace, workflow = null }) {
     if (action === 'read_many') return workspace.readMany({ owner }, args);
     if (action === 'close_many') return workspace.closeMany({ owner }, args);
     if (action === 'workflow') return rpcWorkflow.run(args);
-    if (action === 'workflow_status') return rpcWorkflow.status(args.runId);
+    if (action === 'workflow_status') return rpcWorkflow.status(args.runId, { cancel: args.cancel === true });
     if (action === 'inspect') return workspace.inspect({ owner }, session, args);
     return workspace.perform({ owner }, session, action, args);
   };

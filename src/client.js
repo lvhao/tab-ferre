@@ -22,6 +22,9 @@ function retrying(once) {
 export function client(owner) {
   const identity = () => owner || settings().cli;
   const timeoutMs = lifecyclePolicy().commandMs + 6000;
+  // A synchronous workflow may legitimately run up to its 120s budget; the per-action host
+  // timeout is longer only for that action. Async callers get an immediate runId instead.
+  const timeoutFor = action => action === 'workflow' ? 126_000 : timeoutMs;
   const once = (action, session, args = {}) => new Promise((resolve, reject) => {
     const socket = connect(hostSocketPath);
     let settled = false;
@@ -31,7 +34,7 @@ export function client(owner) {
       socket.destroy();
       if (error) reject(error); else resolve(value);
     };
-    socket.setTimeout(timeoutMs, () => finish(fail('Host timed out; inspect the page before retrying', 503, codes.DAEMON_TIMEOUT)));
+    socket.setTimeout(timeoutFor(action), () => finish(fail('Host timed out; inspect the page before retrying', 503, codes.DAEMON_TIMEOUT)));
     socket.on('error', error => {
       if (error.code === 'ENOENT' || error.code === 'ECONNREFUSED' || error.code === 'EPIPE')
         finish(fail('Chrome host offline', 503, codes.DAEMON_OFFLINE));

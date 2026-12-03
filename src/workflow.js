@@ -26,7 +26,7 @@ export const maxDetails = 50;
 export const maxNavigations = maxDetails + maxSteps;
 export const minBudgetMs = 1000;
 export const maxBudgetMs = 120_000;
-export const defaultBudgetMs = 45_000;
+export const defaultBudgetMs = 90_000;
 export const maxStepTimeoutMs = 30_000;
 export const maxPauseMs = 10_000;
 export const maxScrollPx = 4000;
@@ -97,7 +97,8 @@ export const workflowProperties = {
     required: ['profile']
   }),
   steps: { type: 'array', minItems: 1, maxItems: maxSteps, items: spec },
-  maxChars: optional(boundedInt(1, 100000))
+  maxChars: optional(boundedInt(1, 100000)),
+  async: optional({ type: 'boolean' })
 };
 
 const present = (value, key) => Object.hasOwn(value, key) && value[key] !== undefined;
@@ -131,7 +132,13 @@ export function normalizeWorkflow(args, { safety } = {}) {
   if (!Number.isInteger(maxChars) || maxChars < 1 || maxChars > 100000)
     throw fail('Invalid maxChars', 400, codes.INVALID_REQUEST);
   const variables = new Set();
-  let detailBudget = 0, navigationBudget = 0;
+  let detailBudget = 0, navigationBudget = 0, origin = null;
+  const noteOrigin = (value, index) => {
+    const parsed = webUrl(value);
+    if (!origin) origin = parsed.origin;
+    else if (parsed.origin !== origin) throw failStep(index, 'all workflow URLs must share one origin');
+    return parsed;
+  };
   const normalized = steps.map((step, index) => {
     if (!step || typeof step !== 'object' || Array.isArray(step))
       throw failStep(index, 'invalid step');
@@ -227,7 +234,13 @@ export function normalizeWorkflow(args, { safety } = {}) {
       throw failStep(index, 'invalid read options');
     if (type === 'open' && (typeof step.url !== 'string' || step.url.length < 1 || step.url.length > 2048))
       throw failStep(index, 'invalid url');
-    if (type === 'open') webUrl(step.url);
+    if (type === 'open') noteOrigin(step.url, index);
+    if (present(step, 'referrer')) {
+      const referrer = webUrl(step.referrer);
+      if (origin && referrer.origin !== origin) throw failStep(index, 'the referrer must share the workflow origin');
+      if (!origin) origin = referrer.origin;
+    }
+    if (present(step, 'urls')) for (const value of step.urls) noteOrigin(value, index);
     if (type === 'open') navigationBudget += 1;
     if (type === 'open_batch') {
       detailBudget += maxBatch;
@@ -238,7 +251,10 @@ export function normalizeWorkflow(args, { safety } = {}) {
     if (present(step, 'as')) variables.add(step.as);
     return step;
   });
-  return { name, steps: normalized, budgetMs, profile, allowFast: args.safety?.allowFast === true, maxChars };
+  return {
+    name, steps: normalized, budgetMs, profile, allowFast: args.safety?.allowFast === true,
+    maxChars, origin, async: args.async === true
+  };
 }
 
 const summaryOf = result => {
@@ -262,10 +278,40 @@ const summaryOf = result => {
   return { ok: true };
 };
 
-const errorOf = error => ({ error: String(error.message || error).slice(0, 500), code: error.code || codes.ACTION_FAILED });
-const phaseOf = (name, type, timing, result) => ({
+const redactText = value => String(value ?? '')
+  .replace(/https?:\/\/[^\s"'<>]+/gi, match => redactUrl(match))
+  .replace(/([?&#](?:xsec_token|access_token|token|auth|authorization|sessionid|api_key|key|sig|signature)=)[^&\s"'<>]+/gi, '$1redacted');
+const redactDeep = (value, depth = 0) => {
+  if (depth > 8) return null;
+  if (typeof value === 'string') return redactText(value);
+  if (Array.isArray(value)) return value.map(item => redactDeep(item, depth + 1));
+  if (!value || typeof value !== 'object') return value;
+  const copy = {};
+  for (const [key, item] of Object.entries(value)) {
+    if (key === 'rawHrefs' || key === '_raws') continue;
+    copy[key] = redactDeep(item, depth + 1);
+  }
+  return copy;
+};
+const errorOf = error => ({
+  error: redactText(error.message || error).slice(0, 500),
+  code: error.code || codes.ACTION_FAILED
+});
+const countFor = result => {
+  if (typeof result === 'string') return 1;
+  if (!result || typeof result !== 'object') return 0;
+  if (Array.isArray(result.rows)) return result.count ?? result.rows.length;
+  if (Array.isArray(result.sessions)) return result.count ?? result.sessions.length;
+  if (Array.isArray(result.results)) return result.count ?? result.results.length;
+  if (typeof result.closed === 'number') return result.closed;
+  if (typeof result.count === 'number') return result.count;
+  if (typeof result.waitedMs === 'number') return 1;
+  return 0;
+};
+const phaseOf = (name, type, timing, result, { navigations = 0, errors = [] } = {}) => ({
   name, type, durationMs: Math.max(0, timing.now() - timing.at),
-  ...summaryOf(result), peakTabs: timing.tabs()
+  ...summaryOf(result), count: countFor(result), navigations,
+  errors: errors.slice(0, 3), peakTabs: timing.tabs()
 });
 const dedupe = (rows, field, extract = row => row) => {
   if (!field) return rows;
@@ -285,13 +331,13 @@ const redactRow = row => {
   const copy = {};
   for (const [key, value] of Object.entries(row)) {
     if (['index', 'missing', 'valid'].includes(key)) copy[key] = value;
-    else if (typeof value === 'string') copy[key] = redactUrl(value);
+    else if (typeof value === 'string') copy[key] = redactText(value);
     else copy[key] = null;
   }
   return copy;
 };
 const redactRead = (read, maxChars) => ({
-  ...read, url: redactUrl(read.url || ''),
+  ...read, title: redactText(read.title || ''), url: redactUrl(read.url || ''),
   text: snippet(read.text, maxChars)
 });
 
@@ -353,6 +399,7 @@ export function createWorkflow({
     active.set(runId, entry);
     pending++;
     const controller = new AbortController();
+    entry.controller = controller;
     const onAbort = () => controller.abort();
     signal?.addEventListener?.('abort', onAbort, { once: true });
     const digest = {
@@ -420,13 +467,14 @@ export function createWorkflow({
     const guard = async ({ action, count }) => {
       check();
       await safety.guardNavigation(ownerId, {
-        origin: definition.steps[0]?.url || 'https://fixture.test',
+        origin: definition.origin || definition.steps[0]?.url || 'https://fixture.test',
         profile: definition.profile, allowFast: definition.allowFast,
         count, cooldownAll: true, waitMs: Math.max(0, budgetMs - (now() - startedAt)),
         signal: controller.signal
       });
       check();
     };
+    const job = (async () => {
     try {
       // A fresh owner never inherits an earlier stop, so select the workflow's profile once
       // and let guardBatch guardNavigation use it (cooldown, stop-all and the tab budget).
@@ -443,6 +491,7 @@ export function createWorkflow({
         check();
         stepStartedAt = now();
         const stepStart = timing();
+        const navBefore = digest.navigations;
         const timeoutMs = step.timeoutMs ?? maxStepTimeoutMs;
         const label = step.as || `${step.type}-${index + 1}`;
         let result;
@@ -456,6 +505,14 @@ export function createWorkflow({
               throw error;
             }
             const url = webUrl(resolve(step.url));
+            // open_many already enforces the profile's total-tab budget; single `open` steps
+            // go through the same pre-flight so consecutive opens cannot exceed safe's four.
+            const activeTabs = workspace.list({ owner: ownerId })
+              .filter(item => !item.closedReason).length;
+            safety.guardBatch({
+              owner: ownerId, origin: url.origin, profile: definition.profile,
+              allowFast: definition.allowFast, tabs: activeTabs + 1
+            });
             const opened = await workspace.open(ownerId, {
               url: url.href, ...(step.name ? { name: step.name } : {}), new_round: true
             }, startedAt);
@@ -519,10 +576,18 @@ export function createWorkflow({
               : step.urls.map(resolve);
             const urls = values.filter(value => typeof value === 'string' && value);
             if (!urls.length) throw fail('open_batch has no URLs', 400, codes.INVALID_REQUEST);
+            if (definition.origin) {
+              const targetOrigin = webUrl(urls[0]).origin;
+              if (urls.some(value => webUrl(value).origin !== targetOrigin))
+                throw fail('open_batch requires every URL to share one origin', 400, codes.ORIGIN_MISMATCH);
+              if (targetOrigin !== definition.origin)
+                throw fail('open_batch URL leaves the workflow origin', 409, codes.ORIGIN_MISMATCH);
+            }
             const batches = [];
             for (let offset = 0; offset < urls.length; offset += step.batchSize)
               batches.push(urls.slice(offset, offset + step.batchSize));
             const sessions = [];
+            let batchCode = null;
             for (const batch of batches) {
               check();
               const opened = await workspace.openMany(ownerId, {
@@ -544,7 +609,9 @@ export function createWorkflow({
               if (step.read && okSessions.length) {
                 check();
                 const read = await workspace.readMany({ owner: ownerId }, {
-                  sessions: okSessions.map(item => item.id), ...(step.read || {})
+                  sessions: okSessions.map(item => item.id),
+                  ...(step.concurrency ? { concurrency: step.concurrency } : {}),
+                  ...(step.read || {})
                 }, { guard });
                 digest.counts.read += read.results.filter(item => item.ok).length;
                 digest.counts.failed += read.errors || 0;
@@ -557,9 +624,9 @@ export function createWorkflow({
                   });
                   digest.reads.push({
                     index: item.index,
-                    title: redactUrl(item.title || ''),
+                    title: redactText(item.title || ''),
                     url: redactUrl(item.url || ''),
-                    snippet: snippet(item.text, definition.maxChars),
+                    snippet: snippet(redactText(item.text), definition.maxChars),
                     ok: item.ok,
                     ...(item.code ? { code: item.code } : {})
                   });
@@ -572,6 +639,10 @@ export function createWorkflow({
                   digest.challenge = true;
                   rememberReason('CHALLENGE');
                   digest.cooldownUntil = safety.status(ownerId).cooldownUntil;
+                } else if (controller.signal.aborted) {
+                  // An abort during the last read still makes the run partial.
+                  rememberReason('CANCELLED');
+                  digest.errors.push({ step: index + 1, type: step.type, ...errorOf(abortError()) });
                 }
               } else sessions.push(...okSessions.map(item => ({ ...item, url: redactUrl(item.url) })));
               digest.peakTabs = Math.max(digest.peakTabs, digest.counts.opened - digest.counts.closed);
@@ -580,21 +651,42 @@ export function createWorkflow({
                 rememberReason('CHALLENGE');
                 digest.cooldownUntil = safety.status(ownerId).cooldownUntil;
               } else if (!opened.ok || opened.partial) {
-                rememberReason(controller.signal.aborted ? 'CANCELLED' : (opened.code || 'PARTIAL'));
+                batchCode = opened.code || 'PARTIAL';
+                rememberReason(controller.signal.aborted ? 'CANCELLED' : batchCode);
                 // An internal stop (budget/cancel/guard) comes back as a batch result rather
                 // than a thrown error; keep it in the digest's error list too.
-                digest.errors.push({ step: index + 1, type: step.type, error: opened.error || opened.code || 'partial', code: opened.code || codes.ACTION_FAILED });
+                digest.errors.push({ step: index + 1, type: step.type, error: redactText(opened.error || opened.code || 'partial').slice(0, 500), code: opened.code || codes.ACTION_FAILED });
               }
             }
-            result = { ok: !halted, sessions, count: sessions.length, partial: Boolean(halted) };
+            result = {
+              ok: !halted, sessions, count: sessions.length, partial: Boolean(halted),
+              ...(halted ? { code: batchCode || halted } : {})
+            };
           } else if (step.type === 'read_batch') {
             const from = resolve(step.from);
             const ids = step.sessions ? step.sessions.map(resolve) : (from?.sessions || []).map(item => item.id);
-            const read = await workspace.readMany({ owner: ownerId }, { sessions: ids, ...(step.read || {}) }, { guard });
+            const read = await workspace.readMany({ owner: ownerId }, {
+              sessions: ids,
+              ...(step.concurrency ? { concurrency: step.concurrency } : {}),
+              ...(step.read || {})
+            }, { guard });
             digest.counts.read += read.results.filter(item => item.ok).length;
             digest.counts.failed += read.errors || 0;
-            if (read.challenge) { digest.challenge = true; halted = 'CHALLENGE'; }
-            result = read;
+            if (read.challenge) {
+              digest.challenge = true;
+              rememberReason('CHALLENGE');
+              digest.cooldownUntil = safety.status(ownerId).cooldownUntil;
+            }
+            if (read.stopped || read.code || controller.signal.aborted) {
+              // read_many's per-item guard sees the cancel/stop; propagate it into the digest
+              // and close the tabs this batch was reading so a cancel cannot leak them.
+              rememberReason(controller.signal.aborted ? 'CANCELLED' : (read.code || 'STOPPED'));
+              digest.errors.push({ step: index + 1, type: 'read_batch', ...errorOf({ message: read.error || read.code || 'read stopped', code: read.code }) });
+              const closed = await workspace.closeMany({ owner: ownerId }, { sessions: ids });
+              digest.counts.closed += closed.closed || 0;
+              digest.counts.failed += closed.failed || 0;
+              result = { ...read, ok: false };
+            } else result = read;
           } else if (step.type === 'close_batch') {
             const from = resolve(step.from);
             const ids = step.sessions ? step.sessions.map(resolve) : (from?.sessions || []).map(item => item.id);
@@ -614,7 +706,11 @@ export function createWorkflow({
           }
           remember(result, step.as);
           stepResults.set(index + 1, result);
-          digest.phases.push(phaseOf(label, step.type, stepStart, result));
+          const phaseErrors = result && result.ok === false
+            ? [errorOf({ message: result.error || result.code || 'partial', code: result.code })] : [];
+          digest.phases.push(phaseOf(label, step.type, stepStart, result, {
+            navigations: digest.navigations - navBefore, errors: phaseErrors
+          }));
           steps.push({ index: index + 1, type: step.type, name: label, ok: true, durationMs: now() - stepStart.at });
           digest.counts.steps++;
         } catch (error) {
@@ -631,8 +727,11 @@ export function createWorkflow({
           } else if (error.code === codes.STOPPED && controller.signal.aborted) rememberReason('CANCELLED');
           else if (error.code === codes.STOPPED) rememberReason('STOPPED');
           else if (error.code === codes.CHALLENGE) rememberReason('CHALLENGE');
+          else rememberReason(error.code || 'FAILED');
           digest.errors.push({ step: index + 1, type: step.type, ...errorOf(error) });
-          digest.phases.push(phaseOf(label, step.type, stepStart, { ok: false, ...errorOf(error) }));
+          digest.phases.push(phaseOf(label, step.type, stepStart, { ok: false, ...errorOf(error) }, {
+            navigations: digest.navigations - navBefore, errors: [errorOf(error)]
+          }));
           steps.push({ index: index + 1, type: step.type, name: label, ok: false, durationMs: now() - stepStart.at, ...errorOf(error) });
           fatal = error;
           break;
@@ -658,6 +757,7 @@ export function createWorkflow({
       digest.partial = Boolean(halted || fatal || digest.errors.length);
       digest.ok = !digest.partial;
       digest.reason = halted || null;
+      if (digest.reason && !digest.reasons.includes(digest.reason)) digest.reasons.unshift(digest.reason);
       digest.navigationsPerMinute = digest.elapsedMs ? Math.round(digest.navigations * 60_000 / digest.elapsedMs) : 0;
       const allErrors = digest.errors;
       digest.errors = allErrors.slice(0, 3);
@@ -666,7 +766,7 @@ export function createWorkflow({
         steps: steps.map(step => ({ ...step, result: stepResults.get(step.index) })),
         finishedAt: new Date(startedAt + digest.elapsedMs).toISOString()
       };
-      try { digest.artifact = runs.write(runId, artifact); }
+      try { digest.artifact = runs.write(runId, redactDeep(artifact)); }
       catch (error) { digest.errors.push({ step: 0, phase: 'artifact', ...errorOf(error) }); }
       entry.state = 'done';
       entry.status = digest.ok ? 'done' : 'partial';
@@ -674,13 +774,36 @@ export function createWorkflow({
       pending--;
     }
     return digest;
+    })();
+    if (definition.async) {
+      job.catch(error => {
+        if (entry.state === 'running') {
+          entry.state = 'done';
+          entry.status = 'failed';
+          entry.digest = { ok: false, runId, state: 'failed', ...errorOf(error) };
+          pending--;
+        }
+      });
+      return { ok: true, runId, state: 'running', status: 'running', budgetMs: definition.budgetMs };
+    }
+    return job;
   }
 
-  function status(runId) {
+  function status(runId, { cancel = false } = {}) {
     const entry = runId ? active.get(runId) || runs.read(runId) : null;
     if (!entry) return { ok: false, error: `Unknown workflow run: ${runId || 'missing'}`, code: codes.NOT_FOUND };
-    if (entry.state === 'running') return { ok: true, state: 'running', runId, startedAt: entry.startedAt };
-    return { ok: true, state: 'done', ...entry.digest };
+    if (entry.state === 'running') {
+      if (cancel) {
+        entry.controller?.abort();
+        return { ok: true, state: 'cancelling', runId };
+      }
+      return { ok: true, state: 'running', runId, startedAt: entry.startedAt };
+    }
+    if (entry.state === 'done') return { ok: true, state: 'done', ...entry.digest };
+    // A run read back from an artifact has the digest fields at its top level plus the full
+    // step payload; the status reply keeps only the digest surface, never full bodies.
+    const { steps, ...stored } = entry;
+    return { ok: true, state: 'done', ...stored, errors: (stored.errors || []).slice(0, 3) };
   }
 
   return { run, status, get running() { return pending; }, store: runs };

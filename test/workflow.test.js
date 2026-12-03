@@ -6,7 +6,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createSafety } from '../src/safety.js';
-import { createWorkflow, normalizeWorkflow, createRunStore, runRetentionMs } from '../src/workflow.js';
+import {
+  createWorkflow, normalizeWorkflow, createRunStore, runRetentionMs, defaultBudgetMs
+} from '../src/workflow.js';
 import { toolList } from '../src/mcp.js';
 import { createRpc } from '../src/rpc.js';
 import { createWorkspace } from '../src/workspace.js';
@@ -41,7 +43,7 @@ function memoryArchive() {
 // both a redacted href and a private raw href (the same contract as the extension), `read`
 // returns a long body that the digest must reduce to a snippet, and `scroll` advances the
 // virtual page. Optional hooks inject CHALLENGE or slow navigation waits.
-function fakeBridge({ onOpen, onRead, onExtract } = {}) {
+function fakeBridge({ onOpen, onRead, onExtract, rowHref } = {}) {
   const calls = [], pages = new Map();
   return {
     ws: {}, calls, pages,
@@ -58,9 +60,10 @@ function fakeBridge({ onOpen, onRead, onExtract } = {}) {
         const rows = Array.from({ length: args.limit || 50 }, (_, index) => {
           const n = index + 1 + page.scrolls * 50;
           return {
-            index, title: `Note ${n}`, href: url(`/note/${n}?xsec_token=redacted`),
+            index, title: `Note ${n}`,
+            href: rowHref ? rowHref(n) : url(`/note/${n}?xsec_token=redacted`),
             author: `Author ${n}`, missing: [], valid: true,
-            rawHrefs: { href: url(`/note/${n}`, `tok-${n}`) }
+            rawHrefs: { href: rowHref ? rowHref(n) : url(`/note/${n}`, `tok-${n}`) }
           };
         });
         return { ok: true, count: rows.length, rows, elapsedMs: 5, truncated: false };
@@ -117,10 +120,20 @@ function fixture(context, { bridgeOptions = {}, env = {}, signal = null, onSleep
 }
 
 const run = (f, definition) => f.workflow.run({ name: 'fixture', budgetMs: 120000, safety: { profile: 'fast', allowFast: true }, ...definition });
+const settle = async (f, runId) => {
+  for (let attempt = 0; attempt < 1000; attempt++) {
+    const state = f.workflow.status(runId);
+    if (state.state !== 'running' && state.state !== 'cancelling') return state;
+    await new Promise(resolve => setImmediate(resolve));
+  }
+  throw new Error(`workflow ${runId} did not settle`);
+};
 
 test('normalizeWorkflow rejects illegal types, variables, oversized steps and fields', () => {
   const base = { name: 'fixture', steps: feedSteps('section.card') };
   assert.doesNotMatch(normalizeWorkflow(base).steps[0].type, /open_batch/);
+  assert.equal(normalizeWorkflow(base).budgetMs, defaultBudgetMs);
+  assert.ok(defaultBudgetMs >= 90_000);
   assert.throws(() => normalizeWorkflow({ ...base, steps: [{ type: 'eval', expr: '1+1' }] }), /unsupported type/);
   assert.throws(() => normalizeWorkflow({ ...base, steps: [{ type: 'pause', ms: 10001 }] }), /bounded to 10000/);
   assert.throws(() => normalizeWorkflow({ ...base, steps: [{ type: 'scroll', session: '$missing', dy: 100 }] }), /unknown variable/);
@@ -134,6 +147,13 @@ test('normalizeWorkflow rejects illegal types, variables, oversized steps and fi
   assert.throws(() => normalizeWorkflow({ ...base, steps: [{ type: 'open_batch', urls: ['https://fixture.test/1'], batchSize: 11 }] }), /batchSize/);
   assert.throws(() => normalizeWorkflow({ ...base, steps: [{ type: 'open', url: 'javascript:alert(1)' }] }), /HTTP/);
   assert.throws(() => normalizeWorkflow({ ...base, steps: [...Array.from({ length: 6 }, () => ({ type: 'open_batch', urls: ['https://fixture.test/1'], batchSize: 1 }))] }), /detail navigations/);
+  assert.throws(() => normalizeWorkflow({ ...base, steps: [
+    { type: 'open', url: url('/a') }, { type: 'open', url: 'https://other.test/b' }
+  ] }), /share one origin/);
+  assert.throws(() => normalizeWorkflow({ ...base, steps: [
+    { type: 'open', url: url('/a') },
+    { type: 'open_batch', urls: ['https://other.test/1'], batchSize: 1 }
+  ] }), /share one origin/);
   assert.throws(() => normalizeWorkflow({ ...base, steps: [
     { type: 'open', url: url('/a') }, { type: 'open', url: url('/b') },
     ...Array.from({ length: 6 }, () => ({ type: 'open_batch', urls: ['https://fixture.test/1'], batchSize: 1 }))
@@ -150,6 +170,8 @@ test('R1 fixture: one workflow call collects 50 cards, records phases and never 
   assert.equal(digest.navigations, 1);
   assert.equal(digest.phases.length, 3);
   assert.ok(digest.phases.every(phase => Number.isFinite(phase.durationMs)));
+  assert.ok(digest.phases.every(phase => typeof phase.count === 'number' &&
+    typeof phase.navigations === 'number' && Array.isArray(phase.errors)));
   assert.equal(digest.cards.length, 50);
   assert.equal(digest.reads.length, 0);
   assert.ok(digest.budget.maxNavigations >= 51);
@@ -161,7 +183,7 @@ test('R1 fixture: one workflow call collects 50 cards, records phases and never 
 
 test('G fixture: one call extracts 50 links, reads and closes seven batches of nine', async context => {
   const f = fixture(context);
-  const definition = { name: 'g-fixture', budgetMs: 120000, safety: { profile: 'fast', allowFast: true }, steps: [
+  const definition = { name: 'g-fixture', safety: { profile: 'fast', allowFast: true }, steps: [
     ...feedSteps('section.card'),
     { type: 'open_batch', from: '$cards', field: 'href', batchSize: 9, referrer: url('/explore'), read: { maxChars: 1200 }, as: 'reads' }
   ] };
@@ -174,6 +196,9 @@ test('G fixture: one call extracts 50 links, reads and closes seven batches of n
   assert.equal(digest.navigations, 51);
   assert.equal(digest.peakTabs, 10);
   assert.equal(digest.partial, false);
+  assert.equal(digest.budgetMs, defaultBudgetMs);
+  assert.equal(digest.phases.reduce((total, phase) => total + phase.navigations, 0), 51);
+  assert.ok(digest.phases.every(phase => typeof phase.count === 'number' && Array.isArray(phase.errors)));
   assert.equal(digest.cards.length, 50);
   assert.equal(digest.reads.length, 50);
   assert.ok(digest.reads.every(item => item.snippet.length <= 1201));
@@ -233,6 +258,7 @@ test('an active cooldown rejects the whole workflow before any tab opens', async
   const digest = await run(f, { steps: feedSteps('section.card') });
   assert.equal(digest.ok, false);
   assert.equal(digest.reason, 'COOLDOWN');
+  assert.ok(digest.reasons.includes('COOLDOWN'));
   assert.ok(digest.cooldownUntil);
   assert.equal(f.bridge.calls.length, before);
 });
@@ -334,4 +360,101 @@ test('workflow and workflow_status are exposed through MCP, RPC and the CLI', as
       encoding: 'utf8', stdio: 'pipe', env: { ...process.env, TAB_FERRE_HOME: home }
     }), /Chrome host offline|Chrome is not running|Unknown session/);
   } finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test('P0-2: URLs and tokens in error text never reach the digest or artifact', async context => {
+  const token = 'tok-secret-redaction';
+  const f = fixture(context, {
+    bridgeOptions: { onOpen: args => /note\/1/.test(args.url)
+      ? Object.assign(new Error(`open rejected at ${url('/note/1', token)}`), { code: 'ACTION_FAILED', status: 409 })
+      : null }
+  });
+  const digest = await run(f, { steps: [
+    { type: 'open', url: url('/explore'), as: 'feed' },
+    { type: 'open_batch', urls: [url('/note/1')], batchSize: 1, referrer: url('/explore') }
+  ] });
+  assert.equal(digest.ok, false);
+  assert.ok(!JSON.stringify(digest).includes(token));
+  assert.match(JSON.stringify(digest), /xsec_token=redacted/);
+  const artifact = readFileSync(digest.artifact, 'utf8');
+  assert.ok(!artifact.includes(token));
+  assert.match(artifact, /xsec_token=redacted/);
+});
+
+test('P0-3: cancelling during read_batch returns partial and closes the read tabs', async context => {
+  const controller = new AbortController();
+  const f = fixture(context, {
+    signal: controller.signal,
+    bridgeOptions: { onRead: () => { controller.abort(); } }
+  });
+  const digest = await run(f, { steps: [
+    { type: 'open', url: url('/explore'), as: 'feed' },
+    { type: 'open_batch', urls: [url('/detail/1'), url('/detail/2'), url('/detail/3')], batchSize: 3, referrer: url('/explore'), as: 'opened' },
+    { type: 'read_batch', from: '$opened', concurrency: 1 }
+  ] });
+  assert.equal(digest.ok, false);
+  assert.equal(digest.partial, true);
+  assert.equal(digest.reason, 'CANCELLED');
+  assert.ok(digest.reasons.includes('CANCELLED'));
+  assert.ok(f.archive.all().filter(item => item.mode !== 'closed').length === 0);
+});
+
+test('P1-5: safe profile caps consecutive open steps at four tabs and returns partial', async context => {
+  const f = fixture(context);
+  const digest = await run(f, { safety: { profile: 'safe' }, steps: Array.from({ length: 5 }, (_, index) =>
+    ({ type: 'open', url: url(`/s${index}`) })) });
+  assert.equal(digest.ok, false);
+  assert.equal(digest.partial, true);
+  assert.equal(digest.reason, 'QUOTA_EXCEEDED');
+  assert.equal(digest.counts.opened, 4);
+  assert.equal(f.archive.all().filter(item => item.mode !== 'closed').length, 0);
+});
+
+test('P1-6: runtime detail URLs that leave the workflow origin make the run partial', async context => {
+  const f = fixture(context, {
+    bridgeOptions: { rowHref: index => `https://other.test/note/${index}` }
+  });
+  const digest = await run(f, { steps: [
+    { type: 'open', url: url('/explore'), as: 'feed' },
+    { type: 'extract', session: '$feed', root: 'section.card', limit: 1, fields, as: 'cards' },
+    { type: 'open_batch', from: '$cards', field: 'href', batchSize: 1, referrer: url('/explore') }
+  ] });
+  assert.equal(digest.ok, false);
+  assert.equal(digest.partial, true);
+  assert.equal(digest.reason, 'ORIGIN_MISMATCH');
+  assert.equal(f.archive.all().filter(item => item.mode !== 'closed').length, 0);
+});
+
+test('P1-8: an async workflow returns a runId and workflow_status recovers the digest', async context => {
+  const f = fixture(context);
+  const started = await f.workflow.run({ name: 'async-fixture', async: true, steps: [
+    { type: 'open', url: url('/explore'), as: 'feed' },
+    { type: 'extract', session: '$feed', root: 'section.card', limit: 2, fields, as: 'cards' }
+  ] });
+  assert.equal(started.state, 'running');
+  assert.ok(started.runId);
+  const status = await settle(f, started.runId);
+  assert.equal(status.state, 'done');
+  assert.equal(status.runId, started.runId);
+  assert.equal(status.ok, true);
+  assert.equal(status.cards.length, 2);
+  // A status read from the artifact keeps the digest surface and never re-sends full bodies.
+  const diskWorkflow = createWorkflow({ workspace: f.workspace, safety: f.safety, stateDir: f.stateDir });
+  const restored = diskWorkflow.status(started.runId);
+  assert.equal(restored.state, 'done');
+  assert.equal(restored.steps, undefined);
+  assert.equal(restored.cards.length, 2);
+});
+
+test('P1-8: workflow_status cancel stops a running workflow', async context => {
+  const f = fixture(context);
+  const started = await f.workflow.run({ name: 'async-cancel', async: true, steps: [
+    { type: 'pause', ms: 10000 }
+  ] });
+  const cancelling = f.workflow.status(started.runId, { cancel: true });
+  assert.equal(cancelling.state, 'cancelling');
+  const status = await settle(f, started.runId);
+  assert.equal(status.state, 'done');
+  assert.equal(status.reason, 'CANCELLED');
+  assert.ok(status.reasons.includes('CANCELLED'));
 });
