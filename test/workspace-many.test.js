@@ -295,19 +295,86 @@ test('read_many failFast stops after the first item error', async () => {
 test('batch methods expose the workflow guard and concurrency seam', async () => {
   const { workspace, bridge, now } = fixture();
   const ids = await seed(workspace, 4, now);
+  const guards = [];
   const guarded = await workspace.readMany({ owner }, { sessions: ids }, {
-    guard: () => { throw Object.assign(new Error('Challenge detected'), { code: 'CHALLENGE' }); }
+    guard: payload => {
+      guards.push(payload);
+      throw Object.assign(new Error('Challenge detected'), { code: 'CHALLENGE' });
+    }
   });
   assert.equal(guarded.ok, false);
   assert.equal(guarded.stopped, true);
   assert.equal(guarded.code, 'CHALLENGE');
   assert.ok(guarded.results.every(item => item.skipped === 'stopped'));
+  assert.deepEqual(guards[0], { action: 'read', count: 0 });
   assert.equal(bridge.calls.filter(call => call.action === 'read').length, 0);
 
   const limited = await workspace.readMany({ owner }, { sessions: ids, concurrency: 4 },
     { maxConcurrency: 2 });
   assert.equal(limited.concurrency, 2);
   assert.equal(bridge.stats.readPeak, 2);
+});
+
+test('open_many calls the guard before every open with count 1', async () => {
+  const { workspace, now } = fixture();
+  const guards = [];
+  const urls = Array.from({ length: 10 }, (_, index) => `https://fixture.test/guard/${index}`);
+  const result = await workspace.openMany(owner, {
+    urls, ramp: [3, 6, 9], batchPauseMs: 10
+  }, now(), { guard: payload => { guards.push(payload); } });
+  assert.equal(result.ok, true);
+  assert.equal(result.opened, 10);
+  assert.equal(guards.length, 10);
+  assert.ok(guards.every(item => item.action === 'open' && item.count === 1));
+});
+
+test('concurrent open_many calls share one host-wide tab quota', async () => {
+  const { workspace, archive, now } = fixture();
+  const other = 'b'.repeat(32);
+  const urls = prefix => Array.from({ length: 9 },
+    (_, index) => `https://fixture.test/${prefix}/${index}`);
+  const [first, second] = await Promise.all([
+    workspace.openMany(owner, { urls: urls('a'), newRound: true }, now()),
+    workspace.openMany(other, { urls: urls('b'), newRound: true }, now())
+  ]);
+  const active = archive.all().filter(item => item.mode !== 'closed');
+  assert.equal(active.length, 10);
+  assert.equal(first.opened + second.opened, 10);
+  const full = first.ok ? first : second;
+  const partial = first.ok ? second : first;
+  assert.equal(full.ok, true);
+  assert.equal(full.opened, 9);
+  assert.equal(partial.ok, false);
+  assert.equal(partial.partial, true);
+  assert.equal(partial.code, 'QUOTA_EXCEEDED');
+  assert.equal(partial.opened, 1);
+  assert.equal(partial.skipped, 8);
+  assert.equal(partial.sessions.filter(item => item.skipped === 'quota').length, 8);
+});
+
+test('open_many returns quota-skipped partial results when the host budget is full', async () => {
+  const { workspace, archive, bridge, now } = fixture();
+  const other = 'b'.repeat(32);
+  const ten = Array.from({ length: 10 }, (_, index) => `https://fixture.test/full/${index}`);
+  const filled = await workspace.openMany(owner, { urls: ten, newRound: true }, now());
+  assert.equal(filled.opened, 10);
+
+  const five = Array.from({ length: 5 }, (_, index) => `https://fixture.test/more/${index}`);
+  const before = bridge.calls.filter(call => call.action === 'open').length;
+  const blocked = await workspace.openMany(other, { urls: five, newRound: true }, now());
+  assert.equal(blocked.ok, false);
+  assert.equal(blocked.partial, true);
+  assert.equal(blocked.code, 'QUOTA_EXCEEDED');
+  assert.equal(blocked.opened, 0);
+  assert.equal(blocked.skipped, 5);
+  assert.ok(blocked.sessions.every(item => item.skipped === 'quota'));
+  assert.equal(bridge.calls.filter(call => call.action === 'open').length, before);
+
+  await workspace.closeMany({ owner }, { sessions: filled.sessions.map(item => item.id) });
+  assert.equal(archive.all().filter(item => item.mode !== 'closed').length, 0);
+  const reopened = await workspace.openMany(other, { urls: five }, now());
+  assert.equal(reopened.ok, true);
+  assert.equal(reopened.opened, 5);
 });
 
 test('open_many opens same-origin tabs in ramp waves with one referrer', async () => {

@@ -47,7 +47,7 @@ const allTools = [
   runTool,
   tool('read_many', 'Read up to 10 sessions in one call, in parallel and in input order. Each result is capped at maxChars (default 2000) and the batch at 100000 characters; challenge pages stop the batch immediately. One failing, loading or human-controlled tab does not stop the others.', readManyProperties),
   tool('close_many', 'Close up to 10 sessions in one call, in parallel. Human-controlled tabs are skipped by default; tabs that are already closed are reported as skipped. Returns closed/skipped/failed counts and one result per input session.', closeManyProperties),
-  tool('open_many', 'Open up to 10 same-origin tabs in one call with optional referrer and keep-live. Optional ramp batch sizes and batchPauseMs stagger the first waves. Round and browser quotas are checked once before any tab opens; on any failure the call stops and closes the tabs it opened (cleanup=close_opened). High-risk sites require a same-origin referrer.', openManyProperties),
+  tool('open_many', 'Open up to 10 same-origin tabs in one call with optional referrer and keep-live. Optional ramp batch sizes and batchPauseMs stagger the first waves. Round and browser quotas are checked before any tab opens; the host-wide batch budget (10 active tabs, shared with concurrent calls) is reserved before each open, and URLs that do not fit are returned as skipped=quota with partial=true instead of over-opening. On any open failure the call stops and closes the tabs it opened (cleanup=close_opened). High-risk sites require a same-origin referrer.', openManyProperties),
   ...actionTools,
   tool('skills', 'List installed, versioned YAML skills.', {}),
   tool('run_skill', 'Run one installed name@version skill in your session.', {
