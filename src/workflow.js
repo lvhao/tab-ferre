@@ -23,6 +23,7 @@ export const maxSteps = 32;
 export const maxRows = 100;
 export const maxBatch = manyMaxTabs;
 export const maxDetails = 50;
+export const maxNavigations = maxDetails + maxSteps;
 export const minBudgetMs = 1000;
 export const maxBudgetMs = 120_000;
 export const defaultBudgetMs = 45_000;
@@ -130,7 +131,7 @@ export function normalizeWorkflow(args, { safety } = {}) {
   if (!Number.isInteger(maxChars) || maxChars < 1 || maxChars > 100000)
     throw fail('Invalid maxChars', 400, codes.INVALID_REQUEST);
   const variables = new Set();
-  let detailBudget = 0;
+  let detailBudget = 0, navigationBudget = 0;
   const normalized = steps.map((step, index) => {
     if (!step || typeof step !== 'object' || Array.isArray(step))
       throw failStep(index, 'invalid step');
@@ -227,10 +228,13 @@ export function normalizeWorkflow(args, { safety } = {}) {
     if (type === 'open' && (typeof step.url !== 'string' || step.url.length < 1 || step.url.length > 2048))
       throw failStep(index, 'invalid url');
     if (type === 'open') webUrl(step.url);
+    if (type === 'open') navigationBudget += 1;
     if (type === 'open_batch') {
       detailBudget += maxBatch;
+      navigationBudget += maxBatch;
       if (detailBudget > maxDetails) throw failStep(index, `at most ${maxDetails} detail navigations are allowed`);
     }
+    if (navigationBudget > maxNavigations) throw failStep(index, `at most ${maxNavigations} navigations are allowed`);
     if (present(step, 'as')) variables.add(step.as);
     return step;
   });
@@ -353,7 +357,8 @@ export function createWorkflow({
     signal?.addEventListener?.('abort', onAbort, { once: true });
     const digest = {
       ok: false, runId, elapsedMs: 0, budgetMs: definition.budgetMs,
-      phases: [], errors: [], reasons: [],
+      phases: [], errors: [], reasons: [], cards: [], reads: [],
+      budget: { maxTabs: 10, maxNavigations, stepTimeoutMs: maxStepTimeoutMs },
       counts: { opened: 0, read: 0, closed: 0, extracted: 0, failed: 0, steps: 0 },
       peakTabs: 0, navigations: 0, navigationsPerMinute: 0,
       challenge: false, cooldownUntil: null, partial: false,
@@ -443,6 +448,13 @@ export function createWorkflow({
         let result;
         try {
           if (step.type === 'open') {
+            if (digest.navigations >= maxNavigations) {
+              const error = fail('Workflow navigation budget exceeded', 409, codes.QUOTA_EXCEEDED);
+              error.code = 'BUDGET_EXCEEDED';
+              error.workflowReason = 'BUDGET_EXCEEDED';
+              abort('BUDGET_EXCEEDED');
+              throw error;
+            }
             const url = webUrl(resolve(step.url));
             const opened = await workspace.open(ownerId, {
               url: url.href, ...(step.name ? { name: step.name } : {}), new_round: true
@@ -495,6 +507,7 @@ export function createWorkflow({
               truncated: pairs.length >= maxRows
             };
             rawStore.set(result, pairs.map(pair => pair.raw));
+            digest.cards = [...digest.cards, ...result.rows].slice(0, maxRows);
             digest.counts.extracted += pairs.length;
           } else if (step.type === 'open_batch') {
             const from = resolve(step.from);
@@ -535,8 +548,23 @@ export function createWorkflow({
                 }, { guard });
                 digest.counts.read += read.results.filter(item => item.ok).length;
                 digest.counts.failed += read.errors || 0;
-                for (const item of read.results)
-                  sessions.push({ ...okSessions[item.index], ok: item.ok, url: redactUrl(item.url || okSessions[item.index]?.url || ''), read: redactRead(item, definition.maxChars) });
+                for (const item of read.results) {
+                  // Artifact keeps the full bounded read; the digest gets only a snippet.
+                  sessions.push({
+                    ...okSessions[item.index], ok: item.ok,
+                    url: redactUrl(item.url || okSessions[item.index]?.url || ''),
+                    read: redactRead(item, step.read?.maxChars ?? 2000)
+                  });
+                  digest.reads.push({
+                    index: item.index,
+                    title: redactUrl(item.title || ''),
+                    url: redactUrl(item.url || ''),
+                    snippet: snippet(item.text, definition.maxChars),
+                    ok: item.ok,
+                    ...(item.code ? { code: item.code } : {})
+                  });
+                }
+                digest.reads = digest.reads.slice(0, maxDetails);
                 const closed = await workspace.closeMany({ owner: ownerId }, { sessions: okSessions.map(item => item.id) });
                 digest.counts.closed += closed.closed || 0;
                 digest.counts.failed += closed.failed || 0;

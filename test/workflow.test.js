@@ -134,6 +134,10 @@ test('normalizeWorkflow rejects illegal types, variables, oversized steps and fi
   assert.throws(() => normalizeWorkflow({ ...base, steps: [{ type: 'open_batch', urls: ['https://fixture.test/1'], batchSize: 11 }] }), /batchSize/);
   assert.throws(() => normalizeWorkflow({ ...base, steps: [{ type: 'open', url: 'javascript:alert(1)' }] }), /HTTP/);
   assert.throws(() => normalizeWorkflow({ ...base, steps: [...Array.from({ length: 6 }, () => ({ type: 'open_batch', urls: ['https://fixture.test/1'], batchSize: 1 }))] }), /detail navigations/);
+  assert.throws(() => normalizeWorkflow({ ...base, steps: [
+    { type: 'open', url: url('/a') }, { type: 'open', url: url('/b') },
+    ...Array.from({ length: 6 }, () => ({ type: 'open_batch', urls: ['https://fixture.test/1'], batchSize: 1 }))
+  ] }), /navigations are allowed/);
 });
 
 test('R1 fixture: one workflow call collects 50 cards, records phases and never opens a detail tab', async context => {
@@ -146,6 +150,9 @@ test('R1 fixture: one workflow call collects 50 cards, records phases and never 
   assert.equal(digest.navigations, 1);
   assert.equal(digest.phases.length, 3);
   assert.ok(digest.phases.every(phase => Number.isFinite(phase.durationMs)));
+  assert.equal(digest.cards.length, 50);
+  assert.equal(digest.reads.length, 0);
+  assert.ok(digest.budget.maxNavigations >= 51);
   assert.ok(digest.phases.find(phase => phase.name === 'cards').count === 50);
   assert.equal(f.bridge.calls.filter(call => call.action === 'read').length, 0);
   assert.equal(f.archive.all().filter(item => item.mode !== 'closed').length, 0);
@@ -167,6 +174,9 @@ test('G fixture: one call extracts 50 links, reads and closes seven batches of n
   assert.equal(digest.navigations, 51);
   assert.equal(digest.peakTabs, 10);
   assert.equal(digest.partial, false);
+  assert.equal(digest.cards.length, 50);
+  assert.equal(digest.reads.length, 50);
+  assert.ok(digest.reads.every(item => item.snippet.length <= 1201));
   assert.equal(f.bridge.calls.filter(call => call.action === 'close').length, 51);
   const artifact = JSON.parse(readFileSync(digest.artifact, 'utf8'));
   assert.equal(artifact.steps.length, 4);
@@ -273,8 +283,8 @@ test('the digest caps read bodies to snippets and the artifact redacts every tok
   const artifact = JSON.parse(readFileSync(digest.artifact, 'utf8'));
   const read = artifact.steps.find(step => step.name === 'reads');
   assert.ok(read);
-  assert.ok(read.result.sessions.some(item => item.read?.text?.length <= 1201));
-  assert.ok(!JSON.stringify(artifact).includes('A'.repeat(5000)));
+  assert.ok(digest.reads.some(item => item.snippet?.length <= 1201));
+  assert.ok(read.result.sessions.some(item => item.read?.text?.length > 1201));
   assert.ok(!JSON.stringify(artifact).includes('tok-'));
   assert.ok(!JSON.stringify(artifact).includes('secret-123'));
   assert.match(JSON.stringify(artifact), /xsec_token=redacted/);
