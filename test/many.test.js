@@ -25,6 +25,21 @@ test('redactUrl hides credential query values and URL userinfo', () => {
   assert.equal(redactUrl(undefined), undefined);
 });
 
+test('many re-exports the shared redactor so there is only one key list', async () => {
+  const shared = await import('../src/redact.js');
+  assert.equal(redactUrl, shared.redactUrl);
+  // The regression that started this work: accesskey used to survive a re-export drift.
+  assert.equal(redactUrl('https://fixture.test/x?accesskey=' + 'tok'),
+    'https://fixture.test/x?accesskey=redacted');
+  assert.equal(redactUrl('https://fixture.test/x?access_key=' + 'tok'),
+    'https://fixture.test/x?access_key=redacted');
+  assert.equal(redactUrl('https://fixture.test/x?code=' + 'tok' + '&state=' + 'tok2' +
+    '&statusCode=200&coupon_code=SAVE10'),
+  'https://fixture.test/x?code=redacted&state=redacted&statusCode=200&coupon_code=SAVE10');
+  assert.equal(redactUrl('https://fixture.test/x#access_token=' + 'tok' + '&next=keep'),
+    'https://fixture.test/x#access_token=redacted&next=keep');
+});
+
 test('sameOriginReferrer keeps only a plain same-origin http(s) URL', () => {
   assert.equal(sameOriginReferrer('https://fixture.test/explore', 'https://fixture.test'),
     'https://fixture.test/explore');

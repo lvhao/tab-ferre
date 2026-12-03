@@ -1,0 +1,401 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+  REDACTED, redactDeep, redactError, redactMaxDepth, redactText, redactUrl, sensitiveKey
+} from '../src/redact.js';
+
+// Seeds are split so this file never contains a literal that looks like a credential to a
+// scanner, and so a failed assertion prints the seed it found instead of a truncated line.
+const tok = suffix => `TOK_${suffix}`;
+
+test('AC-01: redactUrl covers accesskey spelling variants', () => {
+  for (const key of ['accesskey', 'access_key', 'accessKey', 'access%5Fkey', 'ACCESSKEY']) {
+    const out = redactUrl(`https://e.org/x?${key}=${tok('A')}`);
+    assert.match(out, /access[_%]?[kK]ey=redacted/i, `${key} -> ${out}`);
+    assert.ok(!out.includes(tok('A')), `${key} leaked: ${out}`);
+  }
+});
+
+test('AC-02: query, fragment and userinfo are redacted while ordinary fields survive', () => {
+  const input = `https://user:pw@e.org/x?code=${tok('A')}&state=${tok('B')}` +
+    `&csrf=${tok('C')}&statusCode=200&sortKey=name&coupon_code=SAVE10&sessionCount=3` +
+    `#access_token=${tok('D')}&next=keep`;
+  const out = redactUrl(input);
+  assert.ok(!out.includes('user:pw@'), out);
+  assert.ok(!out.includes(tok('A')), out);
+  assert.ok(!out.includes(tok('B')), out);
+  assert.ok(!out.includes(tok('C')), out);
+  assert.ok(!out.includes(tok('D')), out);
+  for (const kept of ['statusCode=200', 'sortKey=name', 'coupon_code=SAVE10',
+    'sessionCount=3', 'next=keep']) assert.ok(out.includes(kept), `${kept} lost: ${out}`);
+});
+
+test('AC-02: repeated parameters are each redacted and their order kept', () => {
+  const out = redactUrl(`https://e.org/x?token=${tok('A')}&q=1&token=${tok('B')}&q=2`);
+  assert.equal(out,
+    `https://e.org/x?token=${REDACTED}&q=1&token=${REDACTED}&q=2`);
+});
+
+test('AC-03: fragment route keeps its path and only query-shaped hashes change', () => {
+  const route = redactUrl(`https://e.org/x#/route?xsec_token=${tok('A')}&keep=1`);
+  assert.equal(route, `https://e.org/x#/route?xsec_token=${REDACTED}&keep=1`);
+  assert.equal(redactUrl('https://e.org/x#section'), 'https://e.org/x#section');
+  assert.equal(redactUrl('https://e.org/x#foo=bar'), 'https://e.org/x#foo=bar');
+  // A path-shaped fragment cannot be told apart from a route; documented as out of scope.
+  assert.equal(redactUrl(`https://e.org/x#/route/access_token=${tok('B')}`),
+    `https://e.org/x#/route/access_token=${tok('B')}`);
+});
+
+test('AC-04: bare Bearer, Authorization and Cookie headers lose their values', () => {
+  const bare = redactText(`request failed with Bearer ${tok('A')}, next=keep`);
+  assert.equal(bare, 'request failed with Bearer redacted, next=keep');
+  const auth = redactText(`Authorization: Bearer ${tok('B')}, next=keep`);
+  assert.equal(auth, 'Authorization: redacted, next=keep');
+  const cookie = redactText(`Cookie: session=${tok('C')}; theme=dark`);
+  assert.equal(cookie, 'Cookie: redacted');
+  assert.equal(redactText(`Proxy-Authorization: Basic ${tok('D')}`),
+    'Proxy-Authorization: redacted');
+  assert.equal(redactText(`Set-Cookie: sid=${tok('E')}; HttpOnly`), 'Set-Cookie: redacted');
+});
+
+test('AC-05: nested JSON is redacted as a whole value, including prose-embedded blocks', () => {
+  const whole = redactText(JSON.stringify({
+    token: { value: tok('A') },
+    nested: { access_token: tok('B') },
+    statusCode: 200,
+    coupon_code: 'SAVE10'
+  }));
+  assert.deepEqual(JSON.parse(whole), {
+    token: REDACTED, nested: { access_token: REDACTED },
+    statusCode: 200, coupon_code: 'SAVE10'
+  });
+  assert.ok(!whole.includes(tok('A')) && !whole.includes(tok('B')), whole);
+
+  const prose = redactText(`prefix {"token":{"value":"${tok('C')}"}} suffix`);
+  assert.equal(prose, 'prefix {"token":"redacted"} suffix');
+
+  // A sensitive key takes its whole object, so non-credential children go with it.
+  assert.equal(redactText('{"token":{"inner":"keep"}}'), '{"token":"redacted"}');
+  // The same block without a sensitive key keeps its structure.
+  assert.equal(redactText('{"keep":{"inner":"keep"}}'), '{"keep":{"inner":"keep"}}');
+  assert.equal(redactText(`{"token":["${tok('D')}"]}`), '{"token":"redacted"}');
+  assert.equal(redactText('{"statusCode":200,"coupon_code":"SAVE10"}'),
+    '{"statusCode":200,"coupon_code":"SAVE10"}');
+});
+
+test('AC-05: a non-JSON block under a sensitive key is still replaced', () => {
+  const out = redactText(`token: {"value": ${tok('A')}, broken} next=keep`);
+  assert.ok(!out.includes(tok('A')), out);
+  assert.match(out, /token: redacted/);
+  assert.match(out, /next=keep/);
+});
+
+test('AC-06: key=value and key:value forms are redacted with their delimiters kept', () => {
+  const out = redactText(`details.token=${tok('A')} my_token=${tok('B')} auth_code=${tok('C')} ` +
+    `token:"${tok('D')}" statusCode=200 sortKey=name`);
+  for (const seed of ['A', 'B', 'C', 'D']) assert.ok(!out.includes(tok(seed)), out);
+  assert.match(out, /details\.token=redacted/);
+  assert.match(out, /my_token=redacted/);
+  assert.match(out, /auth_code=redacted/);
+  assert.match(out, /token:"redacted"/);
+  assert.match(out, /statusCode=200/);
+  assert.match(out, /sortKey=name/);
+  assert.equal(redactText(`token="${tok('E')} ${tok('F')}" next=keep`), 'token="redacted" next=keep');
+  assert.equal(redactText(`token='${tok('G')}' next=keep`), "token='redacted' next=keep");
+  assert.equal(redactText(`sessionId: ${tok('H')}`), 'sessionId: redacted');
+});
+
+test('AC-07: redactDeep looks at keys as well as values and never mutates its input', () => {
+  const input = {
+    token: tok('A'),
+    nested: { access_token: tok('B'), authorization: `Bearer ${tok('C')}` },
+    code: tok('D'),
+    statusCode: 200,
+    coupon_code: 'SAVE10',
+    sortKey: 'name',
+    keep: ['ok', { token: tok('E') }]
+  };
+  const snapshot = JSON.stringify(input);
+  const out = redactDeep(input);
+  assert.deepEqual(out, {
+    token: REDACTED,
+    nested: { access_token: REDACTED, authorization: REDACTED },
+    code: REDACTED,
+    statusCode: 200,
+    coupon_code: 'SAVE10',
+    sortKey: 'name',
+    keep: ['ok', { token: REDACTED }]
+  });
+  assert.equal(JSON.stringify(input), snapshot, 'input was mutated');
+  assert.ok(!JSON.stringify(out).includes(tok('')));
+});
+
+test('AC-07: a sensitive key replaces an object or array wholesale', () => {
+  assert.deepEqual(redactDeep({ token: { value: tok('A') } }), { token: 'redacted' });
+  assert.deepEqual(redactDeep({ token: [tok('B')] }), { token: 'redacted' });
+  assert.deepEqual(redactDeep({ token: null, tokens: undefined }),
+    { token: null, tokens: undefined });
+  assert.deepEqual(redactDeep({ tokenCount: 3, hasSecret: true, cookieCount: 2 }),
+    { tokenCount: 3, hasSecret: true, cookieCount: 2 });
+});
+
+test('AC-08: arrays, depth, cycles and prototype keys are handled without throwing', () => {
+  const array = [`token=${tok('A')}`, { token: tok('B') }, 'ok'];
+  const arrayOut = redactDeep(array);
+  assert.equal(arrayOut.length, 3);
+  assert.deepEqual(arrayOut, ['token=redacted', { token: 'redacted' }, 'ok']);
+
+  let deep = { leaf: 'ok' };
+  for (let level = 0; level <= redactMaxDepth + 1; level += 1) deep = { child: deep };
+  const deepOut = redactDeep(deep);
+  let cursor = deepOut;
+  let levels = 0;
+  while (cursor && typeof cursor === 'object' && 'child' in cursor) {
+    cursor = cursor.child;
+    levels += 1;
+  }
+  assert.equal(levels, redactMaxDepth + 1);
+  assert.equal(cursor, REDACTED);
+
+  const cyclic = { keep: 'ok' };
+  cyclic.self = cyclic;
+  const cyclicOut = redactDeep(cyclic);
+  assert.deepEqual(cyclicOut, { keep: 'ok', self: 'redacted' });
+  assert.doesNotThrow(() => JSON.stringify(cyclicOut));
+
+  const proto = JSON.parse('{"__proto__":{"polluted":true},"constructor":"value","keep":1}');
+  const protoOut = redactDeep(proto);
+  assert.equal({}.polluted, undefined);
+  assert.equal(Object.getPrototypeOf(protoOut), Object.prototype);
+  assert.equal(protoOut.keep, 1);
+  assert.deepEqual(Object.keys(protoOut), ['__proto__', 'constructor', 'keep']);
+  assert.equal(JSON.parse(JSON.stringify(protoOut)).__proto__.polluted, true);
+  assert.doesNotThrow(() => JSON.stringify(protoOut));
+});
+
+test('AC-08: raw href carriers are dropped, not copied', () => {
+  const out = redactDeep({ ok: true, rawHrefs: [tok('A')], _raws: { x: tok('B') } });
+  assert.deepEqual(out, { ok: true });
+});
+
+test('AC-09: redactError keeps protocol fields and redacts message and details', () => {
+  const error = Object.assign(
+    new Error(`failed at https://e.org/x?code=${tok('A')}#access_token=${tok('B')}`),
+    {
+      code: 'ACTION_FAILED',
+      hasSecret: true,
+      details: {
+        token: tok('C'),
+        nested: { access_token: tok('D') },
+        authorization: `Bearer ${tok('E')}`,
+        code: tok('F'),
+        url: `https://e.org/x?code=${tok('G')}#access_token=${tok('H')}`,
+        note: 'ok'
+      }
+    }
+  );
+  const out = redactError(error);
+  assert.equal(out.code, 'ACTION_FAILED');
+  assert.equal(out.hasSecret, true);
+  assert.match(out.error, /code=redacted/);
+  assert.match(out.error, /access_token=redacted/);
+  assert.deepEqual(out.details, {
+    token: REDACTED,
+    nested: { access_token: REDACTED },
+    authorization: REDACTED,
+    code: REDACTED,
+    url: 'https://e.org/x?code=redacted#access_token=redacted',
+    note: 'ok'
+  });
+  assert.ok(!JSON.stringify(out).includes(tok('')));
+});
+
+test('AC-09: redactError preserves the producer hasSecret flag and never invents one', () => {
+  const withFalse = redactError(Object.assign(new Error('x'), { code: 'C', hasSecret: false }));
+  assert.equal(withFalse.hasSecret, false);
+  const without = redactError(Object.assign(new Error('x'), { code: 'C' }));
+  assert.equal('hasSecret' in without, false);
+  const fromString = redactError(`token=${tok('A')}`);
+  assert.equal(fromString.code, 'ACTION_FAILED');
+  assert.equal(fromString.error, 'token=redacted');
+  const fallback = redactError(new Error('x'), 'CUSTOM');
+  assert.equal(fallback.code, 'CUSTOM');
+  assert.equal('details' in redactError(new Error('x')), false);
+  assert.equal(redactError(Object.assign(new Error('x'), { details: null })).details, null);
+  assert.equal(redactError(Object.assign(new Error('x'), { details: `token=${tok('B')}` }))
+    .details, 'token=redacted');
+});
+
+test('AC-15: redaction runs before truncation, so a cut never leaves a token prefix', () => {
+  const padding = 'a'.repeat(440);
+  const message = `${padding}?code=${'S'.repeat(80)} then ${'b'.repeat(80)}`;
+  const out = redactError(new Error(message));
+  assert.equal(out.error.length, 500);
+  assert.ok(!out.error.includes('S'.repeat(4)), 'truncation left a raw token run');
+  assert.match(out.error, /code=redacted/);
+
+  // A token beyond the 2048-character URL limit is redacted before any surface truncates.
+  const longUrl = `https://e.org/x?pad=${'p'.repeat(2100)}&token=${tok('LONG')}`;
+  const redacted = redactUrl(longUrl);
+  assert.ok(!redacted.includes(tok('LONG')), 'token after position 2040 leaked');
+  assert.ok(redacted.length > 2048);
+});
+
+test('AC-16: non-credential fields survive in URL, text, JSON and object form', () => {
+  const kept = {
+    coupon_code: 'SAVE10', statusCode: 200, status_code: 200, country_code: 'CN',
+    sortKey: 'name', sort_key: 'name', sessionCount: 3, session_count: 3, keep: 1,
+    design: 'ok', author: 'alice', monkey: 'business', hasSecret: true, tokenCount: 3,
+    tokenType: 'opaque', tokenExpiry: '2026-12-05T00:00:00Z', secretCount: 0,
+    secretDetected: false, cookieCount: 2, authStatus: 'ok',
+    sessionExpiresAt: '2026-12-05T00:00:00Z'
+  };
+  const query = new URLSearchParams(kept).toString();
+  const url = redactUrl(`https://e.org/x?${query}`);
+  assert.equal(new URL(url).search, `?${query}`);
+
+  const prose = Object.entries(kept).map(([key, value]) => `${key}=${value}`).join(' ');
+  assert.equal(redactText(prose), prose);
+
+  assert.deepEqual(redactDeep(kept), kept);
+  assert.deepEqual(JSON.parse(redactText(JSON.stringify(kept))), kept);
+});
+
+test('AC-16: generic words only match as complete credential keys', () => {
+  for (const key of ['design', 'author', 'signal', 'monkey', 'statusCode', 'sortKey',
+    'sessionCount', 'coupon_code', 'country_code', 'zip_code', 'noteId', 'user_id', 'lang',
+    'page', 'q', 'xsec_source', 'timestamp', 'hasToken', 'authCount'])
+    assert.equal(sensitiveKey(key), false, `${key} must not be sensitive`);
+  for (const key of ['token', 'tokens', 'access_token', 'accessToken', 'xsec_token',
+    'my_token', 'refresh_tokens', 'auth', 'auth_code', 'auth_token', 'authorization',
+    'session', 'sessionid', 'session_id', 'PHPSESSID', 'connect.sid', '_csrf', 'XSRF-TOKEN',
+    'code', 'state', 'secret', 'client_secret', 'password', 'passwd', 'pwd', 'passcode',
+    'api_key', 'apikey', 'x-api-key', 'accesskey', 'access_key', 'private_key', 'ticket',
+    'sig', 'signature', 'jwt', 'cookie', 'nonce', 'otp', 'totp', 'cvv', 'cvc',
+    'verification_code', 'mfa_code', 'security_code', 'oauth_state', 'sso', 'key', 'sid',
+    'token_value', 'token_string', 'token_hash', 'token_secret', 'token_key',
+    'access_token_value', 'tokenValue'])
+    assert.equal(sensitiveKey(key), true, `${key} must be sensitive`);
+});
+
+test('AC-17: page prose is untouched; only credential-shaped text is redacted', () => {
+  // The primitive is opt-in. Direct page bodies and titles are not passed through it; batch
+  // snippets and digest/artifact copies are. Ordinary prose without a key/URL/Bearer stays.
+  const prose = 'The token bucket refills at ten per second. Design notes by the author.';
+  assert.equal(redactText(prose), prose);
+  assert.equal(redactText('a normal sentence with https://e.org/x?q=1'),
+    'a normal sentence with https://e.org/x?q=1');
+  // A batch snippet does carry the key=value shape, so it is redacted before truncation.
+  assert.equal(redactText(`token=${tok('PAGE')}`), 'token=redacted');
+});
+
+test('AC-18 host corpus: the shared key rule agrees across URL, text, JSON and objects', () => {
+  // This is the host half of the extension parity corpus; T4 asserts the extension half.
+  const url = redactUrl(`https://e.org/x?accesskey=${tok('A')}&access_key=${tok('B')}` +
+    `&accessKey=${tok('C')}&code=${tok('D')}&state=${tok('E')}&csrf=${tok('F')}` +
+    '&statusCode=200&coupon_code=SAVE10&sessionCount=3');
+  for (const seed of ['A', 'B', 'C', 'D', 'E', 'F'])
+    assert.ok(!url.includes(tok(seed)), `seed ${seed} leaked: ${url}`);
+  for (const kept of ['statusCode=200', 'coupon_code=SAVE10', 'sessionCount=3'])
+    assert.ok(url.includes(kept), `${kept} lost: ${url}`);
+
+  // The same names agree in the other three shapes the host redacts.
+  const pairs = { accesskey: tok('G'), access_key: tok('H'), accessKey: tok('I'),
+    code: tok('J'), state: tok('K'), csrf: tok('L'), statusCode: 200, coupon_code: 'SAVE10' };
+  const prose = Object.entries(pairs).map(([key, value]) => `${key}=${value}`).join(' ');
+  const proseOut = redactText(prose);
+  for (const seed of ['G', 'H', 'I', 'J', 'K', 'L'])
+    assert.ok(!proseOut.includes(tok(seed)), `prose seed ${seed} leaked: ${proseOut}`);
+  assert.match(proseOut, /statusCode=200/);
+  assert.match(proseOut, /coupon_code=SAVE10/);
+
+  const json = redactText(JSON.stringify(pairs));
+  assert.deepEqual(JSON.parse(json), {
+    accesskey: REDACTED, access_key: REDACTED, accessKey: REDACTED,
+    code: REDACTED, state: REDACTED, csrf: REDACTED,
+    statusCode: 200, coupon_code: 'SAVE10'
+  });
+  assert.deepEqual(redactDeep(pairs), {
+    accesskey: REDACTED, access_key: REDACTED, accessKey: REDACTED,
+    code: REDACTED, state: REDACTED, csrf: REDACTED,
+    statusCode: 200, coupon_code: 'SAVE10'
+  });
+});
+
+test('failure paths: bad input is returned safely and never throws', () => {
+  assert.equal(redactUrl(undefined), undefined);
+  assert.equal(redactUrl(null), null);
+  assert.equal(redactUrl('not a url'), 'not a url');
+  assert.equal(redactUrl('/x?token=abc'), '/x?token=abc');
+  assert.equal(redactUrl('javascript:alert(1)'), 'javascript:alert(1)');
+  assert.equal(redactUrl('data:text/html,x'), 'data:text/html,x');
+  assert.equal(redactUrl('mailto:a@b.test?token=abc'), 'mailto:a@b.test?token=abc');
+  // Path segments are explicitly out of scope (C9).
+  assert.equal(redactUrl(`https://e.org/notes/${tok('PATH')}`),
+    `https://e.org/notes/${tok('PATH')}`);
+
+  assert.equal(redactText(undefined), '');
+  assert.equal(redactText(null), '');
+  assert.equal(redactText(42), '42');
+  assert.equal(redactText('{"broken": '), '{"broken": ');
+  assert.equal(redactText('{not json}'), '{not json}');
+  assert.equal(redactText(''), '');
+
+  assert.equal(redactDeep(undefined), undefined);
+  assert.equal(redactDeep(null), null);
+  assert.equal(redactDeep(7), 7);
+  assert.equal(redactDeep(true), true);
+  assert.deepEqual(redactDeep({}), {});
+  assert.doesNotThrow(() => redactText({ toString() { throw new Error('no'); } }));
+});
+
+test('redaction is idempotent for text, deep values and errors', () => {
+  const once = redactDeep({ token: tok('A'), keep: { token: tok('B') }, statusCode: 200 });
+  assert.deepEqual(redactDeep(once), once);
+  const text = `token=${tok('A')} Bearer ${tok('B')} https://e.org/x?code=${tok('C')}`;
+  assert.equal(redactText(redactText(text)), redactText(text));
+  const error = redactError(Object.assign(new Error(`token=${tok('D')}`), {
+    code: 'C', hasSecret: true, details: { token: tok('E') }
+  }));
+  assert.equal(redactText(error.error), error.error);
+  assert.deepEqual(redactDeep(error.details), error.details);
+  assert.equal(error.code, 'C');
+  assert.equal(error.hasSecret, true);
+});
+
+test('100 KB of text redacts well under the budget', () => {
+  const unit = `lorem ipsum token=${tok('BIG')} dolor sit amet https://e.org/x?code=${tok('URL')} `;
+  const body = unit.repeat(Math.ceil(100 * 1024 / unit.length)).slice(0, 100 * 1024);
+  const started = performance.now();
+  const out = redactText(body);
+  const elapsed = performance.now() - started;
+  assert.ok(!out.includes(tok('BIG')));
+  assert.ok(!out.includes(tok('URL')));
+  // Development target is 50 ms; the bound is looser so a shared CI runner is not flaky.
+  assert.ok(elapsed < 500, `100 KB took ${elapsed.toFixed(1)} ms`);
+});
+
+test('hostile shapes stay linear: long runs and deep nesting do not blow up', () => {
+  // Each of these used to turn the key patterns quadratic (tens of seconds for 100 KB).
+  const shapes = [
+    'x'.repeat(100 * 1024),
+    'a'.repeat(100 * 1024) + '{"token":"SECRET_TAIL"}',
+    '"'.repeat(100 * 1024),
+    '{'.repeat(50 * 1024) + '}'.repeat(50 * 1024),
+    '['.repeat(50 * 1024) + ']'.repeat(50 * 1024),
+    'prefix ' + '{"a":'.repeat(4000) + '1' + '}'.repeat(4000) + ' suffix',
+    'token= ' + '{"a": '.repeat(8000),
+    'token=' + 'A'.repeat(100 * 1024)
+  ];
+  for (const shape of shapes) {
+    const started = performance.now();
+    const out = redactText(shape);
+    const elapsed = performance.now() - started;
+    assert.equal(typeof out, 'string');
+    assert.ok(elapsed < 1000, `${shape.slice(0, 12)}… took ${elapsed.toFixed(1)} ms`);
+  }
+  assert.ok(!redactText(shapes[1]).includes('SECRET_TAIL'));
+  assert.equal(redactText(`token=${'A'.repeat(100 * 1024)}`), `token=${REDACTED}`);
+  // An unclosed block under a sensitive key is replaced through the end (fail closed).
+  assert.equal(redactText('token: {value: SECRET'), `token: ${REDACTED}`);
+});
