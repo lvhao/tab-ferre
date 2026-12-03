@@ -673,7 +673,16 @@ export function createWorkspace({
         for (let offset = 0; offset < size && next < urls.length; offset++) pending.push(next++);
         await Promise.all(pending.map(async index => {
           const url = urls[index], itemStarted = now();
+          let claimed = false;
+          // A claim stays inside batchReserved until the session exists, so a concurrent batch
+          // cannot reuse the slot while the guard or open is in flight.
+          const release = () => {
+            if (!claimed) return;
+            claimed = false;
+            batchReserved -= 1;
+          };
           const skip = reason => {
+            release();
             entries[index] = { index, url: redactUrl(url.href), ok: false, skipped: reason };
           };
           if (halt) return skip('stopped');
@@ -681,12 +690,14 @@ export function createWorkspace({
             exhausted = true;
             return skip('quota');
           }
-          // Re-check the shared budget before every open: a single open elsewhere may have
-          // consumed the room this call was counting on.
+          // Quota is checked before the guard: an item that will not open must not charge a
+          // per-navigation rate limiter.
           if (active().length + batchReserved > manyMaxTabs) {
             exhausted = true;
             return skip('quota');
           }
+          remaining -= 1;
+          claimed = true;
           if (guard) {
             try { await guard({ action: 'open', count: 1 }); }
             catch (error) {
@@ -694,21 +705,26 @@ export function createWorkspace({
             }
           }
           if (halt) return skip('stopped');
-          if (remaining <= 0) {
+          // A single open may have spent the room while the guard was waiting. Re-check the
+          // shared budget without an await and drop this claim instead of opening an 11th tab.
+          if (active().length + batchReserved > manyMaxTabs) {
             exhausted = true;
             return skip('quota');
           }
-          remaining -= 1;
-          batchReserved -= 1;
           try {
             const session = await openTab({
               owner, round, url, name: fresh ? round.name : url.host,
               keepLive, referrer, windowId,
-              onSession: item => { created.push(item); attempts[index] = item; }
+              onSession: item => {
+                created.push(item);
+                attempts[index] = item;
+                release();
+              }
             });
             if (Number.isInteger(session.roundWindowId)) windowId = session.roundWindowId;
             entries[index] = { index, id: session.id, url: redactUrl(url.href), ok: true, elapsedMs: now() - itemStarted };
           } catch (error) {
+            release();
             halt = halt || (error.code === codes.CHALLENGE
               ? { reason: 'challenge', error: error.message, code: error.code }
               : { reason: 'open_failed', error: error.message, code: error.code || codes.ACTION_FAILED });

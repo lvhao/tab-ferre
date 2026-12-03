@@ -352,6 +352,65 @@ test('concurrent open_many calls share one host-wide tab quota', async () => {
   assert.equal(partial.sessions.filter(item => item.skipped === 'quota').length, 8);
 });
 
+test('concurrent open_many charges the guard once per actual open', async () => {
+  const { workspace, archive, now } = fixture();
+  const other = 'b'.repeat(32);
+  const guards = [];
+  const guard = async payload => {
+    guards.push(payload);
+    await new Promise(resolve => setImmediate(resolve));
+  };
+  const urls = prefix => Array.from({ length: 9 },
+    (_, index) => `https://fixture.test/${prefix}/${index}`);
+  const [first, second] = await Promise.all([
+    workspace.openMany(owner, { urls: urls('ga'), newRound: true }, now(), { guard }),
+    workspace.openMany(other, { urls: urls('gb'), newRound: true }, now(), { guard })
+  ]);
+  assert.equal(first.opened + second.opened, 10);
+  assert.equal(guards.length, first.opened + second.opened);
+  assert.ok(guards.every(item => item.action === 'open' && item.count === 1));
+  assert.equal(archive.all().filter(item => item.mode !== 'closed').length, 10);
+});
+
+test('a single open during the guard wait cannot push the host past ten tabs', async () => {
+  const { workspace, archive, now } = fixture();
+  const seeded = 'c'.repeat(32);
+  const single = 'd'.repeat(32);
+  for (let index = 0; index < 9; index++)
+    await workspace.open(seeded, {
+      url: `https://fixture.test/seed/${index}`, name: '预置', new_round: index === 0
+    }, now());
+  assert.equal(archive.all().filter(item => item.mode !== 'closed').length, 9);
+
+  let enterGuard;
+  const guardEntered = new Promise(resolve => { enterGuard = resolve; });
+  let releaseGuard;
+  const guardGate = new Promise(resolve => { releaseGuard = resolve; });
+  const batch = workspace.openMany(owner, {
+    urls: ['https://fixture.test/batch/0']
+  }, now(), {
+    guard: async () => {
+      enterGuard();
+      await guardGate;
+    }
+  });
+  await guardEntered;
+  // The ordinary open lands while the batch is inside its guard wait.
+  const singleTab = await workspace.open(single, {
+    url: 'https://fixture.test/single/0', name: '单开', new_round: true
+  }, now());
+  releaseGuard();
+  const result = await batch;
+  assert.equal(result.ok, false);
+  assert.equal(result.partial, true);
+  assert.equal(result.code, 'QUOTA_EXCEEDED');
+  assert.equal(result.opened, 0);
+  assert.equal(result.sessions[0].skipped, 'quota');
+  const active = archive.all().filter(item => item.mode !== 'closed');
+  assert.equal(active.length, 10);
+  assert.ok(active.some(item => item.id === singleTab.id));
+});
+
 test('open_many returns quota-skipped partial results when the host budget is full', async () => {
   const { workspace, archive, bridge, now } = fixture();
   const other = 'b'.repeat(32);
