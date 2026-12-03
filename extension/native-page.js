@@ -15,6 +15,22 @@ const interactiveRoles = new Set([
   'textbox', 'treeitem'
 ]);
 const frameRoles = new Set(['Iframe', 'iframe', 'IframePresentational']);
+// A single snapshot may attach at most 64 KiB of href/src values; later values are dropped
+// and the snapshot is flagged instead of growing the response without a bound.
+const snapshotLinkBudget = 64 * 1024;
+
+// Absolute HTTP(S) URLs only: credentials are stripped by the page read and rejected here,
+// javascript:/data:/file: links are discarded, and the value stays within the protocol limit.
+function sanitizeUrl(value) {
+  if (typeof value !== 'string' || !value.trim()) return null;
+  try {
+    const url = new URL(value);
+    if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) return null;
+    return url.href.slice(0, 2048);
+  } catch {
+    return null;
+  }
+}
 function normalizeSnapshotArgs(publish, options) {
   if (publish && typeof publish === 'object')
     return { publish: publish.publish !== false && options !== false, options: publish };
@@ -630,6 +646,84 @@ function selectorInfo(selector, kind, attribute, styles, maxLength) {
   throw new Error('Unknown inspection');
 }
 
+// Serialized into the page, so it must stay self-contained. Caller selectors only reach the
+// DOM through querySelector/querySelectorAll; this fixed function is the only code that runs.
+function pageExtract(request) {
+  const collapse = value => String(value ?? '').replace(/\s+/g, ' ').trim();
+  const boundedNumber = (value, fallback, minimum, maximum) => {
+    const parsed = Number(value);
+    return Number.isFinite(parsed) ? Math.min(maximum, Math.max(minimum, Math.floor(parsed))) : fallback;
+  };
+  const selectable = selector => {
+    try { document.querySelectorAll(String(selector)); return true; } catch { return false; }
+  };
+  const sensitive = node => {
+    if (!node || node.nodeType !== 1 || !node.matches('input,textarea')) return false;
+    const type = node.matches('input') ? String(node.getAttribute('type') || '').toLowerCase() : '';
+    const autocomplete = String(node.getAttribute('autocomplete') || '').toLowerCase().split(/\s+/);
+    return type === 'password' || type === 'file' || autocomplete.some(value =>
+      value === 'one-time-code' || value === 'current-password' || value === 'new-password' ||
+      value.startsWith('cc-'));
+  };
+  const absoluteUrl = raw => {
+    try {
+      const url = new URL(String(raw), location.href);
+      if (!['http:', 'https:'].includes(url.protocol)) return null;
+      url.username = '';
+      url.password = '';
+      return url.href.slice(0, 2048);
+    } catch {
+      return null;
+    }
+  };
+  const root = String(request.root || '');
+  if (!selectable(root)) return { invalidSelector: root };
+  const fields = {};
+  for (const [name, field] of Object.entries(request.fields || {}).slice(0, 10)) {
+    if (!/^[A-Za-z_][A-Za-z0-9_-]{0,39}$/.test(name) ||
+        ['index', 'missing', 'valid', '__proto__', 'constructor', 'prototype'].includes(name)) continue;
+    if (!field || typeof field !== 'object' || Array.isArray(field) || !selectable(field.selector))
+      return { invalidSelector: String(field?.selector ?? '') };
+    fields[name] = field;
+  }
+  const names = Object.keys(fields);
+  const limit = boundedNumber(request.limit, 100, 0, 100);
+  const startIndex = boundedNumber(request.startIndex, 0, 0, 1_000_000);
+  const required = Array.isArray(request.required) ? request.required.filter(name => names.includes(name)) : [];
+  const roots = Array.from(document.querySelectorAll(root));
+  const rows = [];
+  for (const [offset, element] of roots.slice(0, limit).entries()) {
+    const row = { index: startIndex + offset }, missing = [];
+    for (const name of names) {
+      const field = fields[name];
+      const maxChars = boundedNumber(field.maxChars, 1000, 1, 10000);
+      let value = null, node = null;
+      try { node = element.matches(field.selector) ? element : element.querySelector(field.selector); } catch {}
+      if (node && !sensitive(node)) {
+        if (field.kind === 'attr') {
+          const attribute = String(field.attribute || '').toLowerCase();
+          if (['href', 'src', 'alt', 'title', 'aria-label'].includes(attribute)) {
+            const raw = node.getAttribute(attribute);
+            if (raw !== null && raw !== '') {
+              value = attribute === 'href' || attribute === 'src'
+                ? absoluteUrl(raw) : collapse(raw).slice(0, maxChars) || null;
+            }
+          }
+        } else {
+          const text = collapse(node.innerText ?? node.textContent);
+          value = text ? text.slice(0, maxChars) : null;
+        }
+      }
+      row[name] = value;
+      if (value === null) missing.push(name);
+    }
+    row.missing = missing;
+    row.valid = required.every(name => row[name] !== null);
+    rows.push(row);
+  }
+  return { rows, matched: roots.length };
+}
+
 export class NativePage {
   #send;
   #verify;
@@ -1164,6 +1258,9 @@ export class NativePage {
     const selected = this.#selectedFrame === this.#topFrame ? this.#frames.get(this.#topFrame) : this.#frames.get(this.#selectedFrame);
     if (!selected) throw new Error('Selected frame is unavailable');
     await appendFrame(selected);
+    const include = new Set((Array.isArray(snapshotOptions.include) ? snapshotOptions.include : [])
+      .filter(value => value === 'href' || value === 'src'));
+    const linksTruncated = include.size ? await this.#snapshotLinks(nodes, refs, include) : false;
     await this.#verify(identity);
     if (shouldPublish) this.#refs = refs;
     return {
@@ -1173,8 +1270,42 @@ export class NativePage {
       frame: this.#selectedFrame,
       selectedFrame: this.#selectedFrame,
       nodes,
-      truncated
+      truncated,
+      ...(linksTruncated && { linksTruncated: true })
     };
+  }
+  // href/src come from attributes already in the DOM: no navigation, request or page script.
+  // Nodes without a live ref (text nodes) and values that fail URL sanitation are skipped.
+  async #attribute(entry, attribute) {
+    try {
+      const result = await this.#callElement(entry, 'inspect', { kind: 'attr', attribute });
+      return typeof result?.value === 'string' ? result.value : null;
+    } catch {
+      return null;
+    }
+  }
+  async #snapshotLinks(nodes, refs, include) {
+    const targets = [];
+    for (const item of nodes) {
+      const attribute = item.role === 'link' && include.has('href') ? 'href'
+        : item.role === 'image' && include.has('src') ? 'src' : undefined;
+      if (!attribute || !item.ref) continue;
+      const entry = refs.get(item.ref);
+      if (entry) targets.push({ item, entry, attribute });
+    }
+    let budget = snapshotLinkBudget, linksTruncated = false;
+    for (let index = 0; index < targets.length && !linksTruncated; index += 8) {
+      const batch = targets.slice(index, index + 8);
+      const values = await Promise.all(batch.map(({ entry, attribute }) => this.#attribute(entry, attribute)));
+      for (const [slot, raw] of values.entries()) {
+        const value = sanitizeUrl(raw);
+        if (!value) continue;
+        if (value.length > budget) { linksTruncated = true; break; }
+        budget -= value.length;
+        batch[slot].item[batch[slot].attribute] = value;
+      }
+    }
+    return linksTruncated;
   }
   async pageInfo(identity, options = {}) {
     await this.#prepare(identity);
@@ -1188,6 +1319,36 @@ export class NativePage {
   }
   async read(identity, options = {}) {
     return this.pageInfo(identity, options);
+  }
+  // Structured extraction runs the same fixed function in each requested frame's isolated
+  // world; callers only supply CSS selectors and a bounded field table.
+  async extract(identity, request = {}) {
+    await this.#prepare(identity);
+    this.#guardChallenge(await this.#callGlobal(pageChallenge, [false]));
+    const frames = request.frames === 'all'
+      ? [...this.#frames.values()]
+      : [this.#frames.get(this.#topFrame)];
+    const started = Date.now(), rows = [];
+    let truncated = false;
+    for (const frame of frames) {
+      if (!frame?.context) continue;
+      // The whole call is bounded to 100 rows, not each frame. A frame beyond the cap is still
+      // queried with limit 0 so truncation is reported only when it actually has matches.
+      const remaining = 100 - rows.length;
+      const result = await this.#callGlobal(pageExtract, [{
+        ...request,
+        limit: Math.min(Number(request.limit) || 100, remaining),
+        startIndex: rows.length
+      }], frame.context);
+      if (result && result.invalidSelector !== undefined)
+        throw new TabError(codes.INVALID_SELECTOR,
+          `Invalid selector: ${String(result.invalidSelector).slice(0, 2048)}`);
+      const extracted = Array.isArray(result?.rows) ? result.rows : [];
+      if ((Number(result?.matched) || 0) > extracted.length) truncated = true;
+      rows.push(...extracted);
+    }
+    await this.#verify(identity);
+    return { ok: true, count: rows.length, truncated, rows, elapsedMs: Date.now() - started };
   }
   async status(identity) {
     await this.#prepare(identity);

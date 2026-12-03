@@ -46,7 +46,8 @@ function snapshotDelta(previous, current, snapshotId) {
   return {
     snapshotId, document: current.document, title: current.title, url: current.url,
     frame: current.frame, selectedFrame: current.selectedFrame,
-    delta: true, added, removed, changed, truncated: Boolean(current.truncated)
+    delta: true, added, removed, changed, truncated: Boolean(current.truncated),
+    ...(current.linksTruncated && { linksTruncated: true })
   };
 }
 

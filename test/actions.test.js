@@ -40,6 +40,46 @@ test('validation rejects missing, unknown, malformed and out-of-range values', (
   assert.throws(() => validateAction('snapshot', { frames:'side' }), /Invalid frames/);
 });
 
+test('extract validates field names, kinds, attributes and required subsets', () => {
+  const fields = {
+    title:{ selector:'a.title', kind:'text' },
+    href:{ selector:'a.title', kind:'attr', attribute:'href' }
+  };
+  assert.deepEqual(validateAction('extract', { root:'section', fields }), { root:'section', fields });
+  assert.deepEqual(validateAction('extract', { root:'section', fields, limit:100, frames:'top', required:['title'] }),
+    { root:'section', fields, limit:100, frames:'top', required:['title'] });
+  assert.throws(() => validateAction('extract', { root:'section', fields, limit:101 }), /Invalid limit/);
+  assert.throws(() => validateAction('extract', { root:'section', fields, limit:0 }), /Invalid limit/);
+  assert.throws(() => validateAction('extract', { root:'section', fields:{}, }), /Invalid fields/);
+  const eleven = Object.fromEntries(Array.from({ length:11 }, (_, index) =>
+    [`f${index}`, { selector:'.v', kind:'text' }]));
+  assert.throws(() => validateAction('extract', { root:'section', fields:eleven }), /Invalid fields/);
+  assert.throws(() => validateAction('extract', { root:'section', fields:{ href:{ selector:'a', kind:'attr' } } }),
+    /requires attribute/);
+  assert.throws(() => validateAction('extract', {
+    root:'section', fields:{ title:{ selector:'a', kind:'text', attribute:'href' } }
+  }), /does not take attribute/);
+  assert.throws(() => validateAction('extract', {
+    root:'section', fields:{ href:{ selector:'a', kind:'attr', attribute:'value' } }
+  }), /Invalid fields/);
+  assert.throws(() => validateAction('extract', { root:'section', fields:{ valid:{ selector:'a', kind:'text' } } }),
+    /Invalid field name/);
+  assert.throws(() => validateAction('extract', { root:'section', fields:{ 'bad name':{ selector:'a', kind:'text' } } }),
+    /Invalid field name/);
+  assert.throws(() => validateAction('extract', { root:'section', fields:{ ['__proto__']:{ selector:'a', kind:'text' } } }),
+    /Invalid field name/);
+  assert.throws(() => validateAction('extract', { root:'section', fields, required:['missing'] }),
+    /not in fields/);
+  assert.throws(() => validateAction('extract', { root:'section', fields, required:['title', 'title'] }), /unique/);
+  assert.throws(() => validateAction('extract', { root:'section', fields, frames:'side' }), /Invalid frames/);
+});
+
+test('snapshot include only accepts href and src', () => {
+  assert.deepEqual(validateAction('snapshot', { include:['href', 'src'] }), { include:['href', 'src'] });
+  assert.throws(() => validateAction('snapshot', { include:['href', 'value'] }), /Invalid include/);
+  assert.throws(() => validateAction('snapshot', { include:[] }), /Invalid include/);
+});
+
 test('action constraints validate cross-field requirements', () => {
   assert.deepEqual(validateAction('get', { kind:'url' }), { kind:'url' });
   assert.deepEqual(validateAction('get', { kind:'text',selector:'main' }), { kind:'text',selector:'main' });

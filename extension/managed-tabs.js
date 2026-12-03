@@ -30,7 +30,7 @@ const groupWarning = (chrome, name) => localized(chrome, 'groupNeedsHuman', `✋
 const groupWarned = title => /^✋\s*(?:需要人工|Needs you)\s*·/.test(String(title || ''));
 export const elementActions = new Set(['click','tap','dblclick','type','hover','focus','check','uncheck','drag','scrollintoview','fill','select']);
 const commandTimeouts = { normal:10_000, heavy:18_000, wait:14_000, input:2_500, handoff:2_000 };
-const heavyCommands = new Set(['open','snapshot','screenshot','pdf']);
+const heavyCommands = new Set(['open','snapshot','screenshot','pdf','extract']);
 const textCommands = new Set(['type','fill','keyboard']);
 const limitFor = (action, timeouts, args) => {
   // Per-key typing spends real time between characters; size the deadline to the text so
@@ -901,6 +901,7 @@ export class ManagedTabs {
     const identity = await this.#identity(entry);
     if (action === 'wait') return this.#wait(entry, identity, args);
     if (action === 'read') return (await this.#page(entry)).read(identity);
+    if (action === 'extract') return (await this.#page(entry)).extract(identity, args);
     if (action === 'get') return (await this.#page(entry)).get(identity, args);
     if (action === 'is') return (await this.#page(entry)).is(identity, args);
     if (action === 'find') return this.#withInput(entry, () => this.#find(entry, identity, args));

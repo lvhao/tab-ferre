@@ -48,7 +48,7 @@ export function cdpFixture(win) {
         node.getAttribute('role') || (/^H[1-6]$/.test(node.tagName) ? 'heading' :
           ({
             MAIN:'main', BUTTON:'button', TEXTAREA:'textbox', SELECT:'combobox', OPTION:'option',
-            A:'link', P:'paragraph', IFRAME:'Iframe'
+            A:'link', P:'paragraph', IFRAME:'Iframe', IMG:'image'
           })[node.tagName] ||
           (node.tagName === 'INPUT' ? ({
             checkbox:'checkbox', radio:'radio', search:'searchbox', range:'slider', number:'spinbutton'

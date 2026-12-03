@@ -172,6 +172,29 @@ test('snapshot deltas report added, removed and changed nodes', async () => {
   assert.ok(Array.isArray(stale.nodes));
 });
 
+test('snapshot deltas keep href on added and changed nodes but not on removed ones', async () => {
+  const { workspace, bridge, now } = fixture();
+  const opened = await workspace.open(owner, { url: 'https://fixture.test/one', name: '轮次', new_round: true }, now());
+  bridge.snapshot([
+    { ref: 'a', role: 'link', name: 'One', href: 'https://fixture.test/1' },
+    { ref: 'b', role: 'link', name: 'Two', href: 'https://fixture.test/2' }
+  ]);
+  const first = await workspace.perform({ owner }, opened.id, 'snapshot', { include: ['href'] });
+  assert.equal(first.nodes[0].href, 'https://fixture.test/1');
+  bridge.snapshot([
+    { ref: 'a', role: 'link', name: 'One', href: 'https://fixture.test/1b' },
+    { ref: 'c', role: 'link', name: 'Three', href: 'https://fixture.test/3' }
+  ]);
+  const delta = await workspace.perform({ owner }, opened.id, 'snapshot', {
+    include: ['href'], since: first.snapshotId
+  });
+  assert.equal(delta.added.find(node => node.ref === 'c').href, 'https://fixture.test/3');
+  assert.equal(delta.changed.find(node => node.ref === 'a').href, 'https://fixture.test/1b');
+  assert.deepEqual(delta.removed.map(node => node.ref), ['b']);
+  assert.equal(delta.removed.some(node => 'href' in node), false);
+  assert.equal(delta.linksTruncated, undefined);
+});
+
 test('inventory reconciliation closes sessions the extension no longer holds', async () => {
   const { workspace, now } = fixture();
   const opened = await workspace.open(owner, { url: 'https://fixture.test/one', name: '轮次', new_round: true }, now());
