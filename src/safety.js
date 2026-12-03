@@ -1,0 +1,249 @@
+import { mkdirSync } from 'node:fs';
+import { join } from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { home } from './config.js';
+import { codes, fail } from './errors.js';
+import { readJson, writeJson } from './files.js';
+import { hostOf, isHighRisk } from '../extension/policy.js';
+
+// Capability-layer safety (plan §3.5 / §6.2). Navigation counts are real page loads:
+// open, a new-tab click, navigate and reload. read/snapshot/get are observation and never
+// consume pacing. `safe` is the default; `fast` exists for the approved G benchmark only and
+// cannot be selected without allowFast. Every limit below is a hard ceiling: profiles and
+// callers may ask for less, never more.
+export const profiles = Object.freeze({
+  safe: Object.freeze({ name: 'safe', detailTabs: 3, totalTabs: 4, navigationsPerMinute: 6 }),
+  balanced: Object.freeze({ name: 'balanced', detailTabs: 6, totalTabs: 7, navigationsPerMinute: 30 }),
+  fast: Object.freeze({ name: 'fast', detailTabs: 9, totalTabs: 10, navigationsPerMinute: 84 })
+});
+export const defaultProfile = 'safe';
+export const hardMaxTabs = 10;
+export const hardMaxNavigationsPerMinute = 120;
+export const cooldownMs = 24 * 60 * 60 * 1000;
+export const stateFileName = 'safety.json';
+
+const iso = milliseconds => milliseconds ? new Date(milliseconds).toISOString() : null;
+const publicProfile = profile => ({
+  detailTabs: profile.detailTabs,
+  totalTabs: profile.totalTabs,
+  navigationsPerMinute: profile.navigationsPerMinute
+});
+
+export function profileOf(name = defaultProfile, { allowFast = false } = {}) {
+  const profile = profiles[name];
+  if (!profile) throw fail(`Unknown safety profile "${name}"`, 400, codes.INVALID_REQUEST);
+  if (name === 'fast' && !allowFast)
+    throw fail('The fast profile requires allowFast:true and explicit human approval', 400, codes.INVALID_REQUEST);
+  return profile;
+}
+
+// Host-wide safety state. The cooldown is persisted in ~/.tab-ferre/safety.json and can only
+// be removed through `safety clear --confirm` (a human decision). Stop-all is in memory: it
+// belongs to the challenged workflow and ends with that round, while the cooldown outlives it.
+export function createSafety({ stateDir = home, now = () => Date.now() } = {}) {
+  const statePath = join(stateDir, stateFileName);
+  const record = readJson(statePath, null);
+  let cooldownUntil = Number.isFinite(record?.cooldownUntil) ? record.cooldownUntil : 0;
+  let lastPersistError = null;
+  const stops = new Map();
+  const selected = new Map();
+  const buckets = new Map();
+  let navigations = [];
+
+  const cooldownActive = () => cooldownUntil > now();
+  const prune = () => {
+    const cutoff = now() - 60_000;
+    if (navigations.length && navigations[0] <= cutoff) navigations = navigations.filter(at => at > cutoff);
+  };
+  const persist = value => {
+    try {
+      mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+      writeJson(statePath, { version: 1, ...value });
+      lastPersistError = null;
+      return true;
+    } catch (error) {
+      lastPersistError = error.message;
+      return false;
+    }
+  };
+  const cooldownFailure = () => fail(
+    `Safety cooldown is active until ${iso(cooldownUntil)} after a challenge; a human must run tab-ferre safety clear --confirm`,
+    429, codes.COOLDOWN
+  );
+  const stoppedFailure = () => fail(
+    'Safety stop-all is active after a challenge; close or hand off tabs, then end the round',
+    409, codes.STOPPED
+  );
+  const humanizeFailure = () => fail(
+    'humanize:false is not allowed on high-risk sites; the humanized input path cannot be disabled',
+    400, codes.INVALID_REQUEST
+  );
+
+  function status(owner = '') {
+    prune();
+    return {
+      ok: true,
+      profile: selected.get(owner) || defaultProfile,
+      profiles: Object.fromEntries(Object.entries(profiles).map(([name, profile]) => [name, publicProfile(profile)])),
+      defaultProfile,
+      hardMaxTabs,
+      hardMaxNavigationsPerMinute,
+      cooldownUntil: iso(cooldownUntil),
+      cooldownActive: cooldownActive(),
+      stopped: owner ? stops.has(owner) : false,
+      navigationsLastMinute: navigations.length,
+      ...(lastPersistError ? { persistError: lastPersistError } : {})
+    };
+  }
+
+  // Pre-flight for a batch/workflow. Callers pass the total tabs they intend to hold; the
+  // tighter of the hard cap and the profile's total-tab budget wins. A stop-all or cooldown
+  // refuses the whole batch instead of opening half of it.
+  function guardBatch({ owner, origin, profile, tabs = 0, humanize, allowFast = false } = {}) {
+    // A profile selected earlier through selectProfile already passed its approval check;
+    // only an explicit profile argument on this call must carry allowFast itself.
+    const chosen = profile === undefined
+      ? profiles[selected.get(owner)] || profiles[defaultProfile]
+      : profileOf(profile, { allowFast });
+    if (cooldownActive()) throw cooldownFailure();
+    if (owner && stops.has(owner)) throw stoppedFailure();
+    if (humanize === false && isHighRisk(origin)) throw humanizeFailure();
+    const limit = Math.min(hardMaxTabs, chosen.totalTabs);
+    if (!Number.isInteger(tabs) || tabs < 0) throw fail('Invalid tab count', 400, codes.INVALID_REQUEST);
+    if (tabs > limit)
+      throw fail(`The ${chosen.name} profile allows at most ${limit} active tabs`, 409, codes.QUOTA_EXCEEDED);
+    return {
+      profile: chosen.name,
+      maxTabs: limit,
+      maxDetailTabs: Math.min(chosen.detailTabs, limit),
+      navigationsPerMinute: chosen.navigationsPerMinute
+    };
+  }
+
+  function assertNotStopped(owner, action) {
+    if (!stops.has(owner) || ['handoff', 'close'].includes(action)) return;
+    throw stoppedFailure();
+  }
+
+  function assertHumanized(origin, humanize) {
+    if (humanize === false && isHighRisk(origin)) throw humanizeFailure();
+  }
+
+  // Reserve one navigation from the owner's token bucket. Burst capacity is the profile's
+  // total tab budget; the bucket refills at navigationsPerMinute. `waitMs` lets a batch wait
+  // for the next token instead of failing; the interactive paths pass 0 and get RATE_LIMITED.
+  // The 120/minute sliding window is host-wide so parallel owners cannot multiply the rate.
+  async function guardNavigation(owner, {
+    origin, tabs = null, profile, humanize, allowFast = false, waitMs = 0
+  } = {}) {
+    const chosen = profile === undefined
+      ? profiles[selected.get(owner)] || profiles[defaultProfile]
+      : profileOf(profile, { allowFast });
+    if (cooldownActive() && isHighRisk(origin)) throw cooldownFailure();
+    if (stops.has(owner)) throw stoppedFailure();
+    assertHumanized(origin, humanize);
+    const limit = profile === undefined ? hardMaxTabs : Math.min(hardMaxTabs, chosen.totalTabs);
+    if (tabs !== null && (!Number.isInteger(tabs) || tabs < 0))
+      throw fail('Invalid tab count', 400, codes.INVALID_REQUEST);
+    if (tabs !== null && tabs > limit)
+      throw fail(`The ${chosen.name} profile allows at most ${limit} active tabs`, 409, codes.QUOTA_EXCEEDED);
+    prune();
+    if (navigations.length >= hardMaxNavigationsPerMinute)
+      throw fail(`Navigation hard limit of ${hardMaxNavigationsPerMinute}/minute exceeded`, 400, codes.INVALID_REQUEST);
+    let bucket = buckets.get(owner);
+    const perMillisecond = chosen.navigationsPerMinute / 60_000;
+    if (!bucket) {
+      bucket = { profile: chosen.name, tokens: chosen.totalTabs, at: now() };
+      buckets.set(owner, bucket);
+    } else {
+      const previous = profiles[bucket.profile] || chosen;
+      const elapsed = Math.max(0, now() - bucket.at);
+      bucket.tokens = Math.min(previous.totalTabs, bucket.tokens + elapsed * previous.navigationsPerMinute / 60_000);
+      bucket.at = now();
+      bucket.profile = chosen.name;
+      bucket.tokens = Math.min(bucket.tokens, chosen.totalTabs);
+    }
+    let waitedMs = 0;
+    if (bucket.tokens < 1) {
+      const wait = Math.ceil((1 - bucket.tokens) / perMillisecond);
+      if (wait > waitMs)
+        throw fail(
+          `Pacing profile ${chosen.name} allows ${chosen.navigationsPerMinute} navigations per minute; retry in ${wait} ms`,
+          429, codes.RATE_LIMITED
+        );
+      bucket.tokens = 0;
+      bucket.at = Math.max(bucket.at, now() + wait);
+      await sleep(wait);
+      waitedMs = wait;
+    } else bucket.tokens -= 1;
+    navigations.push(now());
+    return {
+      profile: chosen.name,
+      waitedMs,
+      navigationsLastMinute: navigations.length,
+      tabs
+    };
+  }
+
+  function selectProfile(owner, { profile = defaultProfile, allowFast = false } = {}) {
+    const chosen = profileOf(profile, { allowFast });
+    selected.set(owner, chosen.name);
+    return publicProfile(chosen);
+  }
+
+  // A CHALLENGE stops the whole workflow: no further automation for this owner, the 24h
+  // cooldown is written for every high-risk host, and the caller closes the other tabs.
+  function challenge({ owner, session, origin, reason = 'challenge' } = {}) {
+    const at = now();
+    stops.set(owner, { at, host: hostOf(origin), session: session || '', reason });
+    cooldownUntil = Math.max(cooldownUntil, at + cooldownMs);
+    const persisted = persist({
+      cooldownUntil, host: hostOf(origin), session: session || '', reason, at: iso(at)
+    });
+    return { stopped: true, cooldownUntil: iso(cooldownUntil), persisted };
+  }
+
+  // The workflow API uses stop/resume for non-challenge stop-all cases; a challenge also
+  // writes the persistent cooldown.
+  function stop(owner, { reason = 'stop-all', origin, session } = {}) {
+    stops.set(owner, { at: now(), host: hostOf(origin), session: session || '', reason });
+    return { stopped: true };
+  }
+
+  function resume(owner) {
+    stops.delete(owner);
+    return { stopped: false };
+  }
+
+  function clear({ confirm } = {}) {
+    if (confirm !== true)
+      throw fail('Clearing the safety cooldown requires --confirm (a human decision)', 400, codes.INVALID_REQUEST);
+    cooldownUntil = 0;
+    stops.clear();
+    // Pacing buckets and the navigation window are deliberately not reset: clearing a
+    // cooldown must not become a way to bypass the rate governor.
+    persist({ cooldownUntil: null, clearedAt: iso(now()) });
+    return status();
+  }
+
+  return {
+    statePath,
+    maxTabs: hardMaxTabs,
+    maxNavigationsPerMinute: hardMaxNavigationsPerMinute,
+    cooldownMs,
+    profileOf,
+    profiles,
+    cooldownActive,
+    status,
+    guardBatch,
+    guardNavigation,
+    assertNotStopped,
+    assertHumanized,
+    selectProfile,
+    challenge,
+    stop,
+    resume,
+    stopped: owner => stops.has(owner),
+    clear
+  };
+}

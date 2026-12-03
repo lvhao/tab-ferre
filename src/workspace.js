@@ -7,6 +7,7 @@ import {
   manyMaxConcurrency, manyMaxTabs, manyMaxTotalChars, mapLimit, openManyProperties, rampWaves,
   readManyProperties, redactUrl, sameOriginReferrer
 } from './many.js';
+import { createSafety } from './safety.js';
 
 const summary = ({ id, origin, name, mode, created, roundId, roundName, roundEnded, closedReason, axAt }) =>
   ({ id, origin, name, mode, created, axAt: axAt || 0,
@@ -86,7 +87,8 @@ function snapshotDelta(previous, current, snapshotId) {
 // maps requests onto this interface; tests can drive it with a fake bridge and session store.
 export function createWorkspace({
   archive, bridge, policy, now = () => Date.now(),
-  sleep = delay => new Promise(resolve => setTimeout(resolve, delay))
+  sleep = delay => new Promise(resolve => setTimeout(resolve, delay)),
+  safety = createSafety({ now })
 }) {
   const busy = new Set(), ending = new Set(), leases = new Map();
   let reaping = false;
@@ -224,11 +226,49 @@ export function createWorkspace({
     }
     return { closed, kept, failed };
   }
+  // A CHALLENGE is a whole-workflow stop, not a single-tab failure: no further automation
+  // for this owner, the challenged tab stays with the human, the workflow round's other
+  // agent tabs close, and a 24h cooldown is persisted. The error keeps its CHALLENGE code and
+  // gains partial/cooldown fields so a later workflow can return them in its digest.
+  async function stopAfterChallenge(session, error) {
+    if (error.safetyHandled) return;
+    error.safetyHandled = true;
+    const info = safety.challenge({ owner: session.owner, session: session.id, origin: session.origin });
+    try {
+      if (session.mode === 'agent' && bridge.ws) {
+        const handed = await Promise.race([
+          bridge.call(session.id, 'handoff').catch(() => null),
+          new Promise(resolve => { const timer = setTimeout(() => resolve(null), 2000); timer.unref?.(); })
+        ]);
+        if (handed?.mode) {
+          session.mode = handed.mode;
+          archive.log(session, 'challenge-handoff', handed.mode);
+        }
+      }
+    } catch {
+      archive.log(session, 'challenge-handoff', 'failed');
+    }
+    let closed = 0;
+    for (const item of archive.all()) {
+      if (item.id === session.id || item.roundId !== session.roundId) continue;
+      if (item.mode !== 'agent' || busy.has(item.id)) continue;
+      if (await closeSession(item, 'challenge-stop')) closed++;
+    }
+    error.partial = true;
+    error.stopped = true;
+    error.cooldownUntil = info.cooldownUntil;
+    error.closedTabs = closed;
+    if (!error.message.includes('safety stop-all'))
+      error.message = `${error.message}; safety stop-all active, cooldown until ${info.cooldownUntil}`;
+  }
   // The first tab of a round and a same-origin child share one creation path: quota, the
   // session record, the bridge call and failure bookkeeping stay in one place.
   async function openTab({ owner, round, url, name, keepLive = false, referrer, windowId, onSession }) {
-    if (active().filter(item => item.owner === owner && item.roundId === round.id).length >= policy.maxTabsPerRound)
-      throw fail(`This round already has ${policy.maxTabsPerRound} active tabs; close one or end the round`, 409, codes.QUOTA_EXCEEDED);
+    // The workflow hard cap (10) also bounds the per-round quota, so raising
+    // TAB_FERRE_MAX_TABS_PER_ROUND cannot lift it.
+    const roundLimit = Math.min(policy.maxTabsPerRound, safety.maxTabs);
+    if (active().filter(item => item.owner === owner && item.roundId === round.id).length >= roundLimit)
+      throw fail(`This round already has ${roundLimit} active tabs; close one or end the round`, 409, codes.QUOTA_EXCEEDED);
     if (active().length >= policy.globalTabs)
       throw fail('Close an existing session first', 409, codes.QUOTA_EXCEEDED);
     const session = {
@@ -258,6 +298,7 @@ export function createWorkspace({
       if (session.mode === 'opening' && error.status >= 400 && error.status < 500) session.mode = 'closed';
       archive.log(session, 'open', 'failed');
       archive.prune();
+      if (error.code === codes.CHALLENGE) await stopAfterChallenge(session, error);
       throw error;
     }
   }
@@ -269,6 +310,12 @@ export function createWorkspace({
 
   const workspace = {
     status,
+    safetyStatus(actor) {
+      return safety.status(actor.owner);
+    },
+    safetyClear(actor, args = {}) {
+      return safety.clear({ confirm: args.confirm });
+    },
     heartbeat(owner) {
       leases.set(owner, now());
       return { leased: true };
@@ -303,7 +350,13 @@ export function createWorkspace({
       }, args);
       const url = webUrl(args.url);
       if (!bridge.ws) throw fail('Extension offline', 503, codes.EXTENSION_OFFLINE);
-      let round = activeRound(owner), fresh = false;
+      const currentRound = activeRound(owner);
+      const replaces = Boolean(args.new_round && currentRound && currentRound.created < started);
+      const tabs = currentRound && !replaces
+        ? active().filter(item => item.owner === owner && item.roundId === currentRound.id).length + 1
+        : 1;
+      await safety.guardNavigation(owner, { origin: url.href, tabs });
+      let round = currentRound, fresh = false;
       // A concurrent sibling that started before this round existed joins it; a later request
       // that explicitly starts a new round supersedes it.
       if (args.new_round && round && round.created < started) {
@@ -322,7 +375,10 @@ export function createWorkspace({
     async endRound(owner, args = {}) {
       validate({}, args);
       const rounds = liveRounds(owner);
-      if (!rounds.length) return { closed: 0, kept: 0, failed: 0 };
+      if (!rounds.length) {
+        safety.resume(owner);
+        return { closed: 0, kept: 0, failed: 0 };
+      }
       if (!bridge.ws) throw fail('Extension offline', 503, codes.EXTENSION_OFFLINE);
       const totals = { closed: 0, kept: 0, failed: 0 };
       for (const round of rounds) {
@@ -331,11 +387,15 @@ export function createWorkspace({
         totals.kept += result.kept;
         totals.failed += result.failed;
       }
+      // Ending the workflow lifts its stop-all; the persisted cooldown still gates high-risk
+      // hosts. A failed cleanup keeps the stop in place.
+      if (!totals.failed) safety.resume(owner);
       return totals;
     },
     async release(owner) {
       leases.delete(owner);
       const result = await endOwned(owner, 'released');
+      safety.resume(owner);
       return { closed: result.closed, failed: result.failed };
     },
     async perform(actor, id, action, args) {
@@ -358,6 +418,10 @@ export function createWorkspace({
       }
       if (action === 'navigate' && webUrl(args.url).origin !== session.origin)
         throw fail('Navigation outside the session origin', 400, codes.ORIGIN_MISMATCH);
+      // A challenge stop blocks automation for this owner; close/handoff stay available so
+      // the agent can clean up. Humanization cannot be switched off on high-risk sites.
+      safety.assertNotStopped(session.owner, action);
+      safety.assertHumanized(session.origin, args.humanize);
       if (session.mode === 'closed')
         throw fail('Session is closed; open a new tab', 404, codes.NO_SUCH_TAB);
       if (session.mode === 'opening')
@@ -372,6 +436,14 @@ export function createWorkspace({
       const exclusive = action !== 'handoff';
       if (exclusive) busy.add(id);
       try {
+        // open, navigate, reload and a new-tab click are the navigation paths: they consume
+        // pacing. back/forward stay out of the count (they only replay history).
+        if (action === 'navigate' || action === 'reload' || (action === 'click' && args.new_tab)) {
+          const tabs = action === 'click' && args.new_tab
+            ? active().filter(item => item.roundId === session.roundId && item.mode !== 'closed').length + 1
+            : null;
+          await safety.guardNavigation(session.owner, { origin: session.origin, tabs });
+        }
         let result = await bridge.call(id, action, args);
         if (action === 'click' && args.new_tab) {
           const target = webUrl(result.newTabUrl);
@@ -415,6 +487,7 @@ export function createWorkspace({
         return result;
       } catch (error) {
         archive.log(session, action, 'failed');
+        if (error.code === codes.CHALLENGE) await stopAfterChallenge(session, error);
         throw error;
       } finally {
         if (exclusive) busy.delete(id);

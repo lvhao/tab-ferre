@@ -44,6 +44,10 @@ const allTools = [
   tool('round_end', 'Finish the current round: close every agent-controlled tab opened for this user request and remove its Chrome tab group. Call this once when the user\'s request is fully handled, before your final response. Tabs the user has taken over are ungrouped and left open. Safe to call again.', {}),
   tool('list', 'List only the tabs and rounds owned by this MCP connection.', {}),
   tool('inspect', 'Read session state, action history and the last snapshot. Pass sections to omit heavy fields.', { session, sections: inspectSections }),
+  tool('safety', 'Read TabFerre\'s navigation safety state: pacing profile and limits, the 24-hour challenge cooldown, stop-all and the last-minute navigation count. action=clear removes a cooldown and requires confirm=true; only use it after the human explicitly confirms, never automatically after a challenge.', {
+    action: { type: 'string', enum: ['status', 'clear'], optional: true },
+    confirm: { type: 'boolean', optional: true }
+  }),
   runTool,
   tool('read_many', 'Read up to 10 sessions in one call, in parallel and in input order. Each result is capped at maxChars (default 2000) and the batch at 100000 characters; challenge pages stop the batch immediately. One failing, loading or human-controlled tab does not stop the others.', readManyProperties),
   tool('close_many', 'Close up to 10 sessions in one call, in parallel. Human-controlled tabs are skipped by default; tabs that are already closed are reported as skipped. Returns closed/skipped/failed counts and one result per input session.', closeManyProperties),
