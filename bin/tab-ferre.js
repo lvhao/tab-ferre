@@ -45,6 +45,10 @@ A lightweight MCP plugin that ferries agent commands to concurrent browser tabs.
   tab-ferre set SESSION viewport|device|geo|offline|media|headers|credentials ARGS...
   tab-ferre handoff SESSION | close [SESSION] | round-end
   tab-ferre run SESSION FILE|- [--snapshot]
+  tab-ferre read-many SESSION... [--concurrency N] [--max-chars N] [--no-text] [--fail-fast]
+  tab-ferre close-many SESSION... [--concurrency N] [--no-keep-human]
+  tab-ferre open-many URL... [--name NAME] [--new-round] [--referrer URL] [--keep-live]
+                  [--concurrency N] [--ramp 3,6,9] [--batch-pause-ms N] [--keep-opened]
   tab-ferre skill list | skill run NAME@VERSION SESSION
   tab-ferre mcp
 
@@ -185,6 +189,45 @@ async function main() {
     let steps;
     try { steps = JSON.parse(text); } catch { throw new Error('Steps must be a JSON array'); }
     return runSteps(call, session, steps, { snapshot: Boolean(values.snapshot) });
+  }
+  if (command === 'read-many') {
+    const { positional, values } = options(args, ['no-text', 'fail-fast']);
+    if (!positional.length) throw new Error('Expected SESSION...');
+    return call('read_many', null, {
+      sessions: positional,
+      ...(values.concurrency !== undefined ? { concurrency: integer(values.concurrency, 'concurrency') } : {}),
+      ...(values['max-chars'] !== undefined ? { maxChars: integer(values['max-chars'], 'maxChars') } : {}),
+      ...(values['no-text'] ? { includeText: false } : {}),
+      ...(values['fail-fast'] ? { failFast: true } : {})
+    });
+  }
+  if (command === 'close-many') {
+    const { positional, values } = options(args, ['no-keep-human']);
+    if (!positional.length) throw new Error('Expected SESSION...');
+    return call('close_many', null, {
+      sessions: positional,
+      ...(values.concurrency !== undefined ? { concurrency: integer(values.concurrency, 'concurrency') } : {}),
+      ...(values['no-keep-human'] ? { keepHuman: false } : {})
+    });
+  }
+  if (command === 'open-many') {
+    const { positional, values } = options(args, ['new-round', 'keep-live', 'keep-opened']);
+    if (!positional.length) throw new Error('Expected URL...');
+    const ramp = values.ramp === undefined
+      ? undefined
+      : values.ramp.split(',').filter(Boolean).map(item => integer(item, 'ramp'));
+    return call('open_many', null, {
+      urls: positional,
+      ...(values.name !== undefined ? { name: values.name } : {}),
+      ...(values['new-round'] ? { newRound: true } : {}),
+      ...(values.referrer !== undefined ? { referrer: values.referrer } : {}),
+      ...(values['keep-live'] ? { keepLive: true } : {}),
+      ...(values.concurrency !== undefined ? { concurrency: integer(values.concurrency, 'concurrency') } : {}),
+      ...(ramp && ramp.length ? { ramp } : {}),
+      ...(values['batch-pause-ms'] !== undefined
+        ? { batchPauseMs: integer(values['batch-pause-ms'], 'batchPauseMs') } : {}),
+      ...(values['keep-opened'] ? { cleanup: 'keep_opened' } : {})
+    });
   }
   if (command === 'close' && args.length === 0) return call('release');
   if (command === 'round-end') return call('round_end');

@@ -1,6 +1,12 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { isHighRisk } from '../extension/policy.js';
 import { inputs, newRoundSpec, validate, validateAction, webUrl } from './actions.js';
 import { codes, fail } from './errors.js';
+import {
+  closeManyProperties, manyDefaultChars, manyDefaultPauseMs, manyLoadingRetries, manyLoadingRetryMs,
+  manyMaxConcurrency, manyMaxTabs, manyMaxTotalChars, mapLimit, openManyProperties, rampWaves,
+  readManyProperties, redactUrl, sameOriginReferrer
+} from './many.js';
 
 const summary = ({ id, origin, name, mode, created, roundId, roundName, roundEnded, closedReason, axAt }) =>
   ({ id, origin, name, mode, created, axAt: axAt || 0,
@@ -78,9 +84,16 @@ function snapshotDelta(previous, current, snapshotId) {
 
 // Owns rounds, sessions, leases, quotas and control transitions. The socket/native layer only
 // maps requests onto this interface; tests can drive it with a fake bridge and session store.
-export function createWorkspace({ archive, bridge, policy, now = () => Date.now() }) {
+export function createWorkspace({
+  archive, bridge, policy, now = () => Date.now(),
+  sleep = delay => new Promise(resolve => setTimeout(resolve, delay))
+}) {
   const busy = new Set(), ending = new Set(), leases = new Map();
   let reaping = false;
+  // Host-wide open_many budget. Active tabs of every owner count toward it, and
+  // `batchReserved` holds slots a batch has claimed but not yet backed with a session, so
+  // concurrent batches cannot both spend the same free slot.
+  let batchReserved = 0;
 
   const sessions = () => archive.all();
   const active = () => sessions().filter(item => item.mode !== 'closed');
@@ -213,7 +226,7 @@ export function createWorkspace({ archive, bridge, policy, now = () => Date.now(
   }
   // The first tab of a round and a same-origin child share one creation path: quota, the
   // session record, the bridge call and failure bookkeeping stay in one place.
-  async function openTab({ owner, round, url, name, keepLive = false, referrer, windowId }) {
+  async function openTab({ owner, round, url, name, keepLive = false, referrer, windowId, onSession }) {
     if (active().filter(item => item.owner === owner && item.roundId === round.id).length >= policy.maxTabsPerRound)
       throw fail(`This round already has ${policy.maxTabsPerRound} active tabs; close one or end the round`, 409, codes.QUOTA_EXCEEDED);
     if (active().length >= policy.globalTabs)
@@ -226,6 +239,8 @@ export function createWorkspace({ archive, bridge, policy, now = () => Date.now(
       logs: [], ax: null, keepLive: Boolean(keepLive), settings: {}
     };
     archive.save(session);
+    // Batch callers use this to keep the record even when the bridge call never returns.
+    onSession?.(session);
     try {
       const opened = await bridge.call(session.id, 'open', {
         url: url.href, group: roundKey(owner, round.id), title: round.name,
@@ -252,7 +267,7 @@ export function createWorkspace({ archive, bridge, policy, now = () => Date.now(
     return session;
   }
 
-  return {
+  const workspace = {
     status,
     heartbeat(owner) {
       leases.set(owner, now());
@@ -464,4 +479,306 @@ export function createWorkspace({ archive, bridge, policy, now = () => Date.now(
       }
     }
   };
+
+  // Multi-session batch primitives (read_many / close_many / open_many). They schedule the
+  // ordinary single-session path in parallel, so per-session queues, control transitions and
+  // archive logging stay identical to one-by-one calls. `options` is the internal seam for
+  // workflow/safety callers: caps can only be lowered, and guard({ action, count }) may throw
+  // (for example CHALLENGE) to stop scheduling new work. open_many calls guard immediately
+  // before every open with count 1, so a rate limiter charges each navigation exactly once;
+  // read_many calls it before every read with count 0. Closing is never guarded: cleanup has
+  // to run.
+  const batchConcurrency = (requested, length, options) => Math.max(1, Math.min(
+    manyMaxConcurrency,
+    Number.isInteger(options.maxConcurrency) ? options.maxConcurrency : manyMaxConcurrency,
+    requested ?? Math.min(9, length)
+  ));
+
+  const readWithLoadingRetry = async (actor, id) => {
+    for (let attempt = 0; ; attempt++) {
+      try { return await workspace.perform(actor, id, 'read', {}); }
+      catch (error) {
+        if (error.code !== codes.DOCUMENT_LOADING || attempt >= manyLoadingRetries) throw error;
+        await sleep(manyLoadingRetryMs);
+      }
+    }
+  };
+
+  workspace.readMany = async (actor, args, options = {}) => {
+    validate(readManyProperties, args);
+    const ids = args.sessions;
+    const concurrency = batchConcurrency(args.concurrency, ids.length, options);
+    const maxChars = args.maxChars ?? manyDefaultChars;
+    const includeText = args.includeText !== false;
+    const guard = typeof options.guard === 'function' ? options.guard : null;
+    const startedAt = now();
+    let halt = null, challenge = false;
+    const results = await mapLimit(ids, concurrency, async (id, index) => {
+      const item = { index, session: id, ok: false, elapsedMs: 0 };
+      if (halt) return { ...item, skipped: 'stopped' };
+      if (guard) {
+        try { await guard({ action: 'read', count: 0 }); }
+        catch (error) {
+          halt = halt || { reason: 'guard', error: error.message, code: error.code || codes.ACTION_FAILED };
+        }
+      }
+      if (halt) return { ...item, skipped: 'stopped' };
+      const itemStarted = now();
+      try {
+        const session = sessionFor(actor, id);
+        // A batch never reads from a page the user holds.
+        if (session.mode === 'human') return { ...item, skipped: 'human', elapsedMs: now() - itemStarted };
+        const read = await readWithLoadingRetry(actor, id);
+        const text = typeof read?.text === 'string' ? read.text : '';
+        return {
+          ...item, ok: true,
+          title: read?.title ?? '', url: redactUrl(read?.url ?? ''),
+          ...(includeText ? { text: text.length > maxChars ? text.slice(0, maxChars) : text } : {}),
+          ...(read?.readyState ? { readyState: read.readyState } : {}),
+          truncated: Boolean(read?.truncated) || (includeText && text.length > maxChars),
+          elapsedMs: now() - itemStarted
+        };
+      } catch (error) {
+        if (error.code === codes.CHALLENGE) {
+          challenge = true;
+          halt = halt || { reason: 'challenge', error: error.message, code: error.code };
+        } else if (error.code === codes.HUMAN_CONTROL) {
+          return { ...item, skipped: 'human', elapsedMs: now() - itemStarted };
+        } else if (args.failFast) {
+          halt = halt || { reason: 'fail_fast', error: error.message, code: error.code || codes.ACTION_FAILED };
+        }
+        return { ...item, error: error.message, code: error.code || codes.ACTION_FAILED, elapsedMs: now() - itemStarted };
+      }
+    });
+    // Cap the payload in input order: ten full reads would otherwise flood the model context.
+    let truncated = false;
+    if (includeText) {
+      let budget = manyMaxTotalChars;
+      for (const item of results) {
+        if (!item.ok || typeof item.text !== 'string') continue;
+        if (item.text.length > budget) {
+          item.text = item.text.slice(0, Math.max(0, budget));
+          item.truncated = true;
+          truncated = true;
+        }
+        budget -= item.text.length;
+      }
+    }
+    return {
+      ok: !halt, count: ids.length, concurrency, elapsedMs: now() - startedAt,
+      errors: results.filter(item => !item.ok && !item.skipped).length,
+      skipped: results.filter(item => item.skipped).length,
+      ...(truncated ? { truncated: true } : {}),
+      ...(challenge ? { challenge: true } : {}),
+      ...(halt ? { stopped: true } : {}),
+      ...(halt?.reason === 'guard' ? { error: halt.error, code: halt.code } : {}),
+      results
+    };
+  };
+
+  workspace.closeMany = async (actor, args, options = {}) => {
+    validate(closeManyProperties, args);
+    const ids = args.sessions;
+    const concurrency = batchConcurrency(args.concurrency, ids.length, options);
+    const keepHuman = args.keepHuman !== false;
+    const startedAt = now();
+    const results = await mapLimit(ids, concurrency, async (id, index) => {
+      const itemStarted = now();
+      const item = { index, session: id, ok: false, elapsedMs: 0 };
+      let session;
+      try { session = sessionFor(actor, id); }
+      catch (error) {
+        return { ...item, error: error.message, code: error.code || codes.UNKNOWN_SESSION, elapsedMs: now() - itemStarted };
+      }
+      if (session.mode === 'closed') return { ...item, ok: true, skipped: 'closed', elapsedMs: now() - itemStarted };
+      if (session.mode === 'human' && keepHuman)
+        return { ...item, skipped: 'human', elapsedMs: now() - itemStarted };
+      try {
+        if (session.mode === 'opening') {
+          if (!(await closeSession(session, 'closed')))
+            throw fail('Session is busy; retry after observing it', 409, codes.TAB_BUSY);
+        } else {
+          await workspace.perform(actor, id, 'close', {});
+        }
+        return { ...item, ok: true, closed: true, elapsedMs: now() - itemStarted };
+      } catch (error) {
+        return { ...item, error: error.message, code: error.code || codes.ACTION_FAILED, elapsedMs: now() - itemStarted };
+      }
+    });
+    const failed = results.filter(item => !item.ok && !item.skipped).length;
+    return {
+      ok: failed === 0, count: ids.length,
+      closed: results.filter(item => item.closed).length,
+      skipped: results.filter(item => item.skipped).length,
+      failed, concurrency, elapsedMs: now() - startedAt, results
+    };
+  };
+
+  workspace.openMany = async (owner, args, started, options = {}) => {
+    validate(openManyProperties, args);
+    const urls = args.urls.map(webUrl);
+    const origin = urls[0].origin;
+    if (urls.some(url => url.origin !== origin))
+      throw fail('open_many requires every URL to share one origin', 400, codes.INVALID_REQUEST);
+    const referrer = sameOriginReferrer(args.referrer, origin);
+    // Bulk-opening deep links looks more like a script than clicking from a feed; high-risk
+    // sites get no direct-open escape hatch.
+    if (!referrer && isHighRisk(origin))
+      throw fail('This site requires a same-origin referrer for open_many', 400, codes.INVALID_REQUEST);
+    if (!bridge.ws) throw fail('Extension offline', 503, codes.EXTENSION_OFFLINE);
+    const concurrency = batchConcurrency(args.concurrency, urls.length, options);
+    const maxTabs = Math.max(1, Math.min(
+      manyMaxTabs, Number.isInteger(options.maxTabs) ? options.maxTabs : manyMaxTabs
+    ));
+    if (urls.length > maxTabs)
+      throw fail(`This batch can open at most ${maxTabs} tabs`, 409, codes.QUOTA_EXCEEDED);
+    let round = activeRound(owner), fresh = false;
+    if (args.newRound && round && round.created < started) {
+      const ended = await closeRound(round.id, 'superseded');
+      if (ended.failed) throw fail('Close the previous round before opening a new one', 409, codes.ROUND_BUSY);
+      round = null;
+    }
+    if (!round) {
+      round = { id: randomUUID(), owner, name: roundText(args.name) || urls[0].host, created: now(), windowId: undefined };
+      fresh = true;
+    }
+    // Round quota is all-or-nothing: a batch must not fill a round only to fail later.
+    const roundCap = Math.min(policy.maxTabsPerRound, maxTabs);
+    const inRound = active().filter(item => item.owner === owner && item.roundId === round.id).length;
+    if (inRound + urls.length > roundCap)
+      throw fail(`This round can hold ${roundCap} active tabs; close one or split the batch`, 409, codes.QUOTA_EXCEEDED);
+    if (active().length + urls.length > policy.globalTabs)
+      throw fail('Close an existing session first', 409, codes.QUOTA_EXCEEDED);
+    // The host-wide batch budget is shared by every concurrent open_many call: active tabs of
+    // all owners count, and so do slots other batches have claimed. Reading the counters and
+    // adding our reservation happen without an await in between, so two calls cannot both
+    // claim the same free slot. Whatever does not fit is returned as a partial result.
+    const capacity = Math.max(0, Math.min(maxTabs, manyMaxTabs - active().length - batchReserved));
+    const allowance = Math.min(urls.length, capacity);
+    batchReserved += allowance;
+    let remaining = allowance, exhausted = allowance < urls.length;
+    const guard = typeof options.guard === 'function' ? options.guard : null;
+    const cleanup = args.cleanup || 'close_opened';
+    const pauseMs = args.batchPauseMs ?? manyDefaultPauseMs;
+    const keepLive = Boolean(args.keepLive);
+    const startedAt = now();
+    let windowId = round.windowId, next = 0, halt = null;
+    const created = [], attempts = new Array(urls.length), entries = new Array(urls.length);
+    try {
+      for (const [wave, size] of rampWaves(args.ramp, concurrency, urls.length).entries()) {
+        if (halt || remaining <= 0) break;
+        if (wave > 0 && pauseMs > 0) await sleep(pauseMs);
+        if (halt || remaining <= 0) break;
+        const pending = [];
+        for (let offset = 0; offset < size && next < urls.length; offset++) pending.push(next++);
+        await Promise.all(pending.map(async index => {
+          const url = urls[index], itemStarted = now();
+          let claimed = false;
+          // A claim stays inside batchReserved until the session exists, so a concurrent batch
+          // cannot reuse the slot while the guard or open is in flight.
+          const release = () => {
+            if (!claimed) return;
+            claimed = false;
+            batchReserved -= 1;
+          };
+          const skip = reason => {
+            release();
+            entries[index] = { index, url: redactUrl(url.href), ok: false, skipped: reason };
+          };
+          if (halt) return skip('stopped');
+          if (remaining <= 0) {
+            exhausted = true;
+            return skip('quota');
+          }
+          // Quota is checked before the guard: an item that will not open must not charge a
+          // per-navigation rate limiter.
+          if (active().length + batchReserved > manyMaxTabs) {
+            exhausted = true;
+            return skip('quota');
+          }
+          remaining -= 1;
+          claimed = true;
+          if (guard) {
+            try { await guard({ action: 'open', count: 1 }); }
+            catch (error) {
+              halt = halt || { reason: 'guard', error: error.message, code: error.code || codes.ACTION_FAILED };
+            }
+          }
+          if (halt) return skip('stopped');
+          // A single open may have spent the room while the guard was waiting. Re-check the
+          // shared budget without an await and drop this claim instead of opening an 11th tab.
+          if (active().length + batchReserved > manyMaxTabs) {
+            exhausted = true;
+            return skip('quota');
+          }
+          try {
+            const session = await openTab({
+              owner, round, url, name: fresh ? round.name : url.host,
+              keepLive, referrer, windowId,
+              onSession: item => {
+                created.push(item);
+                attempts[index] = item;
+                release();
+              }
+            });
+            if (Number.isInteger(session.roundWindowId)) windowId = session.roundWindowId;
+            entries[index] = { index, id: session.id, url: redactUrl(url.href), ok: true, elapsedMs: now() - itemStarted };
+          } catch (error) {
+            release();
+            halt = halt || (error.code === codes.CHALLENGE
+              ? { reason: 'challenge', error: error.message, code: error.code }
+              : { reason: 'open_failed', error: error.message, code: error.code || codes.ACTION_FAILED });
+            entries[index] = {
+              index, url: redactUrl(url.href), ok: false,
+              ...(attempts[index] ? { id: attempts[index].id } : {}),
+              error: error.message, code: error.code || codes.ACTION_FAILED, elapsedMs: now() - itemStarted
+            };
+          }
+        }));
+      }
+    } catch (error) {
+      halt = halt || { reason: 'guard', error: error.message, code: error.code || codes.ACTION_FAILED };
+    } finally {
+      // Give back the slots this call reserved but never handed to an open.
+      if (remaining > 0) {
+        batchReserved -= remaining;
+        remaining = 0;
+      }
+    }
+    for (let index = 0; index < urls.length; index++)
+      if (!entries[index])
+        entries[index] = {
+          index, url: redactUrl(urls[index].href), ok: false,
+          skipped: halt || !exhausted ? 'stopped' : 'quota'
+        };
+    let cleanupResult = { policy: cleanup, closed: 0, failed: 0 };
+    if (halt && cleanup === 'close_opened') {
+      const outcomes = await mapLimit(created, manyMaxConcurrency, async session => {
+        if (session.mode === 'closed') return { ok: true, skipped: true };
+        return { ok: await closeSession(session, 'batch-cleanup') };
+      });
+      cleanupResult = {
+        policy: cleanup,
+        closed: outcomes.filter(item => item.ok && !item.skipped).length,
+        failed: outcomes.filter(item => !item.ok).length
+      };
+    }
+    const quotaStopped = exhausted && !halt;
+    return {
+      ok: !halt && !quotaStopped, count: urls.length,
+      opened: entries.filter(item => item.ok).length,
+      failed: entries.filter(item => !item.ok && !item.skipped).length,
+      skipped: entries.filter(item => item.skipped).length,
+      concurrency, elapsedMs: now() - startedAt, roundId: round.id, round: round.name,
+      ...(halt ? { stopped: true, error: halt.error, code: halt.code } : {}),
+      ...(quotaStopped ? {
+        stopped: true, partial: true, code: codes.QUOTA_EXCEEDED,
+        error: `Host batch quota reached: at most ${manyMaxTabs} active tabs`
+      } : {}),
+      ...(halt?.reason === 'challenge' ? { challenge: true } : {}),
+      cleanup: cleanupResult, sessions: entries
+    };
+  };
+
+  return workspace;
 }

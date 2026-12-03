@@ -6,6 +6,7 @@ import { onDemand } from './service.js';
 import { descriptions, inputs, newRoundSpec, roundNameSpec, schema, validateAction, validateSchema } from './actions.js';
 import { listSkills, runSkill } from './skills.js';
 import { maxSteps, runSteps } from './batch.js';
+import { closeManyProperties, openManyProperties, readManyProperties } from './many.js';
 import { packageVersion, secret } from './config.js';
 import { lifecyclePolicy } from './lifecycle.js';
 
@@ -44,6 +45,9 @@ const allTools = [
   tool('list', 'List only the tabs and rounds owned by this MCP connection.', {}),
   tool('inspect', 'Read session state, action history and the last snapshot. Pass sections to omit heavy fields.', { session, sections: inspectSections }),
   runTool,
+  tool('read_many', 'Read up to 10 sessions in one call, in parallel and in input order. Each result is capped at maxChars (default 2000) and the batch at 100000 characters; challenge pages stop the batch immediately. One failing, loading or human-controlled tab does not stop the others.', readManyProperties),
+  tool('close_many', 'Close up to 10 sessions in one call, in parallel. Human-controlled tabs are skipped by default; tabs that are already closed are reported as skipped. Returns closed/skipped/failed counts and one result per input session.', closeManyProperties),
+  tool('open_many', 'Open up to 10 same-origin tabs in one call with optional referrer and keep-live. Optional ramp batch sizes and batchPauseMs stagger the first waves. Round and browser quotas are checked before any tab opens; the host-wide batch budget (10 active tabs, shared with concurrent calls) is reserved before each open, and URLs that do not fit are returned as skipped=quota with partial=true instead of over-opening. On any open failure the call stops and closes the tabs it opened (cleanup=close_opened). High-risk sites require a same-origin referrer.', openManyProperties),
   ...actionTools,
   tool('skills', 'List installed, versioned YAML skills.', {}),
   tool('run_skill', 'Run one installed name@version skill in your session.', {
@@ -55,6 +59,8 @@ const allTools = [
 const coreNames = new Set(['open','round_end','list','inspect','run','snapshot','read','get','is','wait','find','click','dblclick','fill','type','press','hover','focus','check','uncheck','select','scroll','scrollintoview','navigate','back','forward','reload','screenshot','handoff','close','skills','run_skill']
   .map(name => `tab_ferre_${name}`));
 coreNames.add('tab_ferre_extract');
+// Multi-tab work stays one tool call, so the batch primitives belong to the core surface.
+for (const name of ['read_many', 'close_many', 'open_many']) coreNames.add(`tab_ferre_${name}`);
 export function toolList(profile = 'full') {
   return profile === 'core' ? allTools.filter(item => coreNames.has(item.name)) : allTools;
 }
