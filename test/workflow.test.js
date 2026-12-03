@@ -1000,7 +1000,9 @@ test('P2: open_batch counts tabs closed by its own failure cleanup', async conte
     cleanup: digest.phases.find(item => item.type === 'open_batch')
   }));
   assert.equal(digest.counts.failed, 1);
-  assert.equal(digest.peakTabs, 2);
+  // peak counts the failed open's session record too: feed + note/1 + note/2 were recorded
+  // before close_opened swept the group.
+  assert.equal(digest.peakTabs, 3);
 });
 
 test('P2: open_batch cleanup failures are reported with their session ids', async context => {
@@ -1024,4 +1026,122 @@ test('P2: open_batch cleanup failures are reported with their session ids', asyn
   assert.equal(cleanup?.failures?.[0]?.session, noteId);
   assert.match(cleanup?.failures?.[0]?.error || '', /close blocked/);
   assert.ok(digest.counts.failed >= 1);
+});
+
+test('P0: open_batch challenge does not report the handed-off human tab as a cleanup failure', async context => {
+  let challengedId;
+  const f = fixture(context, {
+    bridgeOptions: {
+      onOpen: (args, id) => {
+        if (/challenge/.test(args.url)) challengedId = id;
+        return /challenge/.test(args.url)
+          ? Object.assign(new Error('Challenge page detected'), { code: 'CHALLENGE', status: 409 }) : null;
+      }
+    }
+  });
+  const digest = await run(f, { steps: [
+    { type: 'open', url: url('/explore'), as: 'feed' },
+    { type: 'open_batch', urls: [url('/challenge/1')], batchSize: 1, referrer: url('/explore') }
+  ] });
+  assert.equal(digest.challenge, true);
+  assert.equal(digest.partial, true);
+  // close_opened skips the human tab stopAfterChallenge handed off; no ACTION_FAILED cleanup.
+  assert.ok(!digest.errors.some(item => item.phase === 'cleanup' && item.code === 'ACTION_FAILED'));
+  const cleanupFailures = digest.errors
+    .filter(item => item.phase === 'cleanup')
+    .flatMap(item => item.failures || []);
+  assert.ok(!cleanupFailures.some(item => item.session === challengedId));
+});
+
+test('P0: a rejected final endRound still returns a digest and clears running', async context => {
+  const f = fixture(context);
+  f.workspace.endRound = async () => {
+    throw Object.assign(new Error('extension disconnected'), { code: 'EXTENSION_OFFLINE' });
+  };
+  const digest = await run(f, { steps: [{ type: 'open', url: url('/explore') }] });
+  assert.equal(digest.ok, false);
+  assert.equal(digest.partial, true);
+  const cleanup = digest.errors.find(item => item.phase === 'cleanup');
+  assert.match(cleanup?.error || '', /extension disconnected/);
+  assert.equal(cleanup?.code, 'EXTENSION_OFFLINE');
+  assert.ok(digest.artifact);
+  assert.equal(f.workflow.running, 0);
+});
+
+test('P2: peakTabs counts an opening tab created by a failed open', async context => {
+  const f = fixture(context, {
+    bridgeOptions: {
+      onOpen: args => /note\/1/.test(args.url)
+        ? Object.assign(new Error('open outcome unknown'), { code: 'OUTCOME_UNKNOWN' }) : null
+    }
+  });
+  const digest = await run(f, { steps: [
+    { type: 'open', url: url('/explore'), as: 'feed' },
+    { type: 'open_batch', urls: [url('/note/1'), url('/note/2')], batchSize: 2, concurrency: 2, referrer: url('/explore') }
+  ] });
+  assert.equal(digest.ok, false);
+  // feed + note/1 (opening, later swept) + note/2 coexisted at the peak.
+  assert.equal(digest.counts.opened, 2);
+  assert.equal(digest.counts.closed, 3);
+  assert.equal(digest.peakTabs, 3);
+});
+
+test('P2: a cleaned-up open_batch group is not read after close_opened', async context => {
+  const f = fixture(context, {
+    bridgeOptions: {
+      onOpen: args => /note\/1/.test(args.url)
+        ? Object.assign(new Error('open outcome unknown'), { code: 'OUTCOME_UNKNOWN' }) : null
+    }
+  });
+  const digest = await run(f, { steps: [
+    { type: 'open', url: url('/explore'), as: 'feed' },
+    { type: 'open_batch', urls: [url('/note/1'), url('/note/2')], batchSize: 2, concurrency: 2, referrer: url('/explore'), read: {} }
+  ] });
+  assert.equal(digest.ok, false);
+  assert.equal(digest.counts.read, 0);
+  assert.equal(digest.counts.failed, 1);
+  assert.equal(f.bridge.calls.filter(call => call.action === 'read').length, 0);
+  assert.ok(!JSON.stringify(digest.errors).includes('NO_SUCH_TAB'));
+});
+
+test('P2: open_batch records cooldownUntil when a later wave is blocked by cooldown', async context => {
+  let f;
+  let triggered = false;
+  f = fixture(context, {
+    bridgeOptions: {
+      onOpen: args => {
+        if (!triggered && /note\/1/.test(args.url)) {
+          triggered = true;
+          f.safety.challenge({ owner, origin: url('/explore'), reason: 'challenge' });
+        }
+        return null;
+      }
+    }
+  });
+  const digest = await run(f, { steps: [
+    { type: 'open', url: url('/explore'), as: 'feed' },
+    { type: 'open_batch', urls: [url('/note/1'), url('/note/2')], batchSize: 2, concurrency: 1, referrer: url('/explore') }
+  ] });
+  assert.equal(digest.ok, false);
+  assert.equal(digest.reason, 'COOLDOWN');
+  assert.ok(digest.cooldownUntil);
+  assert.ok(digest.errors.some(item => item.type === 'open_batch' && item.code === 'COOLDOWN'));
+});
+
+test('P2: batchSize defaults to one full batch, not to concurrency', async context => {
+  const f = fixture(context, {
+    bridgeOptions: { onOpen: args => /note\/1/.test(args.url)
+      ? Object.assign(new Error('open blocked'), { code: 'ACTION_FAILED', status: 409 }) : null }
+  });
+  const digest = await run(f, { steps: [
+    { type: 'open', url: url('/explore'), as: 'feed' },
+    { type: 'open_batch', urls: [url('/note/1'), url('/note/2'), url('/note/3')], concurrency: 1, referrer: url('/explore') }
+  ] });
+  assert.equal(digest.ok, false);
+  // All three URLs form one batch; the first failure stops note/2 and note/3.
+  assert.equal(digest.counts.opened, 1);
+  assert.equal(digest.counts.failed, 1);
+  const opened = f.bridge.calls.filter(call => call.action === 'open').map(call => call.args.url);
+  assert.ok(!opened.some(target => /note\/2/.test(target)));
+  assert.ok(!opened.some(target => /note\/3/.test(target)));
 });

@@ -1038,16 +1038,25 @@ export function createWorkspace({
       const deadlineMs = typeof options.cleanupRemaining === 'function'
         ? options.cleanupRemaining() : null;
       const outcomes = await mapLimit(created, manyMaxConcurrency, async session => {
-        if (session.mode === 'closed') return { session: session.id, ok: true, skipped: true };
+        // close_opened only owns agent tabs. A challenged tab has already been handed to the
+        // human (mode human), and a closed session has nothing to close; both are skipped.
+        if (!['agent', 'opening'].includes(session.mode))
+          return { session: session.id, ok: true, skipped: true };
         const attempt = closeSession(session, 'batch-cleanup');
         if (deadlineMs === null)
           return { session: session.id, ok: await attempt, error: session.autoCloseError };
-        if (deadlineMs <= 0)
+        if (deadlineMs <= 0) {
+          // Re-check the mode: the handoff/close may have completed while we waited.
+          if (!['agent', 'opening'].includes(session.mode))
+            return { session: session.id, ok: true, skipped: true };
           return { session: session.id, ok: false, timedOut: true, error: 'close timed out' };
+        }
         const done = await withDeadline(attempt, deadlineMs);
-        return done.timedOut
-          ? { session: session.id, ok: false, timedOut: true, error: 'close timed out' }
-          : { session: session.id, ok: done.value, error: session.autoCloseError };
+        if (done.timedOut)
+          return !['agent', 'opening'].includes(session.mode)
+            ? { session: session.id, ok: true, skipped: true }
+            : { session: session.id, ok: false, timedOut: true, error: 'close timed out' };
+        return { session: session.id, ok: done.value, error: session.autoCloseError };
       });
       const failures = outcomes.filter(item => !item.ok).map(item => ({
         session: item.session,
@@ -1077,6 +1086,9 @@ export function createWorkspace({
     return {
       ok: !halt && !quotaStopped, count: urls.length,
       opened,
+      // Sessions actually created by this call, including an open that failed after the record
+      // and tab were created. Cleanup counts against these, and peak-tab accounting needs them.
+      createdTabs: created.length,
       failed: entries.filter(item => !item.ok && !item.skipped).length,
       skipped: entries.filter(item => item.skipped).length,
       concurrency, elapsedMs: now() - startedAt, roundId: round.id, round: round.name,

@@ -717,9 +717,9 @@ export function createWorkflow({
               if (targetOrigin !== definition.origin)
                 throw fail('open_batch URL leaves the workflow origin', 409, codes.ORIGIN_MISMATCH);
             }
-            // batchSize defaults to one full batch so omitting it is not an empty-batch error;
-            // concurrency is the wave size used by the underlying open_many call.
-            const batchSize = step.batchSize ?? step.concurrency ?? maxBatch;
+            // batchSize defaults to one full batch (maxBatch); concurrency only controls the
+            // wave size inside that batch, never the grouping.
+            const batchSize = step.batchSize ?? maxBatch;
             const batches = [];
             for (let offset = 0; offset < urls.length; offset += batchSize)
               batches.push(urls.slice(offset, offset + batchSize));
@@ -743,12 +743,14 @@ export function createWorkflow({
                 cleanupRemaining: () => cleanupRemainingMs(),
                 onChallenge: () => abort('CHALLENGE')
               });
+              const liveBefore = digest.counts.opened - digest.counts.closed;
               digest.navigations += opened.opened || 0;
               digest.counts.opened += opened.opened || 0;
               digest.counts.failed += opened.failed || 0;
-              // Record the peak before close_opened lowers the live count, then again after the
-              // merge so the closed/failed totals stay consistent with what actually ran.
-              digest.peakTabs = Math.max(digest.peakTabs, digest.counts.opened - digest.counts.closed);
+              // Peak counts every session the call created, including a tab whose open failed
+              // after the record existed and is closed by close_opened below. Successful opens
+              // alone undercount that transient.
+              digest.peakTabs = Math.max(digest.peakTabs, liveBefore + (opened.createdTabs ?? opened.opened ?? 0));
               // open_many's close_opened cleanup runs inside the step; its closed/failed tabs
               // belong to this workflow's counts and errors, not only to the nested call.
               if (opened.cleanup) {
@@ -767,7 +769,10 @@ export function createWorkflow({
               }
               digest.peakTabs = Math.max(digest.peakTabs, digest.counts.opened - digest.counts.closed);
               const okSessions = (opened.sessions || []).filter(item => item.ok && item.id);
-              if (step.read && okSessions.length) {
+              // A halted batch was already swept by close_opened; reading those sessions would
+              // only produce NO_SUCH_TAB noise. The open failure is the reported outcome.
+              const groupClosed = Boolean(opened.cleanup && (opened.cleanup.closed || opened.cleanup.failed));
+              if (step.read && okSessions.length && !groupClosed) {
                 check();
                 const read = await workspace.readMany({ owner: ownerId }, {
                   sessions: okSessions.map(item => item.id),
@@ -861,6 +866,8 @@ export function createWorkflow({
                 if (externalCancel || stopCodes.has(code)) {
                   batchCode = code;
                   rememberReason(externalCancel ? 'CANCELLED' : code);
+                  if (code === codes.COOLDOWN)
+                    digest.cooldownUntil = safety.status(ownerId).cooldownUntil || digest.cooldownUntil;
                 }
               }
             }
@@ -1005,7 +1012,7 @@ export function createWorkflow({
       const armed = cleanupStartedAt !== null;
       const remaining = armed ? cleanupRemainingMs() : null;
       const ended = !armed
-        ? { value: await ending }
+        ? await ending.then(value => ({ value }), error => ({ error }))
         : remaining <= 0 ? { timedOut: true } : await withDeadline(ending, remaining);
       if (ended.timedOut) {
         digest.errors.push({
