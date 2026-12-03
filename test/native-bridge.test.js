@@ -48,3 +48,17 @@ test('a second hello does not replace a live extension', () => {
   assert.equal(sent.filter(message => message.type === 'ready').length, 1);
   assert.equal(bridge.error.code, 'EXTENSION_UNAUTHORIZED');
 });
+
+test('an aborted call rejects as outcome unknown and drops its pending entry', async () => {
+  const sent = [];
+  const bridge = new NativeBridge(() => {}, { send: message => sent.push(message), timeoutMs: 5000 });
+  bridge.handle({ type: 'hello', sessions: [] });
+  const controller = new AbortController();
+  const pending = bridge.call('session', 'read', {}, { signal: controller.signal });
+  controller.abort();
+  await assert.rejects(pending, error => error.code === 'OUTCOME_UNKNOWN');
+  assert.equal(bridge.pending.size, 0);
+  const command = sent.find(message => message.type === 'command');
+  // A late result must not resurrect or crash the dropped call.
+  bridge.handle({ type: 'result', id: command.id, value: { title: 'late' } });
+});

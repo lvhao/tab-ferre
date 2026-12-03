@@ -645,3 +645,16 @@ test('rpc routes the batch actions to the workspace methods', async () => {
   assert.deepEqual(seen[1], ['readMany', { owner }, { sessions: [] }]);
   assert.deepEqual(seen[2], ['closeMany', { owner }, { sessions: [] }]);
 });
+
+test('open_many reports a challenge through onChallenge so a workflow can abort siblings', async () => {
+  const { workspace, now } = fixture({}, {
+    onOpen: args => args.url.endsWith('/1')
+      ? Object.assign(new Error('Challenge page detected'), { code: 'CHALLENGE', status: 409 }) : null
+  });
+  let seen = 0;
+  const result = await workspace.openMany(owner, { urls: ['https://fixture.test/challenge/0', 'https://fixture.test/challenge/1'], batchPauseMs: 0 }, now(), {
+    onChallenge: error => { seen++; assert.equal(error.code, 'CHALLENGE'); }
+  });
+  assert.equal(result.challenge, true);
+  assert.equal(seen, 1);
+});

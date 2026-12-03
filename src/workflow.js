@@ -1,0 +1,1096 @@
+// C5 workflow: a bounded, declarative pipeline built only from the existing capability
+// primitives. The DSL has no expressions and no site constants: steps can name fixed actions,
+// pass literal arguments and reference `$name` values produced by earlier `as` steps. Hard
+// limits (steps, rows, batches, time, tabs, navigations, per-step timeout) are validated before
+// execution and re-checked on every step, so a stalled or abusive definition ends in partial
+// results with a digest rather than an unbounded run.
+
+import { mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { webUrl } from './actions.js';
+import { home } from './config.js';
+import { codes, fail } from './errors.js';
+import { manyMaxTabs, redactUrl } from './many.js';
+import { rawHrefsOf } from './workspace.js';
+import { profileOf } from './safety.js';
+
+// Raw detail URLs live only in this module-private WeakMap, never in a digest or artifact.
+const rawStore = new WeakMap();
+
+export const maxSteps = 32;
+export const maxRows = 100;
+export const maxBatch = manyMaxTabs;
+export const maxDetails = 50;
+export const maxNavigations = maxDetails + maxSteps;
+export const minBudgetMs = 1000;
+export const maxBudgetMs = 120_000;
+export const defaultBudgetMs = 90_000;
+// Cleanup after a challenge/cancel is bounded so a close queued behind an in-flight open
+// cannot stretch the run past the 2s challenge bound. 1.8s leaves scheduling headroom.
+export const cleanupDeadlineMs = 1800;
+export const maxStepTimeoutMs = 30_000;
+export const maxPauseMs = 10_000;
+export const maxScrollPx = 4000;
+export const maxSnippetChars = 1200;
+export const runRetentionMs = 7 * 24 * 60 * 60 * 1000;
+export const runsDirName = 'runs';
+
+const optional = spec => ({ ...spec, optional: true });
+const boundedInt = (minimum, maximum) => ({ type: 'integer', minimum, maximum });
+const selector = { type: 'string', minLength: 1, maxLength: 2048 };
+const variable = { type: 'string', pattern: '^\\$[A-Za-z][A-Za-z0-9_-]{0,39}$' };
+const namePattern = /^[A-Za-z][A-Za-z0-9_-]{0,39}$/;
+const fieldNamePattern = /^[A-Za-z_][A-Za-z0-9_-]{0,39}$/;
+const reservedFieldNames = new Set(['index', 'missing', 'valid', 'rawHrefs', '__proto__', 'constructor', 'prototype']);
+const extractField = {
+  type: 'object', additionalProperties: false, required: ['selector', 'kind'],
+  properties: {
+    selector,
+    kind: { type: 'string', enum: ['text', 'attr'] },
+    attribute: { type: 'string', enum: ['href', 'src', 'alt', 'title', 'aria-label'] },
+    maxChars: boundedInt(1, 10000)
+  }
+};
+const extractFields = {
+  type: 'object', minProperties: 1, maxProperties: 10,
+  additionalProperties: extractField
+};
+const readOptions = {
+  type: 'object', additionalProperties: false,
+  properties: { maxChars: optional(boundedInt(1, 100000)), includeText: optional({ type: 'boolean' }) }
+};
+const literal = { type: 'string', minLength: 1, maxLength: 2048 };
+
+const spec = {
+  type: 'object', additionalProperties: false, required: ['type'],
+  properties: {
+    type: { type: 'string', enum: ['open','scroll','extract','open_batch','read_batch','close_batch','pause','assert'] },
+    timeoutMs: optional(boundedInt(1, maxStepTimeoutMs)),
+    as: optional({ type: 'string', pattern: '^[A-Za-z][A-Za-z0-9_-]{0,39}$' }),
+    url: optional(literal), name: optional({ type: 'string', minLength: 1, maxLength: 24 }),
+    session: optional(variable), dy: optional(boundedInt(-maxScrollPx, maxScrollPx)),
+    dx: optional(boundedInt(-maxScrollPx, maxScrollPx)), waitMs: optional(boundedInt(0, maxPauseMs)),
+    ms: optional(boundedInt(1, maxPauseMs)),
+    root: optional(selector), limit: optional(boundedInt(1, maxRows)),
+    frames: optional({ type: 'string', enum: ['all', 'top'] }), fields: optional(extractFields),
+    required: optional({ type: 'array', minItems: 1, maxItems: 10, items: { type: 'string', minLength: 1, maxLength: 40 } }),
+    append: optional({ type: 'boolean' }), dedupeBy: optional({ type: 'string', minLength: 1, maxLength: 40 }),
+    urls: optional({ type: 'array', minItems: 1, maxItems: maxBatch, items: literal }),
+    from: optional(variable), field: optional({ type: 'string', minLength: 1, maxLength: 40 }),
+    sessions: optional({ type: 'array', minItems: 1, maxItems: maxBatch, items: variable }),
+    concurrency: optional(boundedInt(1, maxBatch)), batchSize: optional(boundedInt(1, maxBatch)),
+    referrer: optional(literal), keepLive: optional({ type: 'boolean' }),
+    noRound: optional({ type: 'boolean' }), read: optional(readOptions),
+    ramp: optional({ type: 'array', minItems: 1, maxItems: maxBatch, items: boundedInt(1, maxBatch) }),
+    batchPauseMs: optional(boundedInt(0, 10_000)),
+    atLeast: optional(boundedInt(1, maxDetails))
+  }
+};
+export const workflowProperties = {
+  name: { type: 'string', minLength: 1, maxLength: 24 },
+  budgetMs: optional(boundedInt(minBudgetMs, maxBudgetMs)),
+  safety: optional({
+    type: 'object', additionalProperties: false,
+    properties: {
+      profile: { type: 'string', enum: ['safe', 'balanced', 'fast'] },
+      allowFast: optional({ type: 'boolean' })
+    },
+    required: ['profile']
+  }),
+  steps: { type: 'array', minItems: 1, maxItems: maxSteps, items: spec },
+  maxChars: optional(boundedInt(1, 100000)),
+  async: optional({ type: 'boolean' })
+};
+
+const present = (value, key) => Object.hasOwn(value, key) && value[key] !== undefined;
+const isVariable = value => typeof value === 'string' && /^\$[A-Za-z][A-Za-z0-9_-]{0,39}$/.test(value);
+const isName = value => typeof value === 'string' && namePattern.test(value);
+const isField = value => typeof value === 'string' && fieldNamePattern.test(value) && !reservedFieldNames.has(value);
+const failStep = (index, message) => fail(`Workflow step ${index + 1}: ${message}`, 400, codes.INVALID_REQUEST);
+
+// Validate the full definition once, before a tab opens: type-specific required/forbidden keys,
+// variable references, field tables and per-step sizes. Unknown keys are rejected here, which
+// keeps a workflow from smuggling an action or expression through an ignored field.
+export function normalizeWorkflow(args, { safety } = {}) {
+  if (!args || typeof args !== 'object' || Array.isArray(args))
+    throw fail('Workflow arguments must be an object', 400, codes.INVALID_REQUEST);
+  const unknown = Object.keys(args).filter(key => !Object.hasOwn(workflowProperties, key));
+  if (unknown.length) throw fail(`Unexpected workflow argument: ${unknown[0]}`, 400, codes.INVALID_REQUEST);
+  const { name, steps } = args;
+  if (!isName(name)) throw fail('Invalid workflow name', 400, codes.INVALID_REQUEST);
+  if (!Array.isArray(steps) || steps.length < 1 || steps.length > maxSteps)
+    throw fail(`steps must contain 1-${maxSteps} actions`, 400, codes.INVALID_REQUEST);
+  const budgetMs = args.budgetMs ?? defaultBudgetMs;
+  if (!Number.isInteger(budgetMs) || budgetMs < minBudgetMs || budgetMs > maxBudgetMs)
+    throw fail(`budgetMs must be ${minBudgetMs}-${maxBudgetMs}`, 400, codes.INVALID_REQUEST);
+  const profile = args.safety?.profile || 'safe';
+  if (!['safe', 'balanced', 'fast'].includes(profile))
+    throw fail('Unknown safety profile', 400, codes.INVALID_REQUEST);
+  if (profile === 'fast' && args.safety?.allowFast !== true)
+    throw fail('The fast profile requires allowFast:true and explicit human approval', 400, codes.INVALID_REQUEST);
+  if (safety) profileOf(profile, { allowFast: args.safety?.allowFast === true });
+  const maxChars = args.maxChars ?? maxSnippetChars;
+  if (!Number.isInteger(maxChars) || maxChars < 1 || maxChars > 100000)
+    throw fail('Invalid maxChars', 400, codes.INVALID_REQUEST);
+  const variables = new Set();
+  let detailBudget = 0, navigationBudget = 0, origin = null;
+  const noteOrigin = (value, index) => {
+    const parsed = webUrl(value);
+    if (!origin) origin = parsed.origin;
+    else if (parsed.origin !== origin) throw failStep(index, 'all workflow URLs must share one origin');
+    return parsed;
+  };
+  const normalized = steps.map((step, index) => {
+    if (!step || typeof step !== 'object' || Array.isArray(step))
+      throw failStep(index, 'invalid step');
+    const type = step.type;
+    const allowed = new Set(['type', 'timeoutMs', 'as']);
+    const need = [];
+    if (type === 'open') { allowed.add('url'); allowed.add('name'); need.push('url'); }
+    else if (type === 'scroll') {
+      allowed.add('session'); allowed.add('dy'); allowed.add('dx'); allowed.add('waitMs'); need.push('session');
+    } else if (type === 'extract') {
+      allowed.add('session'); allowed.add('root'); allowed.add('limit'); allowed.add('frames');
+      allowed.add('fields'); allowed.add('required'); allowed.add('append'); allowed.add('dedupeBy');
+      need.push('session', 'root', 'fields');
+    } else if (type === 'open_batch') {
+      allowed.add('from'); allowed.add('field'); allowed.add('urls'); allowed.add('batchSize');
+      allowed.add('concurrency'); allowed.add('ramp'); allowed.add('referrer'); allowed.add('keepLive');
+      allowed.add('batchPauseMs'); allowed.add('noRound'); allowed.add('read');
+      if (!present(step, 'from') && !present(step, 'urls')) throw failStep(index, 'open_batch requires from or urls');
+      if (present(step, 'from') && present(step, 'urls')) throw failStep(index, 'open_batch accepts from or urls, not both');
+    } else if (type === 'read_batch' || type === 'close_batch') {
+      allowed.add('sessions'); allowed.add('from'); allowed.add('field'); allowed.add('concurrency'); allowed.add('read');
+      if (!present(step, 'sessions') && !present(step, 'from')) throw failStep(index, `${type} requires sessions or from`);
+      if (present(step, 'sessions') && present(step, 'from')) throw failStep(index, `${type} accepts sessions or from, not both`);
+    } else if (type === 'pause') { allowed.add('ms'); need.push('ms'); }
+    else if (type === 'assert') { allowed.add('from'); allowed.add('atLeast'); need.push('from', 'atLeast'); }
+    else throw failStep(index, `unsupported type ${String(type)}`);
+    const extra = Object.keys(step).filter(key => !allowed.has(key));
+    if (extra.length) throw failStep(index, `unexpected ${extra[0]}`);
+    for (const key of need) if (!present(step, key)) throw failStep(index, `${type} requires ${key}`);
+    if (present(step, 'as') && !isName(step.as)) throw failStep(index, 'invalid as name');
+    const usesVariable = value => {
+      if (!isVariable(value)) return false;
+      if (!variables.has(value.slice(1))) throw failStep(index, `unknown variable ${value}`);
+      return true;
+    };
+    for (const key of ['session', 'from'])
+      if (present(step, key) && !usesVariable(step[key])) throw failStep(index, `${key} must be a $name reference`);
+    if (present(step, 'sessions') &&
+        (!Array.isArray(step.sessions) || step.sessions.length > maxBatch || step.sessions.some(value => !usesVariable(value))))
+      throw failStep(index, 'sessions must be 1-10 $name references');
+    if (present(step, 'urls') &&
+        (!Array.isArray(step.urls) || step.urls.length > maxBatch || step.urls.some(value => typeof value !== 'string')))
+      throw failStep(index, 'urls must be 1-10 literals');
+    if (present(step, 'field') && !isField(step.field)) throw failStep(index, 'invalid field name');
+    if (present(step, 'dedupeBy') && !isField(step.dedupeBy)) throw failStep(index, 'invalid dedupeBy field');
+    if (present(step, 'root') && (typeof step.root !== 'string' || !step.root.trim() || step.root.length > 2048))
+      throw failStep(index, 'invalid root');
+    if (present(step, 'referrer') && (typeof step.referrer !== 'string' || step.referrer.length > 2048))
+      throw failStep(index, 'invalid referrer');
+    if (present(step, 'fields')) {
+      const entries = Object.entries(step.fields);
+      if (!step.fields || typeof step.fields !== 'object' || Array.isArray(step.fields) ||
+          entries.length < 1 || entries.length > 10) throw failStep(index, 'fields must contain 1-10 fields');
+      for (const [fieldName, field] of entries) {
+        if (!isField(fieldName)) throw failStep(index, `invalid field name ${fieldName}`);
+        if (!field || typeof field !== 'object' || typeof field.selector !== 'string' ||
+            !field.selector.trim() || field.selector.length > 2048 ||
+            !['text', 'attr'].includes(field.kind) ||
+            (field.kind === 'attr' && field.attribute === undefined) ||
+            (field.kind === 'text' && field.attribute !== undefined) ||
+            (field.maxChars !== undefined && (!Number.isInteger(field.maxChars) || field.maxChars < 1 || field.maxChars > 10000)))
+          throw failStep(index, `invalid field ${fieldName}`);
+      }
+      if (present(step, 'required') &&
+          (!Array.isArray(step.required) || step.required.length > 10 ||
+           step.required.some(field => !Object.hasOwn(step.fields, field))))
+        throw failStep(index, 'invalid required fields');
+    }
+    for (const key of ['limit', 'batchSize', 'concurrency', 'ms', 'waitMs', 'dy', 'dx', 'atLeast', 'batchPauseMs', 'timeoutMs']) {
+      if (present(step, key) && !Number.isInteger(step[key])) throw failStep(index, `invalid ${key}`);
+    }
+    if (present(step, 'ms') && (step.ms < 1 || step.ms > maxPauseMs)) throw failStep(index, 'ms is bounded to 10000');
+    if (present(step, 'waitMs') && (step.waitMs < 0 || step.waitMs > maxPauseMs)) throw failStep(index, 'waitMs is bounded to 10000');
+    if ((present(step, 'dy') && Math.abs(step.dy) > maxScrollPx) || (present(step, 'dx') && Math.abs(step.dx) > maxScrollPx))
+      throw failStep(index, 'scroll distance is bounded to 4000px');
+    if (present(step, 'atLeast') && (step.atLeast < 1 || step.atLeast > maxDetails)) throw failStep(index, 'atLeast is out of range');
+    if (present(step, 'timeoutMs') && (step.timeoutMs < 1 || step.timeoutMs > maxStepTimeoutMs))
+      throw failStep(index, 'timeoutMs is out of range');
+    if (present(step, 'batchSize') && (step.batchSize < 1 || step.batchSize > maxBatch))
+      throw failStep(index, 'batchSize is bounded to 10');
+    if (present(step, 'concurrency') && (step.concurrency < 1 || step.concurrency > maxBatch))
+      throw failStep(index, 'concurrency is bounded to 10');
+    if (present(step, 'batchPauseMs') && (step.batchPauseMs < 0 || step.batchPauseMs > 10000))
+      throw failStep(index, 'batchPauseMs is out of range');
+    if (present(step, 'limit') && (step.limit < 1 || step.limit > maxRows)) throw failStep(index, 'limit is out of range');
+    if (present(step, 'ramp') && (!Array.isArray(step.ramp) || step.ramp.length > maxBatch ||
+        step.ramp.some(value => !Number.isInteger(value) || value < 1 || value > maxBatch)))
+      throw failStep(index, 'invalid ramp');
+    if (present(step, 'read') && (!step.read || typeof step.read !== 'object' || Array.isArray(step.read) ||
+        Object.keys(step.read).some(key => !['maxChars', 'includeText', 'concurrency'].includes(key)) ||
+        (present(step.read, 'maxChars') && (!Number.isInteger(step.read.maxChars) || step.read.maxChars < 1 || step.read.maxChars > 100000)) ||
+        (present(step.read, 'concurrency') && (!Number.isInteger(step.read.concurrency) || step.read.concurrency < 1 || step.read.concurrency > maxBatch)) ||
+        (present(step.read, 'includeText') && typeof step.read.includeText !== 'boolean')))
+      throw failStep(index, 'invalid read options');
+    if (type === 'open' && (typeof step.url !== 'string' || step.url.length < 1 || step.url.length > 2048))
+      throw failStep(index, 'invalid url');
+    if (type === 'open') noteOrigin(step.url, index);
+    if (present(step, 'referrer')) {
+      const referrer = webUrl(step.referrer);
+      if (origin && referrer.origin !== origin) throw failStep(index, 'the referrer must share the workflow origin');
+      if (!origin) origin = referrer.origin;
+    }
+    if (present(step, 'urls')) for (const value of step.urls) noteOrigin(value, index);
+    if (type === 'open') navigationBudget += 1;
+    if (type === 'open_batch') {
+      detailBudget += maxBatch;
+      navigationBudget += maxBatch;
+      if (detailBudget > maxDetails) throw failStep(index, `at most ${maxDetails} detail navigations are allowed`);
+    }
+    if (navigationBudget > maxNavigations) throw failStep(index, `at most ${maxNavigations} navigations are allowed`);
+    if (present(step, 'as')) variables.add(step.as);
+    return step;
+  });
+  return {
+    name, steps: normalized, budgetMs, profile, allowFast: args.safety?.allowFast === true,
+    maxChars, origin, async: args.async === true
+  };
+}
+
+const summaryOf = result => {
+  if (Array.isArray(result?.rows)) return {
+    ok: result.ok !== false, count: result.count ?? result.rows.length,
+    rows: result.rows.length, truncated: Boolean(result.truncated)
+  };
+  if (Array.isArray(result?.sessions)) return {
+    ok: result.ok !== false, opened: result.opened ?? result.sessions.filter(item => item.ok).length,
+    failed: result.failed ?? 0, skipped: result.skipped ?? 0, partial: Boolean(result.partial || result.stopped)
+  };
+  if (Array.isArray(result?.results)) return {
+    ok: result.ok !== false, count: result.count ?? result.results.length,
+    failed: result.failed ?? result.results.filter(item => !item.ok && !item.skipped).length,
+    skipped: result.skipped ?? 0, partial: Boolean(result.partial || result.stopped)
+  };
+  if (result && typeof result === 'object') return {
+    ok: result.ok !== false, ...(present(result, 'closed') ? { closed: result.closed } : {}),
+    ...(present(result, 'count') ? { count: result.count } : {})
+  };
+  return { ok: true };
+};
+
+// A segment such as token/auth keeps its meaning through prefixes and camelCase
+// (prefix_xsec_token, accessToken). Generic words (code/session/key/sig) only match as the
+// complete key, so statusCode, sessionCount, sortKey and design survive.
+const strongSegments = new Set([
+  'token', 'tokens', 'auth', 'authorization', 'authtoken', 'sessionid', 'sessiontoken',
+  'phpsessid', 'csrf', 'xsrf', 'apikey', 'secret', 'clientsecret', 'password', 'passwd',
+  'pwd', 'credential', 'credentials', 'otp', 'jwt', 'bearer', 'cookie', 'nonce',
+  'signature', 'sign'
+]);
+const exactKeys = new Set([
+  ...strongSegments, 'code', 'session', 'session_id', 'sid', 'sig', 'key', 'sso', 'ticket',
+  'api_key', 'access_key'
+]);
+const keySegments = key => String(key)
+  .replace(/([a-z0-9])([A-Z])/g, '$1_$2').toLowerCase()
+  .split(/[^a-z0-9]+/).filter(Boolean);
+const sensitiveKey = key => {
+  const segments = keySegments(key);
+  return segments.some(segment => strongSegments.has(segment)) ||
+    exactKeys.has(segments.join('_'));
+};
+const redactText = value => String(value ?? '')
+  .replace(/https?:\/\/[^\s"'<>]+/gi, match => redactUrl(match))
+  // Authorization headers: stop at a comma/semicolon so later fields on the same line survive.
+  // A quoted JSON value is left to the quoted-key rule below.
+  .replace(/\b((?:proxy-)?authorization)\s*[:=][ \t]*(?!["'])[^\r\n,;]+/gi, '$1=redacted')
+  // key=value (includes camelCase and prefixed keys); braces open a nested object, not a
+  // scalar credential, so the value never consumes them.
+  .replace(/([A-Za-z_$][A-Za-z0-9_$-]*)\s*=\s*([^&\s"'<>{}]+)/g,
+    (match, key) => sensitiveKey(key) ? `${key}=redacted` : match)
+  // Quoted JSON / object value: escaped quotes and backslashes stay inside the value.
+  .replace(/(["']?)([A-Za-z_$][A-Za-z0-9_$-]*)\1\s*:\s*(["'])((?:\\[\s\S]|[^"'\\\r\n])*)\3/g,
+    (match, quote, key, valueQuote) =>
+      sensitiveKey(key) ? `${quote}${key}${quote}:${valueQuote}redacted${valueQuote}` : match)
+  // Bare key: value; never consumes object braces, so {"token": {...}} stays parseable.
+  .replace(/(["']?)([A-Za-z_$][A-Za-z0-9_$-]*)\1\s*:\s*([^\s"',<>&{}]+)/g,
+    (match, quote, key) => sensitiveKey(key) ? `${quote}${key}${quote}:redacted` : match);
+const redactDeep = (value, depth = 0) => {
+  if (depth > 8) return null;
+  if (typeof value === 'string') return redactText(value);
+  if (Array.isArray(value)) return value.map(item => redactDeep(item, depth + 1));
+  if (!value || typeof value !== 'object') return value;
+  const copy = {};
+  for (const [key, item] of Object.entries(value)) {
+    if (key === 'rawHrefs' || key === '_raws') continue;
+    copy[key] = redactDeep(item, depth + 1);
+  }
+  return copy;
+};
+const errorOf = error => ({
+  error: redactText(error.message || error).slice(0, 500),
+  code: error.code || codes.ACTION_FAILED
+});
+const countFor = result => {
+  if (typeof result === 'string') return 1;
+  if (!result || typeof result !== 'object') return 0;
+  if (Array.isArray(result.rows)) return result.count ?? result.rows.length;
+  if (Array.isArray(result.sessions)) return result.count ?? result.sessions.length;
+  if (Array.isArray(result.results)) return result.results.filter(item => item.ok).length;
+  if (typeof result.closed === 'number') return result.closed;
+  if (typeof result.count === 'number') return result.count;
+  if (typeof result.waitedMs === 'number') return 1;
+  return 0;
+};
+const phaseOf = (name, type, timing, result, { navigations = 0, errors = [] } = {}) => ({
+  name, type, durationMs: Math.max(0, timing.now() - timing.at),
+  ...summaryOf(result), count: countFor(result), navigations,
+  errors: errors.slice(0, 3), peakTabs: timing.tabs()
+});
+const dedupe = (rows, field, extract = row => row) => {
+  if (!field) return rows;
+  const seen = new Set();
+  return rows.filter(row => {
+    const value = extract(row)?.[field];
+    if (typeof value !== 'string') return true;
+    if (seen.has(value)) return false;
+    seen.add(value);
+    return true;
+  });
+};
+const snippet = (text, maxChars) => typeof text === 'string'
+  ? (text.length > maxChars ? `${text.slice(0, maxChars)}…` : text) : '';
+const redactRow = row => {
+  if (!row || typeof row !== 'object') return row;
+  const copy = {};
+  for (const [key, value] of Object.entries(row)) {
+    if (['index', 'missing', 'valid'].includes(key)) copy[key] = value;
+    else if (typeof value === 'string') copy[key] = redactText(value);
+    else copy[key] = null;
+  }
+  return copy;
+};
+const redactRead = (read, maxChars) => ({
+  ...read, title: redactText(read.title || ''), url: redactUrl(read.url || ''),
+  text: snippet(read.text, maxChars)
+});
+
+// Runs artifacts are plain local JSON with a seven-day retention window. Tokens and credentials
+// are removed from every URL and field value before the object reaches this writer.
+export function createRunStore({ stateDir = home, now = () => Date.now(), clean = true } = {}) {
+  const directory = join(stateDir, runsDirName);
+  function prune() {
+    if (!clean) return;
+    let entries;
+    try { entries = readdirSync(directory); } catch { return; }
+    for (const entry of entries) {
+      const path = join(directory, entry);
+      try {
+        if (!entry.endsWith('.json') || statSync(path).mtimeMs > now() - runRetentionMs) continue;
+        rmSync(path, { force: true });
+      } catch {}
+    }
+  }
+  return {
+    directory,
+    write(runId, value) {
+      mkdirSync(directory, { recursive: true, mode: 0o700 });
+      prune();
+      const path = join(directory, `${runId}.json`);
+      writeFileSync(path, JSON.stringify(value, null, 2), { mode: 0o600 });
+      return path;
+    },
+    read(runId) {
+      if (!/^[a-f0-9-]{36}$/.test(runId)) return null;
+      prune();
+      try {
+        const path = join(directory, `${runId}.json`);
+        if (statSync(path).mtimeMs <= now() - runRetentionMs) return null;
+        return JSON.parse(readFileSync(path, 'utf8'));
+      } catch { return null; }
+    },
+    prune
+  };
+}
+
+export function createWorkflow({
+  workspace, safety, stateDir = home, now = () => Date.now(),
+  sleep = delay, signal = null, store = null, ownerForRun = id => `workflow-${id}`,
+  cleanupMs = cleanupDeadlineMs
+} = {}) {
+  const runs = store || createRunStore({ stateDir, now });
+  const active = new Map();
+  let pending = 0;
+  const cancelled = () => signal?.aborted === true;
+  const abortError = () => Object.assign(new Error('Workflow cancelled'), { code: codes.STOPPED });
+
+  async function run(args) {
+    const definition = normalizeWorkflow(args, { safety });
+    const runId = randomUUID();
+    const startedAt = now();
+    const budgetMs = definition.budgetMs;
+    const ownerId = ownerForRun(runId);
+    const entry = { state: 'running', runId, startedAt, status: 'running' };
+    active.set(runId, entry);
+    pending++;
+    const controller = new AbortController();
+    let externalCancel = false;
+    // One cleanup budget per run: every close attempted after a halt shares it, so a close
+    // serialized behind an in-flight open cannot stack phase after phase past the bound.
+    let cleanupStartedAt = null;
+    const armCleanup = () => { if (cleanupStartedAt === null) cleanupStartedAt = Date.now(); };
+    const cleanupRemainingMs = () => cleanupStartedAt === null
+      ? cleanupMs : Math.max(0, cleanupStartedAt + cleanupMs - Date.now());
+    const cancelRun = () => {
+      externalCancel = true;
+      armCleanup();
+      controller.abort();
+    };
+    entry.controller = controller;
+    entry.cancel = cancelRun;
+    const onAbort = () => cancelRun();
+    signal?.addEventListener?.('abort', onAbort, { once: true });
+    const digest = {
+      ok: false, runId, elapsedMs: 0, budgetMs: definition.budgetMs,
+      phases: [], errors: [], reasons: [], cards: [], reads: [],
+      budget: { maxTabs: 10, maxNavigations, stepTimeoutMs: maxStepTimeoutMs },
+      counts: { opened: 0, read: 0, closed: 0, extracted: 0, failed: 0, steps: 0 },
+      peakTabs: 0, navigations: 0, navigationsPerMinute: 0,
+      challenge: false, cooldownUntil: null, partial: false,
+      artifact: null, reason: null
+    };
+    const steps = [];
+    const stepResults = new Map();
+    let fatal = null, halted = null;
+    const rememberReason = reason => {
+      if (!reason || halted) return;
+      halted = reason;
+      if (!digest.reasons.includes(reason)) digest.reasons.push(reason);
+    };
+    const abort = reason => {
+      if (!halted) {
+        rememberReason(reason);
+        armCleanup();
+        controller.abort();
+        safety.stop(ownerId, { reason, origin: definition.steps[0]?.url });
+      }
+    };
+    const failureDetails = items => items.map(item => ({
+      session: item.session || item.id || '',
+      error: redactText(item.error || item.code || 'failed').slice(0, 500),
+      code: item.code || codes.ACTION_FAILED
+    }));
+    // A close failure is retried once; anything still open is reported as a residual tab so
+    // the digest is partial and the caller knows cleanup was incomplete.
+    const closeWithRetry = async (ids, { bounded = false } = {}) => {
+      const collect = result => (result.results || [])
+        .filter(item => !item.ok && !item.skipped)
+        .map(item => ({ session: item.session, error: item.error, code: item.code }));
+      // Only tabs that may still be open (agent/opening) count as residual close failures.
+      // A human tab is deliberately kept, and an already-closed session is skipped, so neither
+      // belongs in failures after a timeout.
+      const timedOut = targets => {
+        const modes = new Map(workspace.list({ owner: ownerId }).map(item => [item.id, item.mode]));
+        const pending = targets.filter(id => ['agent', 'opening'].includes(modes.get(id)));
+        return {
+          closed: 0, skipped: targets.length - pending.length, failed: pending.length,
+          failures: pending.map(session => ({
+            session, error: `close timed out after ${cleanupMs}ms`, code: codes.OUTCOME_UNKNOWN
+          }))
+        };
+      };
+      const closeOnce = async targets => {
+        if (!bounded) return { result: await workspace.closeMany({ owner: ownerId }, { sessions: targets }) };
+        const remaining = cleanupRemainingMs();
+        if (remaining <= 0) return { timedOut: true };
+        const done = await withDeadline(workspace.closeMany({ owner: ownerId }, { sessions: targets }), remaining);
+        return done.timedOut ? { timedOut: true } : { result: done.value };
+      };
+      const first = await closeOnce(ids);
+      if (first.timedOut) return timedOut(ids);
+      let closed = first.result.closed || 0, skipped = first.result.skipped || 0;
+      let residual = collect(first.result);
+      if (residual.length) {
+        const retry = await closeOnce(residual.map(item => item.session));
+        if (retry.timedOut) {
+          const waited = timedOut(residual.map(item => item.session));
+          return { closed, skipped, failed: waited.failed, failures: waited.failures };
+        }
+        closed += retry.result.closed || 0;
+        skipped += retry.result.skipped || 0;
+        residual = collect(retry.result);
+      }
+      return { closed, skipped, failed: residual.length, failures: failureDetails(residual) };
+    };
+    // The extension serializes close behind an in-flight open. A bounded cleanup keeps a
+    // challenge/cancel from stretching into the 20s bridge timeout; the abandoned close keeps
+    // running and the normal round sweep is the backstop.
+    const withDeadline = async (promise, milliseconds) => {
+      let timer;
+      const outcome = await Promise.race([
+        promise.then(value => ({ value }), error => ({ error })),
+        new Promise(resolve => {
+          timer = setTimeout(() => resolve({ timedOut: true }), milliseconds);
+          timer.unref?.();
+        })
+      ]);
+      clearTimeout(timer);
+      return outcome;
+    };
+    const timing = () => ({ at: now(), now: () => now(), tabs: () => digest.peakTabs });
+    // A budget/cancel stop breaks pacing waits immediately; the safety governor's pacing wait
+    // itself is bounded by its own deadline and re-checks stop-all every iteration.
+    const pause = async (milliseconds, stepTimeout) => {
+      try {
+        if (milliseconds <= 0) return;
+        if (controller.signal.aborted) throw abortError();
+        const limit = Math.min(milliseconds, stepTimeout ?? milliseconds);
+        await Promise.race([
+          sleep(limit, { signal: controller.signal }),
+          new Promise((resolve, reject) => {
+            if (controller.signal.aborted) { reject(abortError()); return; }
+            controller.signal.addEventListener('abort', () => reject(abortError()), { once: true });
+          })
+        ]);
+      } catch { throw abortError(); }
+    };
+    let stepStartedAt = 0;
+    const check = (stepTimeout) => {
+      if (halted) {
+        const error = fail(`Workflow stopped: ${halted}`, 409, codes.STOPPED);
+        error.workflowReason = halted;
+        throw error;
+      }
+      if (controller.signal.aborted) {
+        const reason = externalCancel ? 'CANCELLED' : 'STOPPED';
+        rememberReason(reason);
+        const error = fail(`Workflow stopped: ${reason}`, 409, codes.STOPPED);
+        error.workflowReason = reason;
+        throw error;
+      }
+      if (now() - startedAt >= budgetMs) {
+        const error = fail('Workflow budget exceeded', 409, codes.QUOTA_EXCEEDED);
+        error.code = 'BUDGET_EXCEEDED';
+        error.workflowReason = 'BUDGET_EXCEEDED';
+        abort('BUDGET_EXCEEDED');
+        throw error;
+      }
+      if (stepTimeout && stepStartedAt && now() - stepStartedAt > stepTimeout) {
+        const error = fail('Workflow step timeout', 409, codes.COMMAND_TIMEOUT);
+        error.workflowReason = 'STEP_TIMEOUT';
+        abort('STEP_TIMEOUT');
+        throw error;
+      }
+    };
+    const guard = async () => {
+      check();
+      // open_many charges one navigation per real open through its own guardNavigation; this
+      // seam is a gate only (count 0), so a workflow open is charged exactly once.
+      await safety.guardNavigation(ownerId, {
+        origin: definition.origin || definition.steps[0]?.url || 'https://fixture.test',
+        profile: definition.profile, allowFast: definition.allowFast,
+        count: 0, cooldownAll: true, signal: controller.signal
+      });
+      check();
+    };
+    // A challenge raised by read/scroll/extract/navigate must start the run's cleanup clock
+    // and abort the workflow before stopAfterChallenge sweeps siblings.
+    const actionOptions = () => ({
+      signal: controller.signal,
+      cleanupRemaining: () => cleanupRemainingMs(),
+      onChallenge: () => abort('CHALLENGE')
+    });
+    const job = (async () => {
+    try {
+      // A fresh owner never inherits an earlier stop, so select the workflow's profile once
+      // and let guardBatch guardNavigation use it (cooldown, stop-all and the tab budget).
+      safety.selectProfile(ownerId, { profile: definition.profile, allowFast: definition.allowFast });
+      safety.guardBatch({
+        owner: ownerId, origin: definition.steps[0]?.url,
+        profile: definition.profile, allowFast: definition.allowFast,
+        tabs: 0
+      });
+      const vars = new Map();
+      const resolve = value => isVariable(value) ? vars.get(value.slice(1)) : value;
+      const remember = (result, as) => { if (as) vars.set(as, result); return result; };
+      for (const [index, step] of definition.steps.entries()) {
+        check();
+        stepStartedAt = now();
+        const stepStart = timing();
+        const navBefore = digest.navigations;
+        const timeoutMs = step.timeoutMs ?? maxStepTimeoutMs;
+        const label = step.as || `${step.type}-${index + 1}`;
+        let result;
+        try {
+          if (step.type === 'open') {
+            if (digest.navigations >= maxNavigations) {
+              const error = fail('Workflow navigation budget exceeded', 409, codes.QUOTA_EXCEEDED);
+              error.code = 'BUDGET_EXCEEDED';
+              error.workflowReason = 'BUDGET_EXCEEDED';
+              abort('BUDGET_EXCEEDED');
+              throw error;
+            }
+            const url = webUrl(resolve(step.url));
+            // open_many already enforces the profile's total-tab budget; single `open` steps
+            // go through the same pre-flight so consecutive opens cannot exceed safe's four.
+            const activeTabs = workspace.list({ owner: ownerId })
+              .filter(item => item.mode !== 'closed').length;
+            safety.guardBatch({
+              owner: ownerId, origin: url.origin, profile: definition.profile,
+              allowFast: definition.allowFast, tabs: activeTabs + 1
+            });
+            const opened = await workspace.open(ownerId, {
+              url: url.href, ...(step.name ? { name: step.name } : {}), new_round: true
+            }, startedAt, {
+              signal: controller.signal,
+              cleanupRemaining: () => cleanupRemainingMs(),
+              onChallenge: () => abort('CHALLENGE')
+            });
+            if (!opened?.id) throw fail('Open did not return a session id', 409, codes.UNKNOWN_SESSION);
+            digest.navigations++;
+            digest.counts.opened++;
+            // The workflow owns the session id in its variables; the digest keeps only the
+            // redacted URL, never a page body or a raw token. `$name` resolves to this id.
+            result = opened.id;
+            digest.peakTabs = Math.max(digest.peakTabs, digest.counts.opened - digest.counts.closed);
+          } else if (step.type === 'scroll') {
+            const session = resolve(step.session);
+            result = await workspace.perform({ owner: ownerId }, session, 'scroll', {
+              dy: step.dy ?? 0, dx: step.dx ?? 0
+            }, actionOptions());
+            if (step.waitMs) await pause(step.waitMs, timeoutMs);
+          } else if (step.type === 'extract') {
+            const session = resolve(step.session);
+            const rows = [], raws = [];
+            const limit = step.limit ?? maxRows;
+            for (let attempt = 0; attempt < 4; attempt++) {
+              check();
+              const extracted = await workspace.perform({ owner: ownerId }, session, 'extract', {
+                root: step.root, fields: step.fields, limit,
+                ...(step.frames ? { frames: step.frames } : {}),
+                ...(step.required ? { required: step.required } : {})
+              }, { ...actionOptions(), internalRaw: true });
+              rows.push(...(extracted.rows || []));
+              const raw = rawHrefsOf(extracted);
+              if (raw) raws.push(...raw);
+              if (rows.length >= limit || !(extracted.rows || []).length) break;
+              check();
+              await workspace.perform({ owner: ownerId }, session, 'scroll', { dy: 1200 }, actionOptions());
+              await pause(400, timeoutMs);
+            }
+            // Keep each row's host-only raw hrefs aligned through truncation and dedupe, then
+            // publish only redacted rows. open_batch reads the raw values from the WeakMap.
+            let pairs = rows.slice(0, limit).map((row, index) => ({ row, raw: raws[index] || {} }));
+            const previous = step.append ? vars.get(step.as || '') : null;
+            if (previous?.rows) {
+              const previousRaw = rawStore.get(previous) || [];
+              pairs = dedupe([
+                ...previous.rows.map((row, index) => ({ row, raw: previousRaw[index] || {} })),
+                ...pairs
+              ], step.dedupeBy, pair => pair.row).slice(0, maxRows);
+            }
+            result = {
+              ok: true, count: pairs.length, rows: pairs.map(pair => redactRow(pair.row)),
+              truncated: pairs.length >= maxRows
+            };
+            rawStore.set(result, pairs.map(pair => pair.raw));
+            digest.cards = [...digest.cards, ...result.rows].slice(0, maxRows);
+            digest.counts.extracted += pairs.length;
+          } else if (step.type === 'open_batch') {
+            const from = resolve(step.from);
+            const field = step.field || 'href';
+            const fromRaws = rawStore.get(from);
+            const values = step.from !== undefined
+              ? (from?.rows || []).map((row, index) =>
+                  (fromRaws?.[index]?.[field] ?? row?.[field]))
+              : step.urls.map(resolve);
+            const urls = values.filter(value => typeof value === 'string' && value);
+            if (!urls.length) throw fail('open_batch has no URLs', 400, codes.INVALID_REQUEST);
+            if (definition.origin) {
+              const targetOrigin = webUrl(urls[0]).origin;
+              if (urls.some(value => webUrl(value).origin !== targetOrigin))
+                throw fail('open_batch requires every URL to share one origin', 400, codes.ORIGIN_MISMATCH);
+              if (targetOrigin !== definition.origin)
+                throw fail('open_batch URL leaves the workflow origin', 409, codes.ORIGIN_MISMATCH);
+            }
+            // batchSize defaults to one full batch (maxBatch); concurrency only controls the
+            // wave size inside that batch, never the grouping.
+            const batchSize = step.batchSize ?? maxBatch;
+            const batches = [];
+            for (let offset = 0; offset < urls.length; offset += batchSize)
+              batches.push(urls.slice(offset, offset + batchSize));
+            const sessions = [];
+            const batchFailures = [];
+            let batchCode = null;
+            for (const batch of batches) {
+              check();
+              const opened = await workspace.openMany(ownerId, {
+                urls: batch.map(url => webUrl(url).href),
+                name: definition.name,
+                ...(step.noRound ? {} : { newRound: true }),
+                ...(step.referrer ? { referrer: redactUrl(step.referrer) } : {}),
+                ...(step.keepLive ? { keepLive: true } : {}),
+                concurrency: step.concurrency ?? batchSize,
+                ...(step.ramp ? { ramp: step.ramp } : {}),
+                batchPauseMs: step.batchPauseMs ?? 0,
+                cleanup: 'close_opened'
+              }, startedAt, {
+                guard, signal: controller.signal,
+                cleanupRemaining: () => cleanupRemainingMs(),
+                onChallenge: () => abort('CHALLENGE')
+              });
+              const liveBefore = digest.counts.opened - digest.counts.closed;
+              digest.navigations += opened.opened || 0;
+              digest.counts.opened += opened.opened || 0;
+              digest.counts.failed += opened.failed || 0;
+              // Peak counts every session the call created, including a tab whose open failed
+              // after the record existed and is closed by close_opened below. Successful opens
+              // alone undercount that transient.
+              digest.peakTabs = Math.max(digest.peakTabs, liveBefore + (opened.createdTabs ?? opened.opened ?? 0));
+              // open_many's close_opened cleanup runs inside the step; its closed/failed tabs
+              // belong to this workflow's counts and errors, not only to the nested call.
+              if (opened.cleanup) {
+                digest.counts.closed += opened.cleanup.closed || 0;
+                digest.counts.failed += opened.cleanup.failed || 0;
+                if (opened.cleanup.failed) {
+                  const cleanupFailures = failureDetails(opened.cleanup.failures || []);
+                  digest.errors.push({
+                    step: index + 1, type: step.type, phase: 'cleanup',
+                    error: `${opened.cleanup.failed} tab(s) could not be closed`,
+                    code: opened.cleanup.timedOut ? codes.OUTCOME_UNKNOWN : codes.ACTION_FAILED,
+                    failures: cleanupFailures
+                  });
+                  batchFailures.push(...cleanupFailures.map(item => ({ ...item, error: `close failed: ${item.error}` })));
+                }
+              }
+              digest.peakTabs = Math.max(digest.peakTabs, digest.counts.opened - digest.counts.closed);
+              const okSessions = (opened.sessions || []).filter(item => item.ok && item.id);
+              // A halted batch was already swept by close_opened; reading those sessions would
+              // only produce NO_SUCH_TAB noise. The open failure is the reported outcome.
+              const groupClosed = Boolean(opened.cleanup && (opened.cleanup.closed || opened.cleanup.failed));
+              if (step.read && okSessions.length && !groupClosed) {
+                check();
+                const read = await workspace.readMany({ owner: ownerId }, {
+                  sessions: okSessions.map(item => item.id),
+                  ...(step.concurrency ? { concurrency: step.concurrency } : {}),
+                  ...(step.read || {})
+                }, {
+                  guard, signal: controller.signal,
+                  cleanupRemaining: () => cleanupRemainingMs(),
+                  onChallenge: () => abort('CHALLENGE')
+                });
+                digest.counts.read += read.results.filter(item => item.ok).length;
+                digest.counts.failed += read.errors || 0;
+                const readStopped = read.stopped || read.code || read.challenge || externalCancel;
+                const readFailures = read.results.filter(item => !item.ok && !item.skipped);
+                if (readFailures.length) {
+                  digest.errors.push({
+                    step: index + 1, type: step.type, phase: 'read',
+                    error: read.error || `${readFailures.length} read(s) failed`,
+                    code: read.code || readFailures[0].code || codes.ACTION_FAILED,
+                    failures: failureDetails(readFailures)
+                  });
+                  batchFailures.push(...failureDetails(readFailures));
+                }
+                if (read.stopped || read.code) {
+                  const stopCode = read.code || (read.challenge ? 'CHALLENGE' : 'STOPPED');
+                  rememberReason(externalCancel ? 'CANCELLED' : stopCode);
+                  digest.errors.push({
+                    step: index + 1, type: step.type, phase: 'read',
+                    ...errorOf({ message: read.error || stopCode, code: read.code || stopCode })
+                  });
+                  if (stopCode === codes.COOLDOWN)
+                    digest.cooldownUntil = safety.status(ownerId).cooldownUntil || digest.cooldownUntil;
+                  if (stopCode !== 'CHALLENGE') abort(stopCode);
+                }
+                for (const item of read.results) {
+                  // Artifact keeps the full bounded read; the digest gets only a snippet.
+                  sessions.push({
+                    ...okSessions[item.index], ok: item.ok,
+                    url: redactUrl(item.url || okSessions[item.index]?.url || ''),
+                    read: redactRead(item, step.read?.maxChars ?? 2000)
+                  });
+                  digest.reads.push({
+                    index: item.index,
+                    title: redactText(item.title || ''),
+                    url: redactUrl(item.url || ''),
+                    snippet: snippet(redactText(item.text), definition.maxChars),
+                    ok: item.ok,
+                    ...(item.code ? { code: item.code } : {})
+                  });
+                }
+                digest.reads = digest.reads.slice(0, maxDetails);
+                const closed = await closeWithRetry(okSessions.map(item => item.id), { bounded: readStopped });
+                digest.counts.closed += closed.closed || 0;
+                digest.counts.failed += closed.failed || 0;
+                if (closed.failed) {
+                  digest.errors.push({
+                    step: index + 1, type: step.type, phase: 'close',
+                    error: `${closed.failed} tab(s) could not be closed`,
+                    code: codes.ACTION_FAILED, failures: closed.failures
+                  });
+                  batchFailures.push(...closed.failures.map(item => ({ ...item, error: `close failed: ${item.error}` })));
+                }
+                if (read?.challenge || (read?.results || []).some(item => item.code === codes.CHALLENGE)) {
+                  digest.challenge = true;
+                  abort('CHALLENGE');
+                  digest.cooldownUntil = safety.status(ownerId).cooldownUntil;
+                } else if (externalCancel) {
+                  // An external cancel during the last read still makes the run partial.
+                  rememberReason('CANCELLED');
+                  digest.errors.push({ step: index + 1, type: step.type, ...errorOf(abortError()) });
+                }
+              } else sessions.push(...okSessions.map(item => ({ ...item, url: redactUrl(item.url) })));
+              digest.peakTabs = Math.max(digest.peakTabs, digest.counts.opened - digest.counts.closed);
+              const openFailures = (opened.sessions || []).filter(item => !item.ok && !item.skipped);
+              if (opened.code === 'CHALLENGE' || openFailures.some(item => item.code === codes.CHALLENGE)) {
+                digest.challenge = true;
+                abort('CHALLENGE');
+                digest.cooldownUntil = safety.status(ownerId).cooldownUntil;
+              } else if (!opened.ok || opened.partial || openFailures.length) {
+                const code = opened.code || 'PARTIAL';
+                digest.errors.push({
+                  step: index + 1, type: step.type,
+                  error: redactText(opened.error || code || 'partial').slice(0, 500),
+                  code: code || codes.ACTION_FAILED,
+                  failures: failureDetails(openFailures)
+                });
+                batchFailures.push(...failureDetails(openFailures));
+                // A single open failure is reported but does not stop later batches. Stops,
+                // quota, cooldown and cancellation do.
+                const stopCodes = new Set([codes.QUOTA_EXCEEDED, codes.COOLDOWN, codes.STOPPED, 'BUDGET_EXCEEDED', 'CANCELLED']);
+                if (externalCancel || stopCodes.has(code)) {
+                  batchCode = code;
+                  rememberReason(externalCancel ? 'CANCELLED' : code);
+                  if (code === codes.COOLDOWN)
+                    digest.cooldownUntil = safety.status(ownerId).cooldownUntil || digest.cooldownUntil;
+                }
+              }
+            }
+            result = {
+              ok: !halted && batchFailures.length === 0, sessions, count: sessions.length,
+              partial: Boolean(halted) || batchFailures.length > 0,
+              ...(halted ? { code: batchCode || halted } : {}),
+              ...(batchFailures.length ? { failures: batchFailures } : {})
+            };
+          } else if (step.type === 'read_batch') {
+            const from = resolve(step.from);
+            const ids = step.sessions ? step.sessions.map(resolve) : (from?.sessions || []).map(item => item.id);
+            const read = await workspace.readMany({ owner: ownerId }, {
+              sessions: ids,
+              ...(step.concurrency ? { concurrency: step.concurrency } : {}),
+              ...(step.read || {})
+            }, {
+              guard, signal: controller.signal,
+              cleanupRemaining: () => cleanupRemainingMs(),
+              onChallenge: () => abort('CHALLENGE')
+            });
+            digest.counts.read += read.results.filter(item => item.ok).length;
+            digest.counts.failed += read.errors || 0;
+            if (read.challenge) {
+              digest.challenge = true;
+              abort('CHALLENGE');
+              digest.cooldownUntil = safety.status(ownerId).cooldownUntil;
+            }
+            const readFailures = read.results.filter(item => !item.ok && !item.skipped);
+            const readStopped = read.stopped || read.code || read.challenge || externalCancel;
+            const stopCode = externalCancel ? 'CANCELLED' : (read.code || (read.challenge ? 'CHALLENGE' : 'STOPPED'));
+            if (readStopped) {
+              rememberReason(stopCode);
+              if (stopCode === codes.COOLDOWN)
+                digest.cooldownUntil = safety.status(ownerId).cooldownUntil || digest.cooldownUntil;
+              if (stopCode !== 'CHALLENGE') abort(stopCode);
+            }
+            if (readStopped || readFailures.length) {
+              digest.errors.push({
+                step: index + 1, type: 'read_batch',
+                ...errorOf({ message: read.error || read.code || `${readFailures.length} read(s) failed`, code: read.code }),
+                ...(readFailures.length ? { failures: failureDetails(readFailures) } : {})
+              });
+              // A stop/cancel closes the whole read set. A single item failure must not close
+              // a successful feed or sibling tab; the final round cleanup handles them.
+              if (readStopped) {
+                const closed = await closeWithRetry(ids, { bounded: true });
+                digest.counts.closed += closed.closed || 0;
+                digest.counts.failed += closed.failed || 0;
+                if (closed.failed) {
+                  digest.errors.push({
+                    step: index + 1, type: 'read_batch', phase: 'close',
+                    error: `${closed.failed} tab(s) could not be closed`,
+                    code: codes.ACTION_FAILED, failures: closed.failures
+                  });
+                }
+              }
+              result = {
+                ...read, ok: false, partial: true,
+                ...(readFailures.length ? { failures: failureDetails(readFailures) } : {})
+              };
+            } else result = read;
+          } else if (step.type === 'close_batch') {
+            const from = resolve(step.from);
+            const ids = step.sessions ? step.sessions.map(resolve) : (from?.sessions || []).map(item => item.id);
+            const closed = await closeWithRetry(ids);
+            digest.counts.closed += closed.closed || 0;
+            digest.counts.failed += closed.failed || 0;
+            if (closed.failed) {
+              digest.errors.push({
+                step: index + 1, type: 'close_batch',
+                error: `${closed.failed} tab(s) could not be closed`,
+                code: codes.ACTION_FAILED, failures: closed.failures
+              });
+              result = { ok: false, ...closed, partial: true };
+            } else result = { ok: true, ...closed };
+          } else if (step.type === 'pause') {
+            await pause(step.ms, timeoutMs);
+            result = { ok: true, waitedMs: step.ms };
+          } else if (step.type === 'assert') {
+            const value = resolve(step.from);
+            const count = Array.isArray(value) ? value.length : Number(value?.count ?? value?.rows ?? 0);
+            if (count < step.atLeast)
+              throw fail(`Assertion failed: expected at least ${step.atLeast}, got ${count}`, 409, codes.INVALID_REQUEST);
+            result = { ok: true, count };
+          }
+          remember(result, step.as);
+          stepResults.set(index + 1, result);
+          const phaseErrors = result && Array.isArray(result.failures) && result.failures.length
+            ? result.failures
+            : result && result.ok === false
+              ? [errorOf({ message: result.error || result.code || 'partial', code: result.code })] : [];
+          digest.phases.push(phaseOf(label, step.type, stepStart, result, {
+            navigations: digest.navigations - navBefore, errors: phaseErrors
+          }));
+          steps.push({ index: index + 1, type: step.type, name: label, ok: true, durationMs: now() - stepStart.at });
+          digest.counts.steps++;
+          if (externalCancel && !halted) {
+            rememberReason('CANCELLED');
+            fatal = abortError();
+            break;
+          }
+        } catch (error) {
+          if (error.code === codes.CHALLENGE) {
+            digest.challenge = true;
+            abort('CHALLENGE');
+            digest.cooldownUntil = error.cooldownUntil || error.details?.cooldownUntil || digest.cooldownUntil;
+          }
+          if (error.workflowReason) {
+            rememberReason(error.workflowReason);
+            if (error.code === 'BUDGET_EXCEEDED') {
+              digest.errors.push({ step: index + 1, type: step.type, ...errorOf(error) });
+            }
+          } else if (externalCancel) rememberReason('CANCELLED');
+          else if (error.code === codes.STOPPED) rememberReason('STOPPED');
+          else if (error.code === codes.CHALLENGE) rememberReason('CHALLENGE');
+          else rememberReason(error.code || 'FAILED');
+          digest.errors.push({ step: index + 1, type: step.type, ...errorOf(error) });
+          digest.phases.push(phaseOf(label, step.type, stepStart, { ok: false, ...errorOf(error) }, {
+            navigations: digest.navigations - navBefore, errors: [errorOf(error)]
+          }));
+          steps.push({ index: index + 1, type: step.type, name: label, ok: false, durationMs: now() - stepStart.at, ...errorOf(error) });
+          fatal = error;
+          break;
+        }
+      }
+    } catch (error) {
+      fatal = error;
+      rememberReason(error.workflowReason || error.code || 'FAILED');
+      if (error.code === codes.COOLDOWN || error.code === codes.STOPPED) {
+        digest.cooldownUntil = error.details?.cooldownUntil || digest.cooldownUntil;
+      } else digest.errors.push({ step: 0, ...errorOf(error) });
+    } finally {
+      // Always clean up this workflow's own round. Challenge tabs were handed off by the
+      // workspace and are left for the human; all other agent tabs are closed here.
+      let cleanup = { closed: 0, failed: 0 };
+      const ending = workspace.endRound(ownerId);
+      ending.catch(() => {});
+      // A successful run has no challenge budget: normal closes may legitimately be slow, so
+      // wait for endRound (each bridge command has its own host timeout). Only a
+      // challenge/cancel/halt arms the shared 1800ms cleanup budget.
+      const armed = cleanupStartedAt !== null;
+      const remaining = armed ? cleanupRemainingMs() : null;
+      const ended = !armed
+        ? await ending.then(value => ({ value }), error => ({ error }))
+        : remaining <= 0 ? { timedOut: true } : await withDeadline(ending, remaining);
+      if (ended.timedOut) {
+        digest.errors.push({
+          step: 0, phase: 'cleanup',
+          error: `cleanup timed out after ${cleanupMs}ms`,
+          code: codes.OUTCOME_UNKNOWN
+        });
+      } else if (ended.error) {
+        digest.errors.push({ step: 0, phase: 'cleanup', ...errorOf(ended.error) });
+      } else cleanup = ended.value;
+      // An external cancel can arrive while the final close is running; it still decides the
+      // outcome, even when every step and every close succeeded.
+      if (externalCancel) rememberReason('CANCELLED');
+      if (cleanup.failed) {
+        digest.errors.push({
+          step: 0, phase: 'cleanup',
+          error: `${cleanup.failed} tab(s) remain open after cleanup`,
+          code: codes.ACTION_FAILED,
+          ...(cleanup.failures ? { failures: cleanup.failures } : {})
+        });
+      }
+      safety.resume(ownerId);
+      signal?.removeEventListener?.('abort', onAbort);
+      digest.counts.closed += cleanup.closed || 0;
+      digest.counts.failed += cleanup.failed || 0;
+      digest.elapsedMs = Math.max(0, now() - startedAt);
+      digest.partial = Boolean(halted || fatal || digest.errors.length);
+      digest.ok = !digest.partial;
+      digest.reason = halted || null;
+      if (digest.reason && !digest.reasons.includes(digest.reason)) digest.reasons.unshift(digest.reason);
+      digest.navigationsPerMinute = digest.elapsedMs ? Math.round(digest.navigations * 60_000 / digest.elapsedMs) : 0;
+      const allErrors = digest.errors;
+      digest.errors = allErrors.slice(0, 3);
+      const artifact = {
+        ...digest, errors: allErrors, name: definition.name, profile: definition.profile,
+        steps: steps.map(step => ({ ...step, result: stepResults.get(step.index) })),
+        finishedAt: new Date(startedAt + digest.elapsedMs).toISOString()
+      };
+      try { digest.artifact = runs.write(runId, redactDeep(artifact)); }
+      catch (error) { digest.errors.push({ step: 0, phase: 'artifact', ...errorOf(error) }); }
+      entry.state = 'done';
+      entry.status = digest.ok ? 'done' : 'partial';
+      entry.digest = digest;
+      pending--;
+    }
+    return digest;
+    })();
+    if (definition.async) {
+      job.catch(error => {
+        if (entry.state === 'running') {
+          entry.state = 'done';
+          entry.status = 'failed';
+          entry.digest = { ok: false, runId, state: 'failed', ...errorOf(error) };
+          pending--;
+        }
+      });
+      return { ok: true, runId, state: 'running', status: 'running', budgetMs: definition.budgetMs };
+    }
+    return job;
+  }
+
+  function status(runId, { cancel = false } = {}) {
+    const entry = runId ? active.get(runId) || runs.read(runId) : null;
+    if (!entry) return { ok: false, error: `Unknown workflow run: ${runId || 'missing'}`, code: codes.NOT_FOUND };
+    if (entry.state === 'running') {
+      if (cancel) {
+        entry.cancel?.();
+        return { ok: true, state: 'cancelling', runId };
+      }
+      return { ok: true, state: 'running', runId, startedAt: entry.startedAt };
+    }
+    if (entry.state === 'done') return { ok: true, state: 'done', ...entry.digest };
+    // A run read back from an artifact has the digest fields at its top level plus the full
+    // step payload; the status reply keeps only the digest surface, never full bodies.
+    const { steps, ...stored } = entry;
+    return { ok: true, state: 'done', ...stored, errors: (stored.errors || []).slice(0, 3) };
+  }
+
+  return { run, status, get running() { return pending; }, store: runs };
+}
+

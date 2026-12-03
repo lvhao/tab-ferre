@@ -46,6 +46,7 @@ export class NativeBridge {
     if (!entry) return;
     this.pending.delete(message.id);
     clearTimeout(entry.timer);
+    if (entry.signal && entry.onAbort) entry.signal.removeEventListener('abort', entry.onAbort);
     if (message.error) {
       entry.reject(fail(String(message.error).slice(0, 300), statusFor(message.code), message.code || codes.ACTION_FAILED));
     } else {
@@ -53,16 +54,32 @@ export class NativeBridge {
     }
   }
 
-  call(session, action, args = {}) {
+  call(session, action, args = {}, { signal = null } = {}) {
     if (!this.ws) throw fail('Extension offline; open Chrome and reload TabFerre', 503, codes.EXTENSION_OFFLINE);
+    if (signal?.aborted) throw fail('Workflow cancelled before the browser call started', 409, codes.STOPPED);
     const id = randomUUID();
     return new Promise((resolve, reject) => {
+      const cleanup = () => {
+        clearTimeout(timer);
+        if (signal && onAbort) signal.removeEventListener('abort', onAbort);
+      };
       const timer = setTimeout(() => {
         this.pending.delete(id);
+        cleanup();
         reject(fail('Native channel timed out; outcome unknown, inspect the tab before retrying', 504, codes.OUTCOME_UNKNOWN));
       }, this.timeoutMs);
       timer.unref?.();
-      this.pending.set(id, { resolve, reject, timer });
+      // A workflow cancel aborts the in-flight browser command instead of waiting out the
+      // 20s command timeout. The command may already have reached the page, so the outcome is
+      // reported as unknown and the workflow cleans up the tab.
+      const onAbort = signal ? () => {
+        if (!this.pending.has(id)) return;
+        this.pending.delete(id);
+        cleanup();
+        reject(fail('Workflow cancelled while the browser call was in flight; outcome unknown', 504, codes.OUTCOME_UNKNOWN));
+      } : null;
+      if (onAbort) signal.addEventListener('abort', onAbort, { once: true });
+      this.pending.set(id, { resolve, reject, timer, signal, onAbort });
       this.send({ type: 'command', id, session, action, args });
     });
   }
@@ -72,8 +89,9 @@ export class NativeBridge {
     this.ws = null;
     this.info = null;
     this.error ||= { code: codes.EXTENSION_OFFLINE, message: 'Extension disconnected' };
-    for (const { reject, timer } of this.pending.values()) {
+    for (const { reject, timer, signal, onAbort } of this.pending.values()) {
       clearTimeout(timer);
+      if (signal && onAbort) signal.removeEventListener('abort', onAbort);
       reject(fail('Extension disconnected; outcome unknown, inspect the page before retrying', 503, codes.OUTCOME_UNKNOWN));
     }
     this.pending.clear();

@@ -332,7 +332,7 @@
 - `budgetMs` 在每步前和每次 open 前检查；超时停止开新 tab，关闭本轮已开 agent tab，返回 `BUDGET_EXCEEDED` + partial。
 - **挑战：** 任一步 `CHALLENGE` → `stopAll`：先停调度，不再开新 tab；在飞 open/read 最多等 2s 结束或超时；关闭本 workflow 已开 agent tab（被挑战的 tab 留给 human）；持久化 24h cooldown；返回 `code:"CHALLENGE"`、`partial:true`、`cooldownUntil`。不重试。
 - **成功清理：** `openReadClose` 内部读完即关；workflow 结束调用 `round_end` 关闭本 workflow round 的剩余 agent tab。
-- **单条失败：** `openReadClose/readBatch` 中单条非 CHALLENGE 错误不停止其他条，返回 `failed`/`partial`；`openReadClose` 对单条 open 失败用 `keep_opened`，继续读已开的；连续 3 条失败或 quota 错误才提前停止并清理。
+- **单条失败：** `readBatch`/`read_many` 中单条非 CHALLENGE read 错误不停止其他条，返回 `failed`/`partial`。C5 `open_batch` 的一次 `open_many` 调用为一组：组内任一 open 失败会停止本组尚未发起的打开，并按 `close_opened` 关闭本组已开 tab（**组内 all-or-nothing**），失败项按 session/error 计入 digest；**后续 batch 继续执行**，quota/cooldown/stop/cancel/budget 才中止全局。read 阶段的 stop/cancel/challenge 关闭整组，单条 read 失败不关闭成功 tab。连续 3 条失败阈值不适用于 `open_batch`；需要更细粒度时由上层拆成更小的 batch。
 - **宿主超时：** 同步 workflow 要求宿主 MCP tool timeout ≥60s；如果宿主在 30s 处强制 yield，使用 `async:true` 立即拿 `runId`，再 `workflow_status(runId)` 取 digest（P1，多 1–2 次往返，仍是个位数）。
 
 **返回 digest：**

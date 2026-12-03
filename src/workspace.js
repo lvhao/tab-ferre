@@ -20,6 +20,20 @@ const roundText = value => {
 };
 const roundKey = (owner, roundId) =>
   createHash('sha256').update(owner).update('\0').update(roundId).digest('base64url').slice(0, 22);
+// A close can queue in the extension behind an in-flight open. Batch cleanup stays bounded so
+// a challenge does not wait for that open; the abandoned command still runs in the extension.
+const withDeadline = async (promise, milliseconds) => {
+  let timer;
+  const outcome = await Promise.race([
+    promise.then(value => ({ value }), error => ({ error })),
+    new Promise(resolve => {
+      timer = setTimeout(() => resolve({ timedOut: true }), milliseconds);
+      timer.unref?.();
+    })
+  ]);
+  clearTimeout(timer);
+  return outcome;
+};
 const compactNode = ({ ref, role, name, depth, frame }) => ({ ref, role, name, depth, frame });
 // Raw detail URLs for internal callers such as a workflow's openReadClose. The values live in
 // a module-private WeakMap, so no property walk, symbol registry, JSON or structured clone can
@@ -166,6 +180,7 @@ export function createWorkspace({
     try {
       const members = archive.all().filter(item => item.roundId === roundId && !item.roundEnded);
       const result = { closed: 0, kept: 0, failed: 0 };
+      const failures = [], retry = [];
       for (const session of members) {
         if (session.mode === 'closed') {
           session.roundEnded = true;
@@ -173,7 +188,11 @@ export function createWorkspace({
           archive.save(session);
           continue;
         }
-        if (busy.has(session.id)) { result.failed++; continue; }
+        if (busy.has(session.id)) {
+          result.failed++;
+          failures.push({ session: session.id, error: 'session busy' });
+          continue;
+        }
         if (session.mode === 'human') {
           try {
             if (!bridge.ws) throw fail('Extension offline', 503, codes.EXTENSION_OFFLINE);
@@ -186,6 +205,7 @@ export function createWorkspace({
             if (session.roundEndError !== error.message) archive.log(session, 'round-end', 'failed');
             session.roundEndError = error.message;
             result.failed++;
+            failures.push({ session: session.id, error: error.message });
           }
           continue;
         }
@@ -195,8 +215,23 @@ export function createWorkspace({
           session.roundEndedAt = now();
           archive.save(session);
           result.closed++;
-        } else result.failed++;
+        } else retry.push(session);
       }
+      // One bounded retry per failed agent tab; the failures list makes residual tabs
+      // actionable by session id instead of just a count.
+      for (const session of retry) {
+        const closed = await closeSession(session, `${reason}-retry`);
+        if (closed) {
+          session.roundEnded = true;
+          session.roundEndedAt = now();
+          archive.save(session);
+          result.closed++;
+        } else {
+          result.failed++;
+          failures.push({ session: session.id, error: session.autoCloseError || 'close failed' });
+        }
+      }
+      if (failures.length) result.failures = failures;
       if (result.closed || result.kept) archive.prune();
       return result;
     } finally {
@@ -253,21 +288,44 @@ export function createWorkspace({
   // for this owner, the challenged tab stays with the human, the workflow round's other
   // agent tabs close, and a 24h cooldown is persisted. The error keeps its CHALLENGE code and
   // gains partial/cooldown fields so a later workflow can return them in its digest.
-  async function stopAfterChallenge(session, error) {
+  // Sibling closes share a bounded deadline: the extension may serialize them behind an
+  // in-flight open, and a challenge must not wait that out before reporting.
+  // The caller's cleanup clock must start at the challenge, before the sibling sweep, or a
+  // challenge path would get a fresh budget after the sweep and exceed the 2s bound. Every
+  // path (open/read/scroll/extract/navigate) notifies exactly once.
+  const notifyChallenge = (error, onChallenge) => {
+    if (error.challengeNotified) return;
+    if (typeof onChallenge === 'function') {
+      onChallenge(error);
+      error.challengeNotified = true;
+    }
+  };
+  const challengeCleanupMs = 1800;
+  async function stopAfterChallenge(session, error, { cleanupRemaining = null } = {}) {
     if (error.safetyHandled) return;
     error.safetyHandled = true;
     const info = safety.challenge({ owner: session.owner, session: session.id, origin: session.origin });
+    const localDeadline = Date.now() + challengeCleanupMs;
+    const remainingMs = () => cleanupRemaining ? cleanupRemaining() : Math.max(0, localDeadline - Date.now());
     try {
       // An open failure can still have created the tab (the extension hands a challenged tab
       // off itself), so an "opening" record gets the same handoff attempt as an agent one.
       if (['agent', 'opening'].includes(session.mode) && bridge.ws) {
-        const handed = await Promise.race([
-          bridge.call(session.id, 'handoff').catch(() => null),
-          new Promise(resolve => { const timer = setTimeout(() => resolve(null), 2000); timer.unref?.(); })
-        ]);
-        if (handed?.mode) {
-          session.mode = handed.mode;
-          archive.log(session, 'challenge-handoff', handed.mode);
+        const handoffMs = Math.min(2000, remainingMs());
+        if (handoffMs > 0) {
+          let timer;
+          const handed = await Promise.race([
+            bridge.call(session.id, 'handoff').catch(() => null),
+            new Promise(resolve => {
+              timer = setTimeout(() => resolve(null), handoffMs);
+              timer.unref?.();
+            })
+          ]);
+          clearTimeout(timer);
+          if (handed?.mode) {
+            session.mode = handed.mode;
+            archive.log(session, 'challenge-handoff', handed.mode);
+          }
         }
       }
     } catch {
@@ -281,7 +339,14 @@ export function createWorkspace({
         challengeCloses.add(item.id);
         continue;
       }
-      if (await closeSession(item, 'challenge-stop')) closed++;
+      const remaining = remainingMs();
+      if (remaining <= 0) {
+        challengeCloses.add(item.id);
+        continue;
+      }
+      const closedNow = await withDeadline(closeSession(item, 'challenge-stop'), remaining);
+      if (closedNow.timedOut) challengeCloses.add(item.id);
+      else if (closedNow.value) closed++;
       // A transient close failure (offline bridge, another in-flight close) must not leak the
       // tab: keep it queued for the next drain or sweep.
       else if (['agent', 'opening'].includes(item.mode)) challengeCloses.add(item.id);
@@ -304,7 +369,10 @@ export function createWorkspace({
   }
   // The first tab of a round and a same-origin child share one creation path: quota, the
   // session record, the bridge call and failure bookkeeping stay in one place.
-  async function openTab({ owner, round, url, name, keepLive = false, referrer, windowId, onSession }) {
+  async function openTab({
+    owner, round, url, name, keepLive = false, referrer, windowId, onSession, signal,
+    onChallenge = null, cleanupRemaining = null
+  }) {
     // The workflow hard cap (10) also bounds the per-round quota, so raising
     // TAB_FERRE_MAX_TABS_PER_ROUND cannot lift it.
     const roundLimit = Math.min(policy.maxTabsPerRound, safety.maxTabs);
@@ -326,7 +394,7 @@ export function createWorkspace({
       const opened = await bridge.call(session.id, 'open', {
         url: url.href, group: roundKey(owner, round.id), title: round.name,
         window: windowId, ...(referrer ? { referrer } : {}), ...(keepLive ? { keepLive: true } : {})
-      });
+      }, signal ? { signal } : undefined);
       if (session.mode === 'opening') session.mode = opened?.mode || 'agent';
       if (opened?.keepLive !== undefined) session.keepLive = Boolean(opened.keepLive);
       if (Number.isInteger(opened?.windowId)) session.roundWindowId = opened.windowId;
@@ -335,8 +403,12 @@ export function createWorkspace({
     } catch (error) {
       // A challenge during open must still hand the tab off (the extension may have created
       // it), so run the stop-all handler while the record is still "opening". Only then apply
-      // the usual rejection rule.
-      if (error.code === codes.CHALLENGE) await stopAfterChallenge(session, error);
+      // the usual rejection rule. Notify the caller first so its cleanup clock starts before
+      // the bounded sibling sweep.
+      if (error.code === codes.CHALLENGE) {
+        notifyChallenge(error, onChallenge);
+        await stopAfterChallenge(session, error, { cleanupRemaining });
+      }
       // A definite rejection (any 4xx) closes the record. A timeout or disconnect may still
       // have opened the tab, so keep it "opening" for inventory reconciliation and round-end
       // cleanup.
@@ -386,7 +458,7 @@ export function createWorkspace({
         ...(include('errors') ? { errors: session.errors || [] } : {})
       };
     },
-    async open(owner, args, started) {
+    async open(owner, args, started, options = {}) {
       validate({
         url: inputs.navigate.url,
         name: { type: 'string', maxLength: 24, optional: true },
@@ -399,7 +471,7 @@ export function createWorkspace({
       const tabs = currentRound && !replaces
         ? active().filter(item => item.owner === owner && item.roundId === currentRound.id).length + 1
         : 1;
-      await safety.guardNavigation(owner, { origin: url.href, tabs });
+      await safety.guardNavigation(owner, { origin: url.href, tabs, signal: options.signal });
       let round = currentRound, fresh = false;
       // A concurrent sibling that started before this round existed joins it; a later request
       // that explicitly starts a new round supersedes it.
@@ -413,11 +485,13 @@ export function createWorkspace({
         fresh = true;
       }
       return summary(await openTab({
-        owner, round, url, name: fresh ? round.name : url.host, windowId: round.windowId
+        owner, round, url, name: fresh ? round.name : url.host, windowId: round.windowId,
+        signal: options.signal, onChallenge: options.onChallenge,
+        cleanupRemaining: options.cleanupRemaining
       }));
     },
     async endRound(owner, args = {}) {
-      validate({}, args);
+      validate({}, args || {});
       const rounds = liveRounds(owner);
       if (!rounds.length) {
         safety.resume(owner);
@@ -430,6 +504,7 @@ export function createWorkspace({
         totals.closed += result.closed;
         totals.kept += result.kept;
         totals.failed += result.failed;
+        if (result.failures) totals.failures = [...(totals.failures || []), ...result.failures];
       }
       // Ending the workflow lifts its stop-all; the persisted cooldown still gates high-risk
       // hosts. A failed cleanup keeps the stop in place.
@@ -442,7 +517,7 @@ export function createWorkspace({
       safety.resume(owner);
       return { closed: result.closed, failed: result.failed };
     },
-    async perform(actor, id, action, args) {
+    async perform(actor, id, action, args, options = {}) {
       const session = sessionFor(actor, id);
       session.lastUsed = now();
       if (!Object.hasOwn(inputs, action))
@@ -450,7 +525,8 @@ export function createWorkspace({
       // The raw-URL flag is internal only: it is a module-private symbol set by this process
       // for a workflow call, never decoded from client JSON, so an external caller cannot
       // request raw tokens. Object.hasOwn avoids inherited or truthy lookalikes.
-      const internal = Boolean(args && typeof args === 'object' && Object.hasOwn(args, internalRaw));
+      const internal = Boolean(options.internalRaw) ||
+        (args && typeof args === 'object' && Object.hasOwn(args, internalRaw));
       // Validate the client-visible shape first; `raw` is a host-only field the extension reads
       // and is added after validation so it can never be requested through a public schema.
       validateAction(action, args);
@@ -488,7 +564,7 @@ export function createWorkspace({
             : null;
           await safety.guardNavigation(session.owner, { origin: session.origin, tabs });
         }
-        let result = await bridge.call(id, action, args);
+        let result = await bridge.call(id, action, args, options.signal ? { signal: options.signal } : undefined);
         if (action === 'click' && args.new_tab) {
           const target = webUrl(result.newTabUrl);
           if (target.origin !== session.origin) throw fail('New-tab link leaves the session origin', 409, codes.ORIGIN_MISMATCH);
@@ -501,7 +577,8 @@ export function createWorkspace({
             name: target.host,
             keepLive: Boolean(session.keepLive),
             referrer: result.referrer,
-            windowId: session.roundWindowId
+            windowId: session.roundWindowId,
+            onChallenge: options.onChallenge, cleanupRemaining: options.cleanupRemaining
           });
           result.newTab = summary(child);
         }
@@ -531,7 +608,10 @@ export function createWorkspace({
         return result;
       } catch (error) {
         archive.log(session, action, 'failed');
-        if (error.code === codes.CHALLENGE) await stopAfterChallenge(session, error);
+        if (error.code === codes.CHALLENGE) {
+          notifyChallenge(error, options.onChallenge);
+          await stopAfterChallenge(session, error, { cleanupRemaining: options.cleanupRemaining });
+        }
         throw error;
       } finally {
         if (exclusive) {
@@ -617,9 +697,9 @@ export function createWorkspace({
     requested ?? Math.min(9, length)
   ));
 
-  const readWithLoadingRetry = async (actor, id) => {
+  const readWithLoadingRetry = async (actor, id, options = {}) => {
     for (let attempt = 0; ; attempt++) {
-      try { return await workspace.perform(actor, id, 'read', {}); }
+      try { return await workspace.perform(actor, id, 'read', {}, options); }
       catch (error) {
         if (error.code !== codes.DOCUMENT_LOADING || attempt >= manyLoadingRetries) throw error;
         await sleep(manyLoadingRetryMs);
@@ -659,7 +739,7 @@ export function createWorkspace({
           halt = halt || { reason: 'guard', error: error.message, code: error.code || codes.ACTION_FAILED };
           return { ...item, skipped: 'stopped', elapsedMs: now() - itemStarted };
         }
-        const read = await readWithLoadingRetry(actor, id);
+        const read = await readWithLoadingRetry(actor, id, options);
         const text = typeof read?.text === 'string' ? read.text : '';
         return {
           ...item, ok: true,
@@ -672,6 +752,8 @@ export function createWorkspace({
       } catch (error) {
         if (error.code === codes.CHALLENGE) {
           challenge = true;
+          // perform() already notified and ran the bounded sibling sweep for a read challenge.
+          notifyChallenge(error, options.onChallenge);
           halt = halt || { reason: 'challenge', error: error.message, code: error.code };
         } else if (error.code === codes.HUMAN_CONTROL) {
           return { ...item, skipped: 'human', elapsedMs: now() - itemStarted };
@@ -747,6 +829,9 @@ export function createWorkspace({
 
   workspace.openMany = async (owner, args, started, options = {}) => {
     validate(openManyProperties, args);
+    const waitSignal = options.signal || null;
+    const waitAbort = () => waitSignal?.aborted === true;
+    if (waitAbort()) throw fail('Workflow wait cancelled', 409, codes.STOPPED);
     const urls = args.urls.map(webUrl);
     const origin = urls[0].origin;
     if (urls.some(url => url.origin !== origin))
@@ -825,9 +910,9 @@ export function createWorkspace({
     const created = [], attempts = new Array(urls.length), entries = new Array(urls.length);
     try {
       for (const [wave, size] of rampWaves(args.ramp, concurrency, urls.length).entries()) {
-        if (halt || remaining <= 0) break;
+        if (halt || remaining <= 0 || waitAbort()) break;
         if (wave > 0 && pauseMs > 0) await sleep(pauseMs);
-        if (halt || remaining <= 0) break;
+        if (halt || remaining <= 0 || waitAbort()) break;
         const pending = [];
         for (let offset = 0; offset < size && next < urls.length; offset++) pending.push(next++);
         await Promise.all(pending.map(async index => {
@@ -866,7 +951,7 @@ export function createWorkspace({
           // workflow guard throwing) must refund exactly that charge.
           try {
             const grant = await safety.guardNavigation(owner, {
-              origin, count: 1, waitMs: pacingWaitMs, cooldownAll: true
+              origin, count: 1, waitMs: pacingWaitMs, cooldownAll: true, signal: waitSignal
             });
             charged = true;
             chargeId = grant.chargeId;
@@ -901,7 +986,8 @@ export function createWorkspace({
           try {
             const session = await openTab({
               owner, round, url, name: fresh ? round.name : url.host,
-              keepLive, referrer, windowId,
+              keepLive, referrer, windowId, signal: options.signal,
+              onChallenge: options.onChallenge, cleanupRemaining: options.cleanupRemaining,
               onSession: item => {
                 created.push(item);
                 attempts[index] = item;
@@ -912,9 +998,13 @@ export function createWorkspace({
             entries[index] = { index, id: session.id, url: redactUrl(url.href), ok: true, elapsedMs: now() - itemStarted };
           } catch (error) {
             release();
-            halt = halt || (error.code === codes.CHALLENGE
-              ? { reason: 'challenge', error: error.message, code: error.code }
-              : { reason: 'open_failed', error: error.message, code: error.code || codes.ACTION_FAILED });
+            if (error.code === codes.CHALLENGE) {
+              // A challenge outranks concurrent failures: the abort it triggers can make a
+              // sibling open reject with OUTCOME_UNKNOWN first, and that must not mask the
+              // whole-batch stop. openTab already notified the caller before its sibling sweep.
+              notifyChallenge(error, options.onChallenge);
+              halt = { reason: 'challenge', error: error.message, code: error.code };
+            } else halt = halt || { reason: 'open_failed', error: error.message, code: error.code || codes.ACTION_FAILED };
             entries[index] = {
               index, url: redactUrl(url.href), ok: false,
               ...(attempts[index] ? { id: attempts[index].id } : {}),
@@ -943,14 +1033,42 @@ export function createWorkspace({
         };
     let cleanupResult = { policy: cleanup, closed: 0, failed: 0 };
     if (halt && cleanup === 'close_opened') {
+      // Re-evaluated after the halt: a challenge handler may already have spent most of the
+      // run's cleanup budget, and the sweep must not get a fresh one.
+      const deadlineMs = typeof options.cleanupRemaining === 'function'
+        ? options.cleanupRemaining() : null;
       const outcomes = await mapLimit(created, manyMaxConcurrency, async session => {
-        if (session.mode === 'closed') return { ok: true, skipped: true };
-        return { ok: await closeSession(session, 'batch-cleanup') };
+        // close_opened only owns agent tabs. A challenged tab has already been handed to the
+        // human (mode human), and a closed session has nothing to close; both are skipped.
+        if (!['agent', 'opening'].includes(session.mode))
+          return { session: session.id, ok: true, skipped: true };
+        const attempt = closeSession(session, 'batch-cleanup');
+        if (deadlineMs === null)
+          return { session: session.id, ok: await attempt, error: session.autoCloseError };
+        if (deadlineMs <= 0) {
+          // Re-check the mode: the handoff/close may have completed while we waited.
+          if (!['agent', 'opening'].includes(session.mode))
+            return { session: session.id, ok: true, skipped: true };
+          return { session: session.id, ok: false, timedOut: true, error: 'close timed out' };
+        }
+        const done = await withDeadline(attempt, deadlineMs);
+        if (done.timedOut)
+          return !['agent', 'opening'].includes(session.mode)
+            ? { session: session.id, ok: true, skipped: true }
+            : { session: session.id, ok: false, timedOut: true, error: 'close timed out' };
+        return { session: session.id, ok: done.value, error: session.autoCloseError };
       });
+      const failures = outcomes.filter(item => !item.ok).map(item => ({
+        session: item.session,
+        error: item.error || (item.timedOut ? 'close timed out' : 'close failed'),
+        code: item.timedOut ? codes.OUTCOME_UNKNOWN : codes.ACTION_FAILED
+      }));
       cleanupResult = {
         policy: cleanup,
         closed: outcomes.filter(item => item.ok && !item.skipped).length,
-        failed: outcomes.filter(item => !item.ok).length
+        failed: failures.length,
+        ...(outcomes.some(item => item.timedOut) ? { timedOut: true } : {}),
+        ...(failures.length ? { failures } : {})
       };
     }
     const quotaStopped = exhausted && !halt;
@@ -968,6 +1086,9 @@ export function createWorkspace({
     return {
       ok: !halt && !quotaStopped, count: urls.length,
       opened,
+      // Sessions actually created by this call, including an open that failed after the record
+      // and tab were created. Cleanup counts against these, and peak-tab accounting needs them.
+      createdTabs: created.length,
       failed: entries.filter(item => !item.ok && !item.skipped).length,
       skipped: entries.filter(item => item.skipped).length,
       concurrency, elapsedMs: now() - startedAt, roundId: round.id, round: round.name,
