@@ -65,7 +65,12 @@ function fixture(context, env = {}) {
   let current = 1_000_000;
   const bridge = fakeBridge(() => current);
   const stateDir = mkdtempSync(join(tmpdir(), 'tab-ferre-safety-many-'));
-  const safety = createSafety({ stateDir, now: () => current });
+  // Pacing waits advance the virtual clock instead of real time, so a test can observe the
+  // wait (and the refill it buys) without sleeping.
+  const safety = createSafety({
+    stateDir, now: () => current,
+    sleep: async milliseconds => { current += milliseconds; }
+  });
   const workspace = createWorkspace({
     archive, bridge, safety, now: () => current,
     sleep: async () => {},
@@ -82,7 +87,7 @@ function fixture(context, env = {}) {
 const batchUrls = (prefix, count) =>
   Array.from({ length: count }, (_, index) => `https://fixture.test/${prefix}/${index}`);
 
-test('open_many under the safe profile is paced per open and returns a partial result', async context => {
+test('open_many waits for pacing tokens instead of failing the batch', async context => {
   const { workspace, bridge, safety, now } = fixture(context);
   // Drain the safe bucket to one token with three single opens, then close them so the batch
   // is limited by pacing rather than by the round tab quota.
@@ -94,19 +99,66 @@ test('open_many under the safe profile is paced per open and returns a partial r
   for (const seed of seeds) await workspace.perform({ owner }, seed.id, 'close', {});
   assert.equal(safety.status(owner).navigationsLastMinute, 3);
 
+  const began = now();
   const batch = await workspace.openMany(owner, {
     urls: batchUrls('paced', 2), batchPauseMs: 0
   }, now());
+  // One token was left, so the second open waits one refill interval (6/minute = 10s) and then
+  // opens; the batch does not fail on the first missing token.
+  assert.equal(batch.ok, true);
+  assert.equal(batch.opened, 2);
+  assert.equal(batch.skipped, 0);
+  assert.ok(now() - began >= 10_000);
+  assert.equal(bridge.calls.filter(call => call.action === 'open').length, 5);
+  assert.equal(safety.status(owner).navigationsLastMinute, 5);
+});
+
+test('open_many holds the safe profile total, counting the feed tab', async context => {
+  const { workspace, archive, now } = fixture(context);
+  await workspace.open(owner, { url: 'https://fixture.test/feed', name: 'feed', new_round: true }, now());
+  const batch = await workspace.openMany(owner, {
+    urls: batchUrls('detail', 4), batchPauseMs: 0
+  }, now());
   assert.equal(batch.ok, false);
   assert.equal(batch.partial, true);
-  assert.equal(batch.code, 'RATE_LIMITED');
-  assert.match(batch.error, /safe allows 6 navigations per minute/);
-  assert.equal(batch.opened, 1);
+  assert.equal(batch.code, 'QUOTA_EXCEEDED');
+  assert.equal(batch.opened, 3);
   assert.equal(batch.skipped, 1);
-  assert.equal(batch.sessions[1].skipped, 'stopped');
-  // Exactly one batch open consumed the last token; the rejected item charged nothing.
-  assert.equal(bridge.calls.filter(call => call.action === 'open').length, 4);
-  assert.equal(safety.status(owner).navigationsLastMinute, 4);
+  assert.equal(batch.sessions.filter(item => item.skipped === 'quota').length, 1);
+  assert.equal(archive.all().filter(item => item.mode !== 'closed').length, 4);
+});
+
+test('concurrent open_many calls cannot push one workflow past its profile budget', async context => {
+  const { workspace, archive, now } = fixture(context);
+  const [first, second] = await Promise.all([
+    workspace.openMany(owner, { urls: batchUrls('ca', 3), batchPauseMs: 0 }, now()),
+    workspace.openMany(owner, { urls: batchUrls('cb', 3), batchPauseMs: 0 }, now())
+  ]);
+  // The first batch reserves three of the safe profile's four seats; the second sees one and
+  // returns the other two as quota-skipped instead of opening them.
+  assert.equal(first.opened, 3);
+  assert.equal(second.opened, 1);
+  assert.equal(second.code, 'QUOTA_EXCEEDED');
+  assert.equal(second.sessions.filter(item => item.skipped === 'quota').length, 2);
+  assert.equal(archive.all().filter(item => item.mode !== 'closed').length, 4);
+
+  const third = await workspace.openMany(owner, { urls: batchUrls('cc', 1), batchPauseMs: 0 }, now());
+  assert.equal(third.opened, 0);
+  assert.equal(third.skipped, 1);
+  assert.equal(archive.all().filter(item => item.mode !== 'closed').length, 4);
+});
+
+test('a permissive workflow guard cannot bypass guardBatch', async context => {
+  const { workspace, safety } = fixture(context);
+  safety.challenge({ owner, session: 'session-1', origin: 'https://www.xiaohongshu.com' });
+  let called = 0;
+  await assert.rejects(
+    workspace.openMany(owner, { urls: batchUrls('bypass', 2), newRound: true }, 1_000_000, {
+      guard: async () => { called += 1; }
+    }),
+    error => error.code === 'COOLDOWN'
+  );
+  assert.equal(called, 0);
 });
 
 test('an active cooldown rejects a whole open_many batch before any tab is reserved', async context => {
@@ -179,6 +231,37 @@ test('read_many stops scheduling when a challenge has set the cooldown', async c
   assert.equal(read.results[0].skipped, 'stopped');
 });
 
+test('a quota re-check after the guard refunds the navigation it charged', async context => {
+  const { workspace, bridge, safety, now } = fixture(context);
+  const seeded = 'c'.repeat(32), single = 'd'.repeat(32);
+  for (const who of [seeded, owner, single])
+    safety.selectProfile(who, { profile: 'fast', allowFast: true });
+  const nine = await workspace.openMany(seeded, {
+    urls: batchUrls('seed', 9), newRound: true, batchPauseMs: 0
+  }, now());
+  assert.equal(nine.opened, 9);
+
+  // The batch charges its navigation, then blocks in the workflow guard while an ordinary open
+  // takes the host's last slot. The re-check drops the claim; the charge must be returned.
+  let enterGuard, releaseGuard;
+  const entered = new Promise(resolve => { enterGuard = resolve; });
+  const gate = new Promise(resolve => { releaseGuard = resolve; });
+  const batch = workspace.openMany(owner, { urls: ['https://fixture.test/recheck/0'] }, now(), {
+    guard: async () => { enterGuard(); await gate; }
+  });
+  await entered;
+  await workspace.open(single, { url: 'https://fixture.test/single/0', name: '单开', new_round: true }, now());
+  releaseGuard();
+
+  const result = await batch;
+  assert.equal(result.opened, 0);
+  assert.equal(result.code, 'QUOTA_EXCEEDED');
+  assert.equal(result.sessions[0].skipped, 'quota');
+  // Nine seeded opens plus the single open remain in the window; the batch's charge is gone.
+  assert.equal(safety.status(owner).navigationsLastMinute, 10);
+  assert.equal(bridge.calls.filter(call => call.action === 'open').length, 10);
+});
+
 test('concurrent open_many across owners stays inside the host-wide 120/minute window', async context => {
   const { workspace, safety, bridge, now, advance } = fixture(context);
   safety.selectProfile(owner, { profile: 'fast', allowFast: true });
@@ -200,6 +283,8 @@ test('concurrent open_many across owners stays inside the host-wide 120/minute w
   assert.ok(capped, 'the 120/minute window never rejected a batch');
   assert.match(capped.error, /hard limit of 120\/minute/);
   assert.equal(capped.opened, 0);
+  // Nothing opened, so this is a whole-call rejection rather than a partial batch.
+  assert.notEqual(capped.partial, true);
   // Twelve full rounds of ten opens fill the window exactly; the next open is the one that
   // cannot be charged, so the host never records more than the hard cap.
   assert.equal(bridge.calls.filter(call => call.action === 'open').length, hardMaxNavigationsPerMinute);

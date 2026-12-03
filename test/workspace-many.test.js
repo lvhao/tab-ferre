@@ -81,6 +81,7 @@ function permissiveSafety() {
     status: () => ({ ok: true }),
     guardBatch: () => ({ profile: 'test', maxTabs: 10, maxDetailTabs: 10, navigationsPerMinute: 120 }),
     guardNavigation: async () => ({ profile: 'test', waitedMs: 0 }),
+    refundNavigation: () => ({ navigationsLastMinute: 0 }),
     assertNotStopped() {},
     assertHumanized() {},
     challenge: () => ({

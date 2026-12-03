@@ -94,8 +94,11 @@ export function createWorkspace({
   let reaping = false;
   // Host-wide open_many budget. Active tabs of every owner count toward it, and
   // `batchReserved` holds slots a batch has claimed but not yet backed with a session, so
-  // concurrent batches cannot both spend the same free slot.
+  // concurrent batches cannot both spend the same free slot. `ownerReserved` mirrors that
+  // bookkeeping per workflow so the selected profile's total tab budget also binds
+  // concurrent and consecutive batches of the same owner.
   let batchReserved = 0;
+  const ownerReserved = new Map();
 
   const sessions = () => archive.all();
   const active = () => sessions().filter(item => item.mode !== 'closed');
@@ -756,15 +759,19 @@ export function createWorkspace({
     if (!bridge.ws) throw fail('Extension offline', 503, codes.EXTENSION_OFFLINE);
     // Whole-batch safety gate, before any quota is reserved: profile validity, cooldown and
     // stop-all reject the batch as a unit. This runs even when a workflow supplies its own
-    // guard, so the internal seam can add checks but never bypass the governor.
+    // guard, so the internal seam can add checks but never bypass the governor. `maxTabs`
+    // from the result is the profile's total tab budget (safe 4 / balanced 7 / fast 10) and
+    // caps the seats below, including seats claimed by concurrent batches.
     const explicitGuard = typeof options.guard === 'function' ? options.guard : null;
-    safety.guardBatch({ owner, origin, tabs: urls.length });
+    const budget = safety.guardBatch({ owner, origin, tabs: urls.length });
     const concurrency = batchConcurrency(args.concurrency, urls.length, options);
     const maxTabs = Math.max(1, Math.min(
       manyMaxTabs, Number.isInteger(options.maxTabs) ? options.maxTabs : manyMaxTabs
     ));
     if (urls.length > maxTabs)
       throw fail(`This batch can open at most ${maxTabs} tabs`, 409, codes.QUOTA_EXCEEDED);
+    // Profiles may ask for less than the hard cap but never more.
+    const profileCap = Math.max(1, Math.min(maxTabs, budget.maxTabs));
     let round = activeRound(owner), fresh = false;
     if (args.newRound && round && round.created < started) {
       const ended = await closeRound(round.id, 'superseded');
@@ -785,17 +792,35 @@ export function createWorkspace({
     // The host-wide batch budget is shared by every concurrent open_many call: active tabs of
     // all owners count, and so do slots other batches have claimed. Reading the counters and
     // adding our reservation happen without an await in between, so two calls cannot both
-    // claim the same free slot. Whatever does not fit is returned as a partial result.
-    const capacity = Math.max(0, Math.min(maxTabs, manyMaxTabs - active().length - batchReserved));
-    const allowance = Math.min(urls.length, capacity);
+    // claim the same free slot. The owner-scoped budget does the same for the profile's total
+    // tab count: existing tabs of this workflow plus seats its other in-flight batches hold
+    // must stay inside profileCap. Whatever does not fit is returned as a partial result.
+    const seats = ownerReserved.get(owner) || 0;
+    const ownedTabs = () => active().filter(item => item.owner === owner).length;
+    const ownerRoom = Math.max(0, profileCap - ownedTabs() - seats);
+    const hostRoom = Math.max(0, Math.min(maxTabs, manyMaxTabs - active().length - batchReserved));
+    const allowance = Math.min(urls.length, ownerRoom, hostRoom);
     batchReserved += allowance;
+    if (allowance > 0) ownerReserved.set(owner, seats + allowance);
     let remaining = allowance, exhausted = allowance < urls.length;
     // Every actual open — and only an actual open, quota-skipped items never reach this
     // callback — charges one navigation to the safety token bucket first. A workflow guard,
     // when supplied, runs after the governor and can only add stops. A guard error halts the
     // batch; unopened items are returned as partial/skipped.
+    //
+    // open_many waits for pacing instead of failing on the first missing token: plan §3.5
+    // requires a check before every open with a wait when necessary. The deadline covers one
+    // full refill of the batch at the profile rate; the 120/minute window still rejects
+    // directly because waiting cannot make room inside a full rolling minute.
+    const pacingWaitMs = Math.min(
+      120_000,
+      Math.max(5_000, Math.ceil(urls.length * 60_000 / budget.navigationsPerMinute) + 1_000)
+    );
     const guard = async ({ action, count }) => {
-      await safety.guardNavigation(owner, { origin, count: action === 'open' ? count : 0 });
+      await safety.guardNavigation(owner, {
+        origin, count: action === 'open' ? count : 0,
+        ...(action === 'open' ? { waitMs: pacingWaitMs } : {})
+      });
       if (explicitGuard) await explicitGuard({ action, count });
     };
     const cleanup = args.cleanup || 'close_opened';
@@ -813,13 +838,16 @@ export function createWorkspace({
         for (let offset = 0; offset < size && next < urls.length; offset++) pending.push(next++);
         await Promise.all(pending.map(async index => {
           const url = urls[index], itemStarted = now();
-          let claimed = false;
-          // A claim stays inside batchReserved until the session exists, so a concurrent batch
-          // cannot reuse the slot while the guard or open is in flight.
+          let claimed = false, charged = false;
+          // A claim stays inside batchReserved/ownerReserved until the session exists, so a
+          // concurrent batch cannot reuse the slot while the guard or open is in flight.
           const release = () => {
             if (!claimed) return;
             claimed = false;
             batchReserved -= 1;
+            const left = (ownerReserved.get(owner) || 1) - 1;
+            if (left > 0) ownerReserved.set(owner, left);
+            else ownerReserved.delete(owner);
           };
           const skip = reason => {
             release();
@@ -832,23 +860,31 @@ export function createWorkspace({
           }
           // Quota is checked before the guard: an item that will not open must not charge a
           // per-navigation rate limiter.
-          if (active().length + batchReserved > manyMaxTabs) {
+          if (ownedTabs() + (ownerReserved.get(owner) || 0) > profileCap ||
+              active().length + batchReserved > manyMaxTabs) {
             exhausted = true;
             return skip('quota');
           }
           remaining -= 1;
           claimed = true;
           if (guard) {
-            try { await guard({ action: 'open', count: 1 }); }
+            try { await guard({ action: 'open', count: 1 }); charged = true; }
             catch (error) {
               halt = halt || { reason: 'guard', error: error.message, code: error.code || codes.ACTION_FAILED };
             }
           }
-          if (halt) return skip('stopped');
+          if (halt) {
+            if (charged) safety.refundNavigation(owner);
+            return skip('stopped');
+          }
           // A single open may have spent the room while the guard was waiting. Re-check the
-          // shared budget without an await and drop this claim instead of opening an 11th tab.
-          if (active().length + batchReserved > manyMaxTabs) {
+          // shared budgets without an await and drop this claim instead of opening a tab the
+          // profile/host cannot hold. The token charged above is returned: no navigation
+          // happened, so the window must not count it.
+          if (ownedTabs() + (ownerReserved.get(owner) || 0) > profileCap ||
+              active().length + batchReserved > manyMaxTabs) {
             exhausted = true;
+            if (charged) safety.refundNavigation(owner);
             return skip('quota');
           }
           try {
@@ -882,6 +918,9 @@ export function createWorkspace({
       // Give back the slots this call reserved but never handed to an open.
       if (remaining > 0) {
         batchReserved -= remaining;
+        const left = (ownerReserved.get(owner) || remaining) - remaining;
+        if (left > 0) ownerReserved.set(owner, left);
+        else ownerReserved.delete(owner);
         remaining = 0;
       }
     }
@@ -904,13 +943,17 @@ export function createWorkspace({
       };
     }
     const quotaStopped = exhausted && !halt;
+    const opened = entries.filter(item => item.ok).length;
+    // `partial` means some work landed and the rest did not. A halt with nothing opened is a
+    // whole-call rejection, not a partial result.
+    const partial = Boolean(halt) && opened > 0;
     return {
       ok: !halt && !quotaStopped, count: urls.length,
-      opened: entries.filter(item => item.ok).length,
+      opened,
       failed: entries.filter(item => !item.ok && !item.skipped).length,
       skipped: entries.filter(item => item.skipped).length,
       concurrency, elapsedMs: now() - startedAt, roundId: round.id, round: round.name,
-      ...(halt ? { stopped: true, partial: true, error: halt.error, code: halt.code } : {}),
+      ...(halt ? { stopped: true, ...(partial ? { partial: true } : {}), error: halt.error, code: halt.code } : {}),
       ...(quotaStopped ? {
         stopped: true, partial: true, code: codes.QUOTA_EXCEEDED,
         error: `Host batch quota reached: at most ${manyMaxTabs} active tabs`

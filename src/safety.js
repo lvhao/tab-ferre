@@ -225,6 +225,19 @@ export function createSafety({ stateDir = home, now = () => Date.now(), sleep = 
     }
   }
 
+  // Return a navigation reserved by guardNavigation that did not actually happen (open_many
+  // drops a claim when the quota moved while it waited for pacing). The window enforces only a
+  // count, so removing the newest slot is exact; tokens are clamped to the profile burst.
+  function refundNavigation(owner) {
+    const bucket = buckets.get(owner);
+    if (bucket) {
+      const chosen = profiles[bucket.profile] || profiles[defaultProfile];
+      bucket.tokens = Math.min(chosen.totalTabs, bucket.tokens + 1);
+    }
+    navigations.pop();
+    return { navigationsLastMinute: navigations.length };
+  }
+
   function selectProfile(owner, { profile = defaultProfile, allowFast = false } = {}) {
     const chosen = profileOf(profile, { allowFast });
     selected.set(owner, chosen.name);
@@ -280,6 +293,7 @@ export function createSafety({ stateDir = home, now = () => Date.now(), sleep = 
     status,
     guardBatch,
     guardNavigation,
+    refundNavigation,
     assertNotStopped,
     assertHumanized,
     selectProfile,
