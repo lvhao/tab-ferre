@@ -7,6 +7,7 @@ import { descriptions, inputs, newRoundSpec, roundNameSpec, schema, validateActi
 import { listSkills, runSkill } from './skills.js';
 import { maxSteps, runSteps } from './batch.js';
 import { closeManyProperties, openManyProperties, readManyProperties } from './many.js';
+import { workflowProperties } from './workflow.js';
 import { packageVersion, secret } from './config.js';
 import { lifecyclePolicy } from './lifecycle.js';
 
@@ -52,6 +53,8 @@ const allTools = [
   tool('read_many', 'Read up to 10 sessions in one call, in parallel and in input order. Each result is capped at maxChars (default 2000) and the batch at 100000 characters; challenge pages stop the batch immediately. One failing, loading or human-controlled tab does not stop the others.', readManyProperties),
   tool('close_many', 'Close up to 10 sessions in one call, in parallel. Human-controlled tabs are skipped by default; tabs that are already closed are reported as skipped. Returns closed/skipped/failed counts and one result per input session.', closeManyProperties),
   tool('open_many', 'Open up to 10 same-origin tabs in one call with optional referrer and keep-live. Optional ramp batch sizes and batchPauseMs stagger the first waves. Round and browser quotas are checked before any tab opens; the host-wide batch budget (10 active tabs, shared with concurrent calls) is reserved before each open, and URLs that do not fit are returned as skipped=quota with partial=true instead of over-opening. On any open failure the call stops and closes the tabs it opened (cleanup=close_opened). High-risk sites require a same-origin referrer.', openManyProperties),
+  tool('workflow', 'Run one bounded declarative pipeline (max 32 fixed steps, no JS or expressions) in its own dedicated round and return a digest with per-phase timings, counts, peak tabs, navigations, errors and partial reason. Step types: open, scroll, extract, open_batch, read_batch, close_batch, pause, assert. Variables are literal $names produced by earlier as fields; budgets, per-step timeouts and the built-in safety governor are mandatory. Digests contain snippets only; full bodies are written to a local artifact with redacted URLs.', workflowProperties),
+  tool('workflow_status', 'Fetch the stored digest for a workflow runId, including runs that have finished. Useful when a host tool timeout returns before a long workflow completes.', { runId: { type: 'string', pattern: '^[0-9a-f-]{36}$' } }),
   ...actionTools,
   tool('skills', 'List installed, versioned YAML skills.', {}),
   tool('run_skill', 'Run one installed name@version skill in your session.', {
@@ -64,7 +67,7 @@ const coreNames = new Set(['open','round_end','list','inspect','run','snapshot',
   .map(name => `tab_ferre_${name}`));
 coreNames.add('tab_ferre_extract');
 // Multi-tab work stays one tool call, so the batch primitives belong to the core surface.
-for (const name of ['read_many', 'close_many', 'open_many']) coreNames.add(`tab_ferre_${name}`);
+for (const name of ['read_many', 'close_many', 'open_many', 'workflow', 'workflow_status']) coreNames.add(`tab_ferre_${name}`);
 export function toolList(profile = 'full') {
   return profile === 'core' ? allTools.filter(item => coreNames.has(item.name)) : allTools;
 }

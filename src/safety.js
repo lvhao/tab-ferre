@@ -183,8 +183,11 @@ export function createSafety({ stateDir = home, now = () => Date.now(), sleep = 
   // 120/minute window.
   async function guardNavigation(owner, {
     origin, tabs = null, profile, humanize, allowFast = false, waitMs = 0, count = 1,
-    cooldownAll = false
+    cooldownAll = false, signal = null
   } = {}) {
+    const aborted = () => signal?.aborted === true;
+    const abortFailure = () => fail('Workflow wait cancelled or out of budget', 409, codes.STOPPED);
+    if (aborted()) throw abortFailure();
     const chosen = profile === undefined
       ? profiles[selected.get(owner)] || profiles[defaultProfile]
       : profileOf(profile, { allowFast });
@@ -214,6 +217,7 @@ export function createSafety({ stateDir = home, now = () => Date.now(), sleep = 
     for (;;) {
       // Synchronous reservation section. A long wait must not outlive a stop-all or a
       // cooldown that started while this caller was asleep.
+      if (aborted()) throw abortFailure();
       cooldownGate();
       if (stops.has(owner)) throw stoppedFailure();
       prune();
@@ -239,7 +243,10 @@ export function createSafety({ stateDir = home, now = () => Date.now(), sleep = 
           429, codes.RATE_LIMITED
         );
       const before = now();
-      await sleep(wait);
+      // The sleep is abortable so a workflow's budget/cancel and sibling halt do not have to
+      // wait out a full pacing refill. The test harness ignores the signal but can advance its
+      // virtual clock; either path re-checks every stop condition at the top of this loop.
+      await sleep(wait, signal ? { signal } : undefined);
       waitedMs += Math.max(0, now() - before);
     }
   }

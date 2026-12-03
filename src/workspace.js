@@ -417,7 +417,7 @@ export function createWorkspace({
       }));
     },
     async endRound(owner, args = {}) {
-      validate({}, args);
+      validate({}, args || {});
       const rounds = liveRounds(owner);
       if (!rounds.length) {
         safety.resume(owner);
@@ -442,7 +442,7 @@ export function createWorkspace({
       safety.resume(owner);
       return { closed: result.closed, failed: result.failed };
     },
-    async perform(actor, id, action, args) {
+    async perform(actor, id, action, args, options = {}) {
       const session = sessionFor(actor, id);
       session.lastUsed = now();
       if (!Object.hasOwn(inputs, action))
@@ -450,7 +450,8 @@ export function createWorkspace({
       // The raw-URL flag is internal only: it is a module-private symbol set by this process
       // for a workflow call, never decoded from client JSON, so an external caller cannot
       // request raw tokens. Object.hasOwn avoids inherited or truthy lookalikes.
-      const internal = Boolean(args && typeof args === 'object' && Object.hasOwn(args, internalRaw));
+      const internal = Boolean(options.internalRaw) ||
+        (args && typeof args === 'object' && Object.hasOwn(args, internalRaw));
       // Validate the client-visible shape first; `raw` is a host-only field the extension reads
       // and is added after validation so it can never be requested through a public schema.
       validateAction(action, args);
@@ -747,6 +748,9 @@ export function createWorkspace({
 
   workspace.openMany = async (owner, args, started, options = {}) => {
     validate(openManyProperties, args);
+    const waitSignal = options.signal || null;
+    const waitAbort = () => waitSignal?.aborted === true;
+    if (waitAbort()) throw fail('Workflow wait cancelled', 409, codes.STOPPED);
     const urls = args.urls.map(webUrl);
     const origin = urls[0].origin;
     if (urls.some(url => url.origin !== origin))
@@ -825,9 +829,9 @@ export function createWorkspace({
     const created = [], attempts = new Array(urls.length), entries = new Array(urls.length);
     try {
       for (const [wave, size] of rampWaves(args.ramp, concurrency, urls.length).entries()) {
-        if (halt || remaining <= 0) break;
+        if (halt || remaining <= 0 || waitAbort()) break;
         if (wave > 0 && pauseMs > 0) await sleep(pauseMs);
-        if (halt || remaining <= 0) break;
+        if (halt || remaining <= 0 || waitAbort()) break;
         const pending = [];
         for (let offset = 0; offset < size && next < urls.length; offset++) pending.push(next++);
         await Promise.all(pending.map(async index => {
@@ -866,7 +870,7 @@ export function createWorkspace({
           // workflow guard throwing) must refund exactly that charge.
           try {
             const grant = await safety.guardNavigation(owner, {
-              origin, count: 1, waitMs: pacingWaitMs, cooldownAll: true
+              origin, count: 1, waitMs: pacingWaitMs, cooldownAll: true, signal: waitSignal
             });
             charged = true;
             chargeId = grant.chargeId;

@@ -13,6 +13,7 @@ import { createRpc } from './rpc.js';
 import { createSafety } from './safety.js';
 import { buildId } from './runtime.js';
 import { createWorkspace } from './workspace.js';
+import { createWorkflow } from './workflow.js';
 import { scheduleUpdates } from './update.js';
 
 const logPath = join(home, 'host.log');
@@ -43,8 +44,10 @@ export async function nativeHost({
     catch (error) { log(`native write failed: ${error.message}`); }
   };
   const bridge = new NativeBridge(event => workspace?.bridgeEvent(event), { timeoutMs: policy.commandMs, send: sendNative });
-  workspace = createWorkspace({ archive, bridge, policy, now, safety: createSafety({ now }) });
-  const rpc = createRpc({ workspace });
+  const safety = createSafety({ now });
+  workspace = createWorkspace({ archive, bridge, policy, now, safety });
+  const workflow = createWorkflow({ workspace, safety, now });
+  const rpc = createRpc({ workspace, workflow });
   const status = () => ({
     online: true, ...workspace.status(), pid: process.pid, root, build,
     node: process.execPath, transport: 'native', pending, maintenance: Boolean(reservation())
