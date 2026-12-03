@@ -69,7 +69,7 @@ Use the smallest primitive that finishes the job. `workflow` is not a scripting 
 | `attribute` | For `attr` only: `href`, `src`, `alt`, `title` or `aria-label`; `value`, `style` and event attributes are not reachable |
 | `maxChars` | Per-field cap, 1-10000, default 1000 |
 
-- `limit` is 1-100 and defaults to 100; `truncated: true` means more elements matched than were returned. `frames` defaults to `top`; `all` walks child frames under the same 100-row cap.
+- `root` is a CSS selector of 1-2048 characters; `fields` holds 1-10 entries, and every `required` name must exist in `fields`. `limit` is 1-100 and defaults to 100; `truncated: true` means more elements matched than were returned. `frames` defaults to `top`; `all` walks child frames under the same 100-row cap.
 - A `href`/`src` value becomes an absolute HTTP(S) URL: credentials are stripped, credential query/hash parameters are replaced with `redacted`, and the value is cut to 2048 characters; `javascript:`, `data:` and unparsable values become `null`.
 - A missing value is `null` and its name is listed in the row's `missing`. `required` only sets `row.valid`; it never drops a row.
 - Password, file, one-time-code and payment inputs are never read; such fields are `null`.
@@ -142,7 +142,7 @@ Each step has a `type`, may set `as` (variable name, `[A-Za-z][A-Za-z0-9_-]{0,39
 
 | `type` | Required | Optional | Behavior |
 | --- | --- | --- | --- |
-| `open` | `url` | `name` | Opens one tab and counts one navigation; every workflow URL must share one origin |
+| `open` | `url` | `name` (1-24 characters) | Opens one tab and counts one navigation; every workflow URL must share one origin |
 | `scroll` | `session` (`$ref`) | `dy`, `dx`, `waitMs` | Humanized scroll, distance ≤4000 per axis, optional wait up to 10 seconds |
 | `extract` | `session`, `root`, `fields` | `limit`, `frames`, `required`, `append`, `dedupeBy` | Same semantics as the `extract` action. It keeps scrolling (1200 px + 400 ms) for up to 4 passes until `limit` is reached or a pass returns no rows; `append` merges a previous `as` result, `dedupeBy` drops duplicate values, and the chain holds at most 100 rows |
 | `open_batch` | `from` (`$rows`) or `urls` | `field` (default `href`), `batchSize` (default 10), `concurrency`, `ramp`, `referrer`, `keepLive`, `batchPauseMs`, `noRound`, `read` | Opens detail tabs in chunks of at most `batchSize`, shrunk to the free round/profile slots. Each chunk is all-or-nothing: a failed open stops the rest of that chunk and `close_opened` closes what it opened; later chunks continue. `read` runs `read_many` on the opened sessions and then closes them |
@@ -151,7 +151,7 @@ Each step has a `type`, may set `as` (variable name, `[A-Za-z][A-Za-z0-9_-]{0,39
 | `pause` | `ms` | | Waits 1-10000 ms |
 | `assert` | `from` (`$ref`), `atLeast` | | Fails the run when the referenced result has fewer than `atLeast` items (1-50) |
 
-Variables are literal `$name` references to earlier `as` results. `session`, `from` and `sessions` must be `$name`; `field` is a literal field name such as `href`. There are no expressions, arithmetic, conditions, loops or JavaScript: anything conditional is the agent's decision between separate calls.
+`read` on `open_batch` and `read_batch` takes `{maxChars, includeText, concurrency}` and is passed to `read_many`. Variables are literal `$name` references to earlier `as` results. `session`, `from` and `sessions` must be `$name`; `field` is a literal field name such as `href`. There are no expressions, arithmetic, conditions, loops or JavaScript: anything conditional is the agent's decision between separate calls.
 
 | Bound | Value |
 | --- | --- |

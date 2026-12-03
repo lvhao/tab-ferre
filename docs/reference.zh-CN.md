@@ -69,7 +69,7 @@ README 讲定位与快速开始；安装、修复、升级与卸载见 [INSTALL.
 | `attribute` | 仅 `attr` 使用：`href`、`src`、`alt`、`title` 或 `aria-label`；`value`、`style` 和事件属性不可达 |
 | `maxChars` | 单字段上限，1-10000，默认 1000 |
 
-- `limit` 为 1-100，默认 100；`truncated: true` 表示匹配数超过返回数。`frames` 默认 `top`；`all` 会遍历子 frame，但同样受 100 行总上限约束。
+- `root` 是 1-2048 字符的 CSS selector；`fields` 含 1-10 项，`required` 里的每个名字都必须存在于 `fields`。`limit` 为 1-100，默认 100；`truncated: true` 表示匹配数超过返回数。`frames` 默认 `top`；`all` 会遍历子 frame，但同样受 100 行总上限约束。
 - `href`/`src` 会解析为绝对 HTTP(S) URL：去除 userinfo，把凭据类 query/hash 参数替换为 `redacted`，再截到 2048 字符；`javascript:`、`data:` 和无法解析的值变成 `null`。
 - 缺失字段为 `null`，字段名记入该行的 `missing`。`required` 只影响 `row.valid`，不会丢弃该行。
 - 密码、文件、一次性验证码和支付输入不会被读取；这些字段为 `null`。
@@ -142,7 +142,7 @@ tab-ferre extract SESSION 'section.card' --fields '{
 
 | `type` | 必填 | 可选 | 行为 |
 | --- | --- | --- | --- |
-| `open` | `url` | `name` | 打开一个标签，计 1 次导航；所有 workflow URL 必须同源 |
+| `open` | `url` | `name`（1-24 字符） | 打开一个标签，计 1 次导航；所有 workflow URL 必须同源 |
 | `scroll` | `session`（`$ref`） | `dy`、`dx`、`waitMs` | 拟人滚动，单轴距离 ≤4000，可选等待最多 10 秒 |
 | `extract` | `session`、`root`、`fields` | `limit`、`frames`、`required`、`append`、`dedupeBy` | 语义同 `extract` 动作。未达到 `limit` 时会自行滚动（1200px + 400ms），最多 4 轮，直到达标或某一轮为空；`append` 合并前一个 `as` 结果，`dedupeBy` 去重，整条链最多 100 行 |
 | `open_batch` | `from`（`$rows`）或 `urls` | `field`（默认 `href`）、`batchSize`（默认 10）、`concurrency`、`ramp`、`referrer`、`keepLive`、`batchPauseMs`、`noRound`、`read` | 按每批最多 `batchSize` 打开详情，实际会缩减到轮次/档位的空闲槽位。每批 all-or-nothing：某个 open 失败会停止该批剩余打开，并由 `close_opened` 关闭本批已开标签；后续批继续。`read` 会对打开的会话执行 `read_many`，随后关闭 |
@@ -151,7 +151,7 @@ tab-ferre extract SESSION 'section.card' --fields '{
 | `pause` | `ms` | | 等待 1-10000ms |
 | `assert` | `from`（`$ref`）、`atLeast` | | 引用结果少于 `atLeast` 项（1-50）时让运行失败 |
 
-变量只能是引用前序 `as` 结果的字面量 `$name`。`session`、`from`、`sessions` 必须是 `$name`；`field` 是 `href` 这类字面字段名。没有表达式、算术、条件、循环或 JavaScript：任何条件判断都由 Agent 在多次调用之间决定。
+`open_batch` 和 `read_batch` 的 `read` 取 `{maxChars, includeText, concurrency}`，会传给 `read_many`。变量只能是引用前序 `as` 结果的字面量 `$name`。`session`、`from`、`sessions` 必须是 `$name`；`field` 是 `href` 这类字面字段名。没有表达式、算术、条件、循环或 JavaScript：任何条件判断都由 Agent 在多次调用之间决定。
 
 | 边界 | 值 |
 | --- | --- |
