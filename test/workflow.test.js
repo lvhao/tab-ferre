@@ -280,6 +280,72 @@ test('P2: an open_batch that no longer fits ends as a quota partial, not a fatal
   assert.equal(f.archive.all().filter(item => item.mode !== 'closed').length, 0);
 });
 
+test('P2: the safe profile budget shrinks a default open_batch after a feed', async context => {
+  const f = fixture(context);
+  const urls = Array.from({ length: 10 }, (_, index) => url(`/note/${index}`));
+  const digest = await run(f, { safety: { profile: 'safe' }, steps: [
+    { type: 'open', url: url('/explore'), as: 'feed' },
+    // safe allows four active tabs. Without batchSize the open_batch must request only the
+    // three slots the feed leaves, not a nine-tab batch that open_many's profile pre-check
+    // rejects as a whole. The seven that no longer fit are a quota partial.
+    { type: 'open_batch', urls, referrer: url('/explore') }
+  ] });
+  assert.equal(digest.ok, false);
+  assert.equal(digest.partial, true);
+  assert.equal(digest.reason, 'QUOTA_EXCEEDED');
+  assert.equal(digest.counts.opened, 4); // feed + three details
+  assert.equal(digest.counts.closed, 4);
+  const batch = digest.phases.find(phase => phase.type === 'open_batch');
+  assert.equal(batch.opened, 3);
+  assert.equal(batch.concurrency, 3);
+  assert.ok(digest.errors.some(item => item.code === 'QUOTA_EXCEEDED'));
+  assert.equal(f.archive.all().filter(item => item.mode !== 'closed').length, 0);
+});
+
+test('P2: the balanced profile budget shrinks a default open_batch after a feed', async context => {
+  const f = fixture(context);
+  const urls = Array.from({ length: 10 }, (_, index) => url(`/note/${index}`));
+  const digest = await run(f, { safety: { profile: 'balanced' }, steps: [
+    { type: 'open', url: url('/explore'), as: 'feed' },
+    { type: 'open_batch', urls, referrer: url('/explore') }
+  ] });
+  assert.equal(digest.ok, false);
+  assert.equal(digest.partial, true);
+  assert.equal(digest.reason, 'QUOTA_EXCEEDED');
+  assert.equal(digest.counts.opened, 7); // feed + six details
+  assert.equal(digest.phases.find(phase => phase.type === 'open_batch').opened, 6);
+  assert.ok(digest.errors.some(item => item.code === 'QUOTA_EXCEEDED'));
+});
+
+test('P2: a safe default open_batch with read chunks until every detail opens', async context => {
+  const f = fixture(context);
+  const urls = Array.from({ length: 10 }, (_, index) => url(`/detail/${index}`));
+  const digest = await run(f, { safety: { profile: 'safe' }, steps: [
+    { type: 'open', url: url('/explore'), as: 'feed' },
+    // Reads close each chunk, so the profile's three free detail slots are reused; the whole
+    // list opens even though it is larger than one safe batch.
+    { type: 'open_batch', urls, referrer: url('/explore'), read: { maxChars: 500 } }
+  ] });
+  assert.equal(digest.ok, true, JSON.stringify(digest.errors));
+  assert.equal(digest.counts.opened, 11);
+  assert.equal(digest.counts.read, 10);
+  assert.equal(digest.counts.closed, 11);
+  assert.equal(digest.detailNavigations, 10);
+  assert.equal(digest.peakTabs, 4);
+  assert.equal(f.archive.all().filter(item => item.mode !== 'closed').length, 0);
+});
+
+test('P2: phase concurrency reports the largest ramp wave, not the lane pool', async context => {
+  const f = fixture(context);
+  const digest = await run(f, { steps: [
+    { type: 'open', url: url('/explore'), as: 'feed' },
+    { type: 'open_batch', urls: Array.from({ length: 5 }, (_, index) => url(`/ramp/${index}`)),
+      batchSize: 5, ramp: [2, 3], referrer: url('/explore') }
+  ] });
+  assert.equal(digest.ok, true, JSON.stringify(digest.errors));
+  assert.equal(digest.phases.find(phase => phase.type === 'open_batch').concurrency, 3);
+});
+
 test('P2: a challenge during an open_batch read keeps challenge, cooldownUntil and swept counts', async context => {
   const f = fixture(context, {
     bridgeOptions: { onOpen: args => /note\/2/.test(args.url)

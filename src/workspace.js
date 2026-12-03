@@ -435,9 +435,11 @@ export function createWorkspace({
       const inRound = round
         ? active().filter(item => item.owner === owner && item.roundId === round.id).length
         : 0;
+      const ownerActive = active().filter(item => item.owner === owner).length;
       return {
         roundCap, inRound, roundRoom: Math.max(0, roundCap - inRound),
         roundCreated: round ? round.created : null,
+        ownerActive,
         globalTabs: policy.globalTabs, activeTabs: active().length,
         globalRoom: Math.max(0, policy.globalTabs - active().length)
       };

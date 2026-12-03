@@ -12,7 +12,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { webUrl } from './actions.js';
 import { home } from './config.js';
 import { codes, fail } from './errors.js';
-import { manyMaxTabs, redactUrl } from './many.js';
+import { manyMaxTabs, rampWaves, redactUrl } from './many.js';
 import { rawHrefsOf } from './workspace.js';
 import { profileOf } from './safety.js';
 
@@ -775,19 +775,34 @@ export function createWorkflow({
             // batchSize defaults to one full batch (maxBatch); concurrency only controls the
             // wave size inside that batch, never the grouping. The round may already hold a
             // feed, a kept-live tab or earlier batch results, so every chunk is also lowered to
-            // the slots actually free. Without that, openMany's all-or-nothing round pre-check
-            // would fail the whole step with QUOTA_EXCEEDED instead of opening what fits.
+            // the slots actually free. Without that, openMany's all-or-nothing pre-checks (round
+            // quota and the profile's total-tab budget) would fail the whole step with
+            // QUOTA_EXCEEDED instead of opening what fits.
             const requestedBatchSize = step.batchSize ?? maxBatch;
+            // The profile budget binds a batch just as hard as the round and host caps:
+            // open_many rejects a batch larger than the profile total before its own allowance
+            // logic can run. guardBatch with tabs:0 keeps the stop-all/cooldown checks and
+            // returns the same maxTabs open_many will apply.
+            const profileTabs = () => {
+              if (typeof safety.guardBatch !== 'function') return maxBatch;
+              return safety.guardBatch({
+                owner: ownerId, origin: definition.origin || definition.steps[0]?.url,
+                profile: definition.profile, allowFast: definition.allowFast, tabs: 0
+              }).maxTabs;
+            };
             const roundRoom = () => {
               if (typeof workspace.quota !== 'function') return maxBatch;
               const quota = workspace.quota(ownerId);
               // openMany supersedes an older round before opening; that round's tabs free up.
               const supersedes = !step.noRound && quota.roundCreated !== null && quota.roundCreated < startedAt;
               const roundRoom = supersedes ? quota.roundCap : quota.roundRoom;
+              const ownerActive = supersedes
+                ? Math.max(0, quota.ownerActive - quota.inRound) : quota.ownerActive;
+              const profileRoom = Math.max(0, profileTabs() - ownerActive);
               const globalRoom = supersedes
                 ? Math.max(0, quota.globalTabs - (quota.activeTabs - quota.inRound))
                 : quota.globalRoom;
-              return Math.max(0, Math.min(roundRoom, globalRoom));
+              return Math.max(0, Math.min(roundRoom, profileRoom, globalRoom));
             };
             const sessions = [];
             const batchFailures = [];
@@ -818,7 +833,10 @@ export function createWorkflow({
                 cleanupRemaining: () => cleanupRemainingMs(),
                 onChallenge: () => abort('CHALLENGE')
               });
-              batchConcurrency = Math.max(batchConcurrency, opened.concurrency || 1);
+              // With ramp, the phase reports its largest actual wave, not the configured lane
+              // pool; without ramp the wave is the whole chunk. This is what openMany runs.
+              batchConcurrency = Math.max(batchConcurrency,
+                ...rampWaves(step.ramp, step.concurrency ?? size, batch.length));
               const liveBefore = digest.counts.opened - digest.counts.closed;
               digest.navigations += opened.opened || 0;
               digest.detailNavigations += opened.opened || 0;
@@ -1079,6 +1097,11 @@ export function createWorkflow({
             digest.cooldownUntil = error.cooldownUntil || error.details?.cooldownUntil ||
               safety.status(ownerId).cooldownUntil || digest.cooldownUntil;
           }
+          // A cooldown can start mid-run (another owner's challenge); keep its timestamp even
+          // when the guard rejects a step before any tab opens.
+          if (error.code === codes.COOLDOWN)
+            digest.cooldownUntil = error.details?.cooldownUntil ||
+              safety.status(ownerId).cooldownUntil || digest.cooldownUntil;
           // The workspace challenge handler closes the round's sibling tabs before returning;
           // those closes belong to this run's counts, or opened-closed drifts by their number.
           digest.counts.closed += Number.isInteger(error.closedTabs) ? error.closedTabs : 0;

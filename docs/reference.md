@@ -190,7 +190,7 @@ Each phase object contains:
 | `startedAt` | string | ISO timestamp for the start of the phase |
 | `durationMs` | number | Phase duration |
 | `count` | number | Items the phase produced or handled (rows, sessions, closed tabs, …) |
-| `concurrency` | number | Parallel lanes the phase actually used; `1` for a single action |
+| `concurrency` | number | Largest parallel wave the phase actually used (ramp-aware); `1` for a single action |
 | `peakTabs` | number | Run peak tabs observed up to the end of the phase |
 | `navigations` | number | Navigations charged during the phase |
 | `errors` | array | Up to three phase errors |

@@ -190,7 +190,7 @@ claude mcp add --scope user --transport stdio tab-ferre -- "/绝对路径/node" 
 | `startedAt` | string | phase 开始的 ISO 时间戳 |
 | `durationMs` | number | phase 耗时 |
 | `count` | number | phase 产出或处理的条目数（行、会话、关闭标签等） |
-| `concurrency` | number | phase 实际使用的并行通道数；单动作固定为 `1` |
+| `concurrency` | number | phase 实际使用的最大并行波次（考虑 ramp）；单动作固定为 `1` |
 | `peakTabs` | number | 截至 phase 结束观察到的运行峰值标签数 |
 | `navigations` | number | 本 phase 计入的导航次数 |
 | `errors` | array | 最多三条 phase 错误 |
