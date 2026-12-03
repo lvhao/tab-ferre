@@ -1,7 +1,7 @@
 {
   "name": "tab-ferre",
   "version": "0.2.0",
-  "description": "A lightweight MCP plugin that ferries agent commands to concurrent browser tabs.",
+  "description": "Let your agent work in the Chrome you already use — and step in only where a human is needed.",
   "type": "module",
   "keywords": [
     "mcp",
