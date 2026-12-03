@@ -7,6 +7,9 @@ export function createRpc({ workspace }) {
     if (action === 'round_end') return workspace.endRound(owner, args);
     if (action === 'list') return workspace.list({ owner });
     if (action === 'open') return workspace.open(owner, args, started);
+    if (action === 'open_many') return workspace.openMany(owner, args, started);
+    if (action === 'read_many') return workspace.readMany({ owner }, args);
+    if (action === 'close_many') return workspace.closeMany({ owner }, args);
     if (action === 'inspect') return workspace.inspect({ owner }, session, args);
     return workspace.perform({ owner }, session, action, args);
   };
