@@ -17,7 +17,8 @@ function fixture({ corrupt = false } = {}) {
   mkdirSync(dist);
   const writeCommand = (path, text) => writeFileSync(path, `#!/bin/sh\n${text}\n`, { mode: 0o755 });
   const checksumTool = findExecutable('sha256sum') ? 'sha256sum' : 'shasum';
-  for (const name of ['mkdir', 'mktemp', 'rm', 'rmdir', 'awk', 'cp', 'tar', 'mv', checksumTool]) {
+  // GNU tar shells out to gzip on Linux; macOS bsdtar has gzip built in.
+  for (const name of ['mkdir', 'mktemp', 'rm', 'rmdir', 'awk', 'cp', 'tar', 'gzip', 'mv', checksumTool]) {
     const path = findExecutable(name);
     symlinkSync(path, join(bin, name));
   }
