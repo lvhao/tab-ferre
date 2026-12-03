@@ -674,6 +674,7 @@ export function createWorkspace({
       } catch (error) {
         if (error.code === codes.CHALLENGE) {
           challenge = true;
+          options.onChallenge?.(error);
           halt = halt || { reason: 'challenge', error: error.message, code: error.code };
         } else if (error.code === codes.HUMAN_CONTROL) {
           return { ...item, skipped: 'human', elapsedMs: now() - itemStarted };
@@ -917,6 +918,7 @@ export function createWorkspace({
             entries[index] = { index, id: session.id, url: redactUrl(url.href), ok: true, elapsedMs: now() - itemStarted };
           } catch (error) {
             release();
+            if (error.code === codes.CHALLENGE) options.onChallenge?.(error);
             halt = halt || (error.code === codes.CHALLENGE
               ? { reason: 'challenge', error: error.message, code: error.code }
               : { reason: 'open_failed', error: error.message, code: error.code || codes.ACTION_FAILED });

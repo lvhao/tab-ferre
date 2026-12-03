@@ -43,14 +43,23 @@ function memoryArchive() {
 // both a redacted href and a private raw href (the same contract as the extension), `read`
 // returns a long body that the digest must reduce to a snippet, and `scroll` advances the
 // virtual page. Optional hooks inject CHALLENGE or slow navigation waits.
-function fakeBridge({ onOpen, onRead, onExtract, rowHref, readText } = {}) {
+function fakeBridge({ onOpen, onRead, onExtract, onClose, rowHref, readText, slowOpen, slowOpenMs = 3000 } = {}) {
   const calls = [], pages = new Map();
   return {
     ws: {}, calls, pages,
-    async call(id, action, args = {}) {
+    async call(id, action, args = {}, options = {}) {
       calls.push({ id, action, args });
       if (action === 'open') {
         if (onOpen?.(args)) throw onOpen(args);
+        if (slowOpen?.(args.url)) {
+          await new Promise((resolve, reject) => {
+            const timer = setTimeout(resolve, slowOpenMs);
+            options.signal?.addEventListener('abort', () => {
+              clearTimeout(timer);
+              reject(Object.assign(new Error('aborted in flight'), { code: 'OUTCOME_UNKNOWN' }));
+            }, { once: true });
+          });
+        }
         pages.set(id, { url: args.url, scrolls: 0, rows: [] });
         return { mode: 'agent', windowId: 1 };
       }
@@ -76,7 +85,14 @@ function fakeBridge({ onOpen, onRead, onExtract, rowHref, readText } = {}) {
           text: readText ?? 'A'.repeat(5000), readyState: 'complete', truncated: true
         };
       }
-      if (action === 'close') return { mode: 'closed' };
+      if (action === 'close') {
+        if (onClose) {
+          const value = await onClose(id);
+          if (value instanceof Error) throw value;
+          return value || { mode: 'closed' };
+        }
+        return { mode: 'closed' };
+      }
       if (action === 'handoff') return { mode: 'human' };
       if (action === 'ungroup') return { mode: 'human', ungrouped: true };
       return { ok: true };
@@ -193,7 +209,7 @@ test('G fixture: one call extracts 50 links, reads and closes seven batches of n
   assert.equal(digest.counts.extracted, 50);
   assert.equal(digest.counts.opened, 51);
   assert.equal(digest.counts.read, 50);
-  assert.equal(digest.counts.closed, 50);
+  assert.equal(digest.counts.closed, 51);
   assert.equal(digest.navigations, 51);
   assert.equal(f.safety.status(owner).navigationsLastMinute, 51);
   assert.equal(digest.peakTabs, 10);
@@ -511,11 +527,12 @@ test('P0: cancelling during the final successful open still reports CANCELLED', 
   assert.equal(f.archive.all().filter(item => item.mode !== 'closed').length, 0);
 });
 
-test('P0-2: bare sensitive keys are redacted in errors, read snippets and artifacts', async context => {
+test('P0-2: prefixed and bare sensitive keys are redacted in errors, read snippets and artifacts', async context => {
   const errorToken = '{{SECRET_h4kd2m9q}}', readToken = '{{SECRET_p8vx3n5r}}';
+  const errorKeys = `prefix_xsec_token=${errorToken} my_token=${errorToken}2 auth_code=${errorToken}3`;
   const failing = fixture(context, {
     bridgeOptions: { onOpen: args => /note\/1/.test(args.url)
-      ? Object.assign(new Error(`blocked xsec_token=${errorToken}`), { code: 'ACTION_FAILED', status: 409 })
+      ? Object.assign(new Error(`blocked ${errorKeys}`), { code: 'ACTION_FAILED', status: 409 })
       : null }
   });
   const failed = await run(failing, { steps: [
@@ -523,20 +540,26 @@ test('P0-2: bare sensitive keys are redacted in errors, read snippets and artifa
     { type: 'open_batch', urls: [url('/note/1')], batchSize: 1, referrer: url('/explore') }
   ] });
   assert.equal(failed.ok, false);
-  assert.ok(!JSON.stringify(failed).includes(errorToken));
-  assert.ok(!readFileSync(failed.artifact, 'utf8').includes(errorToken));
+  for (const token of [`${errorToken}`, `${errorToken}2`, `${errorToken}3`]) {
+    assert.ok(!JSON.stringify(failed).includes(token));
+    assert.ok(!JSON.stringify(failed.phases).includes(token));
+    assert.ok(!readFileSync(failed.artifact, 'utf8').includes(token));
+  }
 
   const reading = fixture(context, {
-    bridgeOptions: { readText: `plain xsec_token=${readToken} end` }
+    bridgeOptions: { readText: `plain prefix_xsec_token=${readToken} my_token=${readToken}2 auth_code=${readToken}3 end` }
   });
   const read = await run(reading, { steps: [
     { type: 'open', url: url('/explore'), as: 'feed' },
     { type: 'open_batch', urls: [url('/detail/1')], batchSize: 1, referrer: url('/explore'), read: {} }
   ] });
   assert.equal(read.ok, true, JSON.stringify(read.errors));
-  assert.ok(!JSON.stringify(read).includes(readToken));
-  assert.ok(!readFileSync(read.artifact, 'utf8').includes(readToken));
+  for (const token of [`${readToken}`, `${readToken}2`, `${readToken}3`]) {
+    assert.ok(!JSON.stringify(read).includes(token));
+    assert.ok(!readFileSync(read.artifact, 'utf8').includes(token));
+  }
   assert.match(read.reads[0].snippet, /xsec_token=redacted/);
+  assert.match(read.reads[0].snippet, /auth_code=redacted/);
 });
 
 test('P1-7: an internal budget abort does not also report CANCELLED', async context => {
@@ -567,4 +590,112 @@ test('P0: cancelling during the last wave of open_batch still reports CANCELLED'
   assert.equal(digest.reason, 'CANCELLED');
   assert.deepEqual(digest.reasons, ['CANCELLED']);
   assert.equal(f.archive.all().filter(item => item.mode !== 'closed').length, 0);
+});
+
+test('P0-2: a cancel during final cleanup still marks the digest CANCELLED', async context => {
+  let entered, release;
+  const started = new Promise(resolve => { entered = resolve; });
+  const gate = new Promise(resolve => { release = resolve; });
+  const f = fixture(context, {
+    bridgeOptions: { onClose: async () => { entered(); await gate; return { mode: 'closed' }; } }
+  });
+  const runState = await f.workflow.run({ name: 'cleanup-cancel', async: true, steps: [
+    { type: 'open', url: url('/cleanup-cancel') }
+  ] });
+  await started;
+  const cancelling = f.workflow.status(runState.runId, { cancel: true });
+  assert.equal(cancelling.state, 'cancelling');
+  release();
+  const status = await settle(f, runState.runId);
+  assert.equal(status.ok, false);
+  assert.equal(status.partial, true);
+  assert.equal(status.reason, 'CANCELLED');
+  assert.deepEqual(status.reasons, ['CANCELLED']);
+});
+
+test('P0-3: a failed read item makes the workflow partial and is reported with its session', async context => {
+  let reads = 0;
+  const f = fixture(context, {
+    bridgeOptions: { onRead: () => (++reads === 2
+      ? Object.assign(new Error('read blocked'), { code: 'ACTION_FAILED' }) : null) }
+  });
+  const digest = await run(f, { steps: [
+    { type: 'open', url: url('/explore'), as: 'feed' },
+    { type: 'open_batch', urls: [url('/detail/1'), url('/detail/2')], batchSize: 2, referrer: url('/explore'), as: 'opened' },
+    { type: 'read_batch', from: '$opened', concurrency: 1 }
+  ] });
+  assert.equal(digest.ok, false);
+  assert.equal(digest.partial, true);
+  const readPhase = digest.phases.find(phase => phase.type === 'read_batch');
+  assert.equal(readPhase.count, 1);
+  assert.ok(readPhase.errors.length >= 1);
+  const error = digest.errors.find(item => item.type === 'read_batch');
+  assert.ok(error?.failures?.length >= 1);
+  assert.match(error.failures[0].session, /^[0-9a-f-]{36}$/);
+});
+
+test('P0-3: a persistent close failure is retried, reported and leaves a partial digest', async context => {
+  let closes = 0;
+  const f = fixture(context, {
+    bridgeOptions: { onClose: () => { closes++; return new Error('close blocked'); } }
+  });
+  const digest = await run(f, { steps: [
+    { type: 'open', url: url('/explore'), as: 'feed' },
+    { type: 'open_batch', urls: [url('/detail/1')], batchSize: 1, referrer: url('/explore'), as: 'opened' },
+    { type: 'close_batch', from: '$opened' }
+  ] });
+  assert.equal(digest.ok, false);
+  assert.equal(digest.partial, true);
+  // close_batch + one retry, plus the feed's endRound attempt.
+  assert.ok(closes >= 3);
+  assert.ok(digest.errors.some(item => item.type === 'close_batch' && item.failures?.length));
+  assert.ok(digest.counts.failed >= 1);
+  assert.ok(digest.phases.find(phase => phase.type === 'close_batch').errors.length >= 1);
+});
+
+test('P0-3: a failed open in a batch is partial and reports the failed URL', async context => {
+  const f = fixture(context, {
+    bridgeOptions: { onOpen: args => /note\/2/.test(args.url)
+      ? Object.assign(new Error('open blocked'), { code: 'ACTION_FAILED', status: 409 }) : null }
+  });
+  const digest = await run(f, { steps: [
+    { type: 'open', url: url('/explore'), as: 'feed' },
+    { type: 'open_batch', urls: [url('/note/1'), url('/note/2')], batchSize: 2, referrer: url('/explore') }
+  ] });
+  assert.equal(digest.ok, false);
+  assert.equal(digest.partial, true);
+  const error = digest.errors.find(item => item.type === 'open_batch');
+  assert.ok(error?.failures?.some(item => item.error.includes('open blocked')));
+});
+
+test('P0-4: a pause before open_batch does not supersede the feed round', async context => {
+  const f = fixture(context, { virtualPause: true });
+  const digest = await run(f, { steps: [
+    { type: 'open', url: url('/explore'), as: 'feed' },
+    { type: 'pause', ms: 1000 },
+    { type: 'open_batch', urls: [url('/detail/1')], batchSize: 1, referrer: url('/explore'), as: 'opened' },
+    { type: 'scroll', session: '$feed', dy: 100 }
+  ] });
+  assert.equal(digest.ok, true, JSON.stringify(digest.errors));
+  assert.equal(digest.phases.find(phase => phase.type === 'scroll').ok, true);
+  assert.equal(f.bridge.calls.filter(call => call.action === 'scroll').length, 1);
+});
+
+test('P1-5: a challenge aborts a sibling in-flight open instead of waiting for it', async context => {
+  const f = fixture(context, {
+    bridgeOptions: {
+      onOpen: args => /challenge/.test(args.url)
+        ? Object.assign(new Error('Challenge page detected'), { code: 'CHALLENGE', status: 409 }) : null,
+      slowOpen: url => /slow/.test(url),
+      slowOpenMs: 3000
+    }
+  });
+  const began = Date.now();
+  const digest = await run(f, { steps: [
+    { type: 'open', url: url('/explore'), as: 'feed' },
+    { type: 'open_batch', urls: [url('/challenge/1'), url('/slow/1')], batchSize: 2, referrer: url('/explore') }
+  ] });
+  assert.equal(digest.challenge, true);
+  assert.ok(Date.now() - began < 2000, `challenge did not abort the sibling open in time: ${Date.now() - began}ms`);
+  assert.equal(digest.partial, true);
 });
