@@ -102,6 +102,7 @@ export function createSafety({ stateDir = home, now = () => Date.now(), sleep = 
       cooldownUntil: iso(cooldownUntil),
       cooldownActive: cooldownActive(),
       cooldownReason: cooldownActive() ? cooldownReason || 'challenge' : null,
+      cooldownRemainingMs: cooldownActive() ? Math.max(0, cooldownUntil - now()) : 0,
       stopped: owner ? stops.has(owner) : false,
       navigationsLastMinute: navigations.length,
       ...(lastPersistError ? { persistError: lastPersistError } : {})

@@ -175,6 +175,7 @@ test('a challenge writes a 24h cooldown, stops the workflow, and only confirm cl
   assert.equal(status.stopped, true);
   assert.equal(status.cooldownUntil, new Date(until).toISOString());
   assert.equal(status.cooldownReason, 'challenge');
+  assert.equal(status.cooldownRemainingMs, cooldownMs);
   assert.equal(status.navigationsLastMinute, 0);
 
   // High-risk navigation hits the cooldown first; any other navigation is stopped for this
