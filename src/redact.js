@@ -59,14 +59,30 @@ const metadataSuffixes = [
 
 const tokenValueFollowers = new Set(['value', 'string', 'hash', 'secret', 'key']);
 
+// Singular forms let a plural key keep its meaning (`secrets`, `cookies`) and let metadata
+// flags stay metadata (`hasSecrets`, `tokenCounts`). Only one trailing `s`/`es` is removed.
+const singularCandidates = form => {
+  const out = [form];
+  if (form.endsWith('es')) out.push(form.slice(0, -2));
+  if (form.endsWith('s')) out.push(form.slice(0, -1));
+  return out;
+};
+
 // camelCase/PascalCase boundaries become separators before splitting on non-alphanumerics, so
 // `accessToken`, `XSRF-TOKEN` and `access%5Ftoken` (decoded by URLSearchParams) agree.
+// Array indices (`access_token[0]`, `token[0][1]`) and trailing numeric segments
+// (`token_0`, `code_0`) are dropped first: qs/PHP-style forms carry the same credential under
+// an indexed name, and keeping the index would hide it from the suffix rule.
 function keyParts(key) {
   const normalised = String(key ?? '')
+    .replace(/\[\d*\]/g, '')
     .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
     .toLowerCase();
   const segments = normalised.split(/[^a-z0-9]+/).filter(Boolean);
-  return { segments, snake: segments.join('_'), joined: segments.join('') };
+  while (segments.length > 1 && /^\d+$/.test(segments[segments.length - 1])) segments.pop();
+  const snake = segments.join('_');
+  const joined = segments.join('');
+  return { segments, snake, joined };
 }
 
 function isMetadataKey(snake, joined) {
@@ -74,16 +90,30 @@ function isMetadataKey(snake, joined) {
   // A complete credential key (token_value, access_key_id) is never metadata, even if a
   // suffix rule would otherwise look at it.
   if (exactKeys.has(snake) || exactKeys.has(joined)) return false;
-  if (metadataPrefixes.some(prefix => snake.startsWith(prefix))) return true;
-  return metadataSuffixes.some(suffix => snake.endsWith(suffix));
+  for (const form of singularCandidates(snake)) {
+    if (metadataKeys.has(form)) return true;
+    // A singular credential key (token, secret) is not a metadata suffix match.
+    if (exactKeys.has(form)) continue;
+    if (metadataPrefixes.some(prefix => form.startsWith(prefix))) return true;
+    if (metadataSuffixes.some(suffix => form.endsWith(suffix))) return true;
+  }
+  return false;
+}
+
+function isStrongSegment(segment) {
+  if (strongSegments.has(segment)) return true;
+  return segment.length > 1 && segment.endsWith('s') &&
+    strongSegments.has(segment.slice(0, -1));
 }
 
 export function sensitiveKey(key) {
   const { segments, snake, joined } = keyParts(key);
   if (!segments.length) return false;
   if (isMetadataKey(snake, joined)) return false;
-  if (segments.some(segment => strongSegments.has(segment))) return true;
+  if (segments.some(isStrongSegment)) return true;
   if (exactKeys.has(snake) || exactKeys.has(joined)) return true;
+  if (singularCandidates(snake).some(form => exactKeys.has(form))) return true;
+  if (singularCandidates(joined).some(form => exactKeys.has(form))) return true;
   if (sensitiveSuffixes.some(suffix => joined.endsWith(suffix))) return true;
   for (let i = 0; i < segments.length - 1; i += 1) {
     if ((segments[i] === 'token' || segments[i] === 'tokens') &&
@@ -154,10 +184,10 @@ function tryParseJson(text) {
 
 // Redact every balanced JSON object/array embedded in prose. Only outermost groups are
 // parsed: an inner group is part of its parent's parse, and parsing at every closing bracket
-// would make a deeply nested block quadratic. A group that is not valid JSON is left for the
-// key-based passes that follow.
+// would make a deeply nested block quadratic. A group that is not valid JSON is masked and
+// returned in `blocks` so the value-based passes can still process it.
 function redactJsonBlocks(text) {
-  if (!text.includes('{') && !text.includes('[')) return text;
+  if (!text.includes('{') && !text.includes('[')) return { text, blocks: [] };
   const frames = [];
   const groups = [];
   let inString = false;
@@ -179,19 +209,25 @@ function redactJsonBlocks(text) {
       if (!frames.length) groups.push({ start: frame.start, end: i });
     }
   }
-  if (!groups.length) return text;
+  if (!groups.length) return { text, blocks: [] };
+  // A valid JSON block is redacted here and its output must not be re-scanned by the
+  // header/key passes: doing so would let a header rule inside a string value break the JSON.
+  // Invalid blocks are masked as well and handed back for those passes.
+  const placeholders = [];
   const parts = [];
   let last = 0;
   for (const group of groups) {
     parts.push(text.slice(last, group.start));
-    const parsed = tryParseJson(text.slice(group.start, group.end + 1));
-    parts.push(parsed === PARSE_FAILED
-      ? text.slice(group.start, group.end + 1)
-      : JSON.stringify(redactDeep(parsed)));
+    const raw = text.slice(group.start, group.end + 1);
+    const parsed = tryParseJson(raw);
+    if (parsed === PARSE_FAILED) {
+      parts.push(`\u0000${placeholders.length}\u0000`);
+      placeholders.push(raw);
+    } else parts.push(JSON.stringify(redactDeep(parsed)));
     last = group.end + 1;
   }
   parts.push(text.slice(last));
-  return parts.join('');
+  return { text: parts.join(''), blocks: placeholders };
 }
 
 // One linear pass that records, for each opener, the index of its matching closer. A lookup
@@ -225,7 +261,7 @@ function buildBracketMap(text) {
 // (for example a template literal). The whole block is replaced, so no nested secret survives.
 // An unclosed block is replaced through the end of the text: fail closed rather than guess.
 function redactKeyedBlocks(text) {
-  const pattern = /(?<![A-Za-z0-9_$.-])(["']?)([A-Za-z_$][A-Za-z0-9_$.-]{0,255})\1(\s*:\s*)(?=[{[])/g;
+  const pattern = /(?<![A-Za-z0-9_$.-])(["']?)([A-Za-z_$][A-Za-z0-9_$.-]{0,255})\1(\s*[:=]\s*)(?=[{[])/g;
   let matches;
   let out = '';
   let last = 0;
@@ -269,6 +305,27 @@ const redactKeyColon = (match, keyQuote, key, separator, valueQuote) =>
 const redactKeyColonBare = (match, keyQuote, key, separator) =>
   sensitiveKey(key) ? `${keyQuote}${key}${keyQuote}${separator}${REDACTED}` : match;
 
+// Value-based passes for text that is not inside a valid JSON block. Order matters: URLs
+// first, then headers, then bare Bearer, then the key/value and key: value rules.
+function redactProse(text) {
+  return text
+    .replace(/https?:\/\/[^\s"'<>]+/gi, match => redactUrl(match))
+    // Header names keep their separator; the value stops at a comma/semicolon or line end so
+    // later fields on the same line survive.
+    .replace(/\b((?:proxy-)?authorization)(\s*[:=]\s*)(?!["'])[^\r\n,;"]+/gi,
+      (match, name, separator) => `${name}${separator}${REDACTED}`)
+    .replace(/\b((?:set-)?cookie)(\s*[:=]\s*)[^\r\n]+/gi,
+      (match, name, separator) => `${name}${separator}${REDACTED}`)
+    // Bare Bearer credentials: the scheme stays, the token does not.
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{4,}/gi, `Bearer ${REDACTED}`)
+    .replace(keyValueDouble, redactKeyValue)
+    .replace(keyValueSingle, redactKeyValue)
+    .replace(keyValueBare, redactKeyValueBare)
+    .replace(keyColonDouble, redactKeyColon)
+    .replace(keyColonSingle, redactKeyColon)
+    .replace(keyColonBare, redactKeyColonBare);
+}
+
 function redactString(text) {
   const trimmed = text.trim();
   if ((trimmed.startsWith('{') && trimmed.endsWith('}')) ||
@@ -276,26 +333,13 @@ function redactString(text) {
     const parsed = tryParseJson(trimmed);
     if (parsed !== PARSE_FAILED) return JSON.stringify(redactDeep(parsed));
   }
-  // Absolute URLs first: query/fragment credentials are handled with URL semantics.
-  let out = text.replace(/https?:\/\/[^\s"'<>]+/gi, match => redactUrl(match));
-  // Header names keep their separator; the value stops at a comma/semicolon or line end so
-  // later fields on the same line survive.
-  out = out
-    .replace(/\b((?:proxy-)?authorization)(\s*[:=]\s*)(?!["'])[^\r\n,;]+/gi,
-      (match, name, separator) => `${name}${separator}${REDACTED}`)
-    .replace(/\b((?:set-)?cookie)(\s*[:=]\s*)[^\r\n]+/gi,
-      (match, name, separator) => `${name}${separator}${REDACTED}`)
-    // Bare Bearer credentials: the scheme stays, the token does not.
-    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{4,}/gi, `Bearer ${REDACTED}`);
-  // JSON embedded in prose, then the non-JSON sensitive-key fallback.
-  out = redactKeyedBlocks(redactJsonBlocks(out));
-  return out
-    .replace(keyValueDouble, redactKeyValue)
-    .replace(keyValueSingle, redactKeyValue)
-    .replace(keyValueBare, redactKeyValueBare)
-    .replace(keyColonDouble, redactKeyColon)
-    .replace(keyColonSingle, redactKeyColon)
-    .replace(keyColonBare, redactKeyColonBare);
+  // Valid JSON blocks are already redacted and must not be re-scanned; prose around them and
+  // blocks that are not valid JSON still get the value-based passes.
+  const { text: scanned, blocks } = redactJsonBlocks(text);
+  if (!blocks.length) return redactKeyedBlocks(redactProse(scanned));
+  return redactKeyedBlocks(redactProse(scanned))
+    .replace(/\u0000(\d+)\u0000/g,
+      (match, index) => redactKeyedBlocks(redactProse(blocks[Number(index)] ?? '')));
 }
 
 export function redactText(value) {
@@ -316,6 +360,8 @@ function walk(value, depth, seen) {
   if (depth > redactMaxDepth) return REDACTED;
   if (typeof value === 'string') return redactText(value);
   if (typeof value === 'bigint') return value.toString();
+  // A function (including toJSON) would be executed by JSON.stringify; never carry it.
+  if (typeof value === 'function') return REDACTED;
   if (Array.isArray(value)) {
     if (seen.has(value)) return REDACTED;
     seen.add(value);
@@ -351,16 +397,39 @@ export function redactDeep(value) {
   catch { return REDACTED; }
 }
 
+// Reading a property on an untrusted object can throw (a hostile getter). Every read that can
+// reach caller-supplied data goes through this so `redactError` stays total. A throw is
+// distinguishable from an absent property: the former fails closed to the placeholder.
+const READ_THREW = Symbol('read-threw');
+function safeGet(object, key) {
+  try { return object[key]; } catch { return READ_THREW; }
+}
+
 // The error surface shared by batch results, digests and host replies. `code` and `hasSecret`
 // keep the producer's meaning; only `message` and the opaque `details` are redacted.
+// Idempotent: an already-redacted envelope has no `message`, so its `error` text is used and
+// re-redacting leaves it unchanged instead of blanking it.
 export function redactError(error, fallbackCode = 'ACTION_FAILED') {
   const source = error && typeof error === 'object' ? error : undefined;
-  const message = source ? source.message : error;
-  const result = {
-    error: redactText(message ?? '').slice(0, 500),
-    code: (source && source.code) || fallbackCode
-  };
-  if (source && source.hasSecret !== undefined) result.hasSecret = Boolean(source.hasSecret);
-  if (source && source.details !== undefined) result.details = redactDeep(source.details);
-  return result;
+  if (!source) {
+    return { error: redactText(error ?? '').slice(0, 500), code: fallbackCode };
+  }
+  try {
+    // Read the protocol fields first so a hostile message/details getter cannot cost them.
+    const code = safeGet(source, 'code');
+    const result = { error: '', code: (code === READ_THREW ? undefined : code) || fallbackCode };
+    let message = safeGet(source, 'message');
+    if (message === undefined) message = safeGet(source, 'error');
+    result.error = message === READ_THREW
+      ? REDACTED
+      : redactText(message ?? '').slice(0, 500);
+    const hasSecret = safeGet(source, 'hasSecret');
+    if (hasSecret !== undefined && hasSecret !== READ_THREW)
+      result.hasSecret = Boolean(hasSecret);
+    const details = safeGet(source, 'details');
+    if (details !== undefined && details !== READ_THREW) result.details = redactDeep(details);
+    return result;
+  } catch {
+    return { error: REDACTED, code: fallbackCode };
+  }
 }

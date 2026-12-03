@@ -322,6 +322,82 @@ test('AC-18 host corpus: the shared key rule agrees across URL, text, JSON and o
   });
 });
 
+test('QA r1 B: indexed and plural keys are credentials in URL, object and JSON form', () => {
+  // qs/PHP style: the same credential under an indexed name.
+  const url = redactUrl('https://e.org/x?access_token[0]=A&xsec_token[0]=B&token[0]=C' +
+    '&access_token_0=D');
+  for (const seed of ['A', 'B', 'C', 'D'])
+    assert.ok(!url.includes(`=${seed}`) && !url.includes(`%5D=${seed}`), `${seed}: ${url}`);
+  for (const key of ['access_token[0]', 'xsec_token[0]', 'token[0]', 'access_token_0',
+    'token_0', 'code_0', 'state_0'])
+    assert.equal(sensitiveKey(key), true, `${key} must be sensitive`);
+
+  const indexed = { 'access_token[0]': 'A', token_0: 'B', 'token[0][1]': 'C', code_0: 'D',
+    state_0: 'E', keep: 1 };
+  assert.deepEqual(redactDeep(indexed), {
+    'access_token[0]': REDACTED, token_0: REDACTED, 'token[0][1]': REDACTED,
+    code_0: REDACTED, state_0: REDACTED, keep: 1
+  });
+  const json = redactText('{"secrets":"A","codes":"B","keep":1}');
+  assert.deepEqual(JSON.parse(json), { secrets: REDACTED, codes: REDACTED, keep: 1 });
+
+  for (const key of ['secrets', 'passwords', 'cookies', 'sessions', 'tickets', 'states',
+    'codes', 'sigs', 'access_tokens'])
+    assert.equal(sensitiveKey(key), true, `${key} must be sensitive`);
+
+  // Plural forms must not drag the non-credential corpus along.
+  for (const key of ['statusCode', 'sortKey', 'coupon_code', 'sessionCount', 'country_code',
+    'tokenCount', 'tokenType', 'hasSecrets', 'tokenCounts', 'statuses', 'estates'])
+    assert.equal(sensitiveKey(key), false, `${key} must not be sensitive`);
+});
+
+test('QA r1 N1: a valid JSON block stays parseable and keeps non-credential fields', () => {
+  const out = redactText('prefix {"note":"Authorization: Bearer SEED","keep":1} suffix');
+  assert.equal(out, 'prefix {"note":"Authorization: ' + REDACTED + '","keep":1} suffix');
+  const parsed = JSON.parse(out.slice(out.indexOf('{'), out.lastIndexOf('}') + 1));
+  assert.deepEqual(parsed, { note: `Authorization: ${REDACTED}`, keep: 1 });
+});
+
+test('QA r1 N6: a sensitive key assigned a JSON block is redacted', () => {
+  assert.equal(redactText('token={"value":"SEED"}'), `token=${REDACTED}`);
+  assert.equal(redactText('token={"value": SEED}'), `token=${REDACTED}`);
+  assert.equal(redactText('token = {"value":"SEED"}'), `token = ${REDACTED}`);
+});
+
+test('QA r1 N2: functions are replaced, never executed or carried into JSON', () => {
+  const value = { data: { toJSON() { return 'SEED'; }, keep: 1 } };
+  const out = redactDeep(value);
+  assert.equal(typeof out.data.toJSON, 'string');
+  assert.equal(out.data.toJSON, REDACTED);
+  assert.equal(out.data.keep, 1);
+  assert.doesNotThrow(() => JSON.stringify(out));
+  assert.ok(!JSON.stringify(out).includes('SEED'));
+  assert.equal(redactDeep({ fn() { return 1; } }).fn, REDACTED);
+});
+
+test('QA r1 N3: hostile getters fail closed instead of throwing', () => {
+  const hostileMessage = { code: 'C', get message() { throw new Error('boom'); } };
+  assert.deepEqual(redactError(hostileMessage), { error: REDACTED, code: 'C' });
+
+  const hostileDetails = Object.assign(new Error('plain'), { code: 'D' });
+  Object.defineProperty(hostileDetails, 'details', {
+    enumerable: true, get() { throw new Error('boom'); }
+  });
+  assert.deepEqual(redactError(hostileDetails), { error: 'plain', code: 'D' });
+
+  assert.doesNotThrow(() => redactError({ get message() { throw new Error('x'); } }));
+});
+
+test('QA r1 N4: redactError is idempotent and does not blank an already redacted error', () => {
+  const once = redactError(Object.assign(new Error(`token=${tok('A')}`), {
+    code: 'C', hasSecret: true, details: { token: tok('B') }
+  }));
+  assert.equal(once.error, `token=${REDACTED}`);
+  const twice = redactError(once);
+  assert.deepEqual(twice, once);
+  assert.equal(twice.error, `token=${REDACTED}`);
+});
+
 test('failure paths: bad input is returned safely and never throws', () => {
   assert.equal(redactUrl(undefined), undefined);
   assert.equal(redactUrl(null), null);
