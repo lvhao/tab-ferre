@@ -57,6 +57,70 @@ test('the safe token bucket allows its burst, then rejects until it refills', as
   assert.equal(allowed.navigationsLastMinute, 5);
 });
 
+test('concurrent waiters cannot overdraw the bucket', async () => {
+  const stateDir = mkdtempSync(join(tmpdir(), 'tab-ferre-safety-concurrent-'));
+  let current = 1_000_000;
+  // Every requested wait advances the virtual clock, so concurrent waiters interleave the
+  // same way real timers would while the test stays deterministic and fast.
+  const safety = createSafety({ stateDir, now: () => current, sleep: async () => { current += 5_000; } });
+  try {
+    const origin = 'https://example.org';
+    for (let index = 0; index < profiles.safe.totalTabs; index++)
+      await safety.guardNavigation(owner, { origin });
+    const started = current;
+    const grants = [];
+    await Promise.all(Array.from({ length: 12 }, () =>
+      safety.guardNavigation(owner, { origin, waitMs: 300_000 }).then(result => {
+        grants.push({ at: current, waitedMs: result.waitedMs });
+        return result;
+      })));
+    assert.equal(grants.length, 12);
+    // The bucket invariant at every grant: burst plus refill since the drain. The old
+    // wait-then-push path granted all 12 at once and breaks this bound.
+    for (const [index, grant] of [...grants].sort((left, right) => left.at - right.at).entries()) {
+      const allowed = profiles.safe.totalTabs +
+        profiles.safe.navigationsPerMinute * (grant.at - started) / 60_000;
+      assert.ok(index + 1 <= allowed + 1e-9,
+        `grant ${index + 1} at +${grant.at - started}ms exceeds the safe budget (${allowed})`);
+    }
+    assert.ok(grants.some(grant => grant.waitedMs > 0));
+    assert.ok(safety.status(owner).navigationsLastMinute <= hardMaxNavigationsPerMinute);
+  } finally {
+    rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test('a waiting navigation aborts when a challenge stops the workflow', async () => {
+  const stateDir = mkdtempSync(join(tmpdir(), 'tab-ferre-safety-stopwait-'));
+  let current = 1_000_000;
+  let safety;
+  safety = createSafety({
+    stateDir, now: () => current,
+    sleep: async () => { current += 5_000; safety.stop(owner, { reason: 'challenge' }); }
+  });
+  try {
+    for (let index = 0; index < profiles.safe.totalTabs; index++)
+      await safety.guardNavigation(owner, { origin: 'https://example.org' });
+    await assert.rejects(
+      safety.guardNavigation(owner, { origin: 'https://example.org', waitMs: 60_000 }),
+      error => error.code === 'STOPPED'
+    );
+  } finally {
+    rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test('concurrent non-waiting requests cannot overdraw the last token', async () => {
+  const { safety } = fixture();
+  for (let index = 0; index < profiles.safe.totalTabs - 1; index++)
+    await safety.guardNavigation(owner, { origin: 'https://example.org' });
+  const results = await Promise.allSettled(Array.from({ length: 5 }, () =>
+    safety.guardNavigation(owner, { origin: 'https://example.org' })));
+  assert.equal(results.filter(result => result.status === 'fulfilled').length, 1);
+  assert.equal(results.filter(result =>
+    result.status === 'rejected' && result.reason.code === 'RATE_LIMITED').length, 4);
+});
+
 test('the 120/minute hard cap is host-wide and rejects directly', async () => {
   const { safety } = fixture();
   for (let index = 0; index < 12; index++) {
@@ -110,13 +174,21 @@ test('a challenge writes a 24h cooldown, stops the workflow, and only confirm cl
   assert.equal(status.cooldownActive, true);
   assert.equal(status.stopped, true);
   assert.equal(status.cooldownUntil, new Date(until).toISOString());
+  assert.equal(status.cooldownReason, 'challenge');
   assert.equal(status.navigationsLastMinute, 0);
 
   // High-risk navigation hits the cooldown first; any other navigation is stopped for this
   // workflow; another owner may still work on ordinary sites.
   await assert.rejects(
     safety.guardNavigation(owner, { origin: 'https://www.xiaohongshu.com' }),
-    error => error.code === 'COOLDOWN' && /safety clear --confirm/.test(error.message)
+    error => {
+      assert.equal(error.code, 'COOLDOWN');
+      assert.match(error.message, /safety clear --confirm/);
+      assert.equal(error.details.reason, 'challenge');
+      assert.equal(error.details.cooldownUntil, info.cooldownUntil);
+      assert.ok(error.details.remainingMs > 0 && error.details.remainingMs <= cooldownMs);
+      return true;
+    }
   );
   await assert.rejects(
     safety.guardNavigation(owner, { origin: 'https://example.org' }),
@@ -143,7 +215,10 @@ test('a challenge writes a 24h cooldown, stops the workflow, and only confirm cl
   const cleared = restarted.clear({ confirm: true });
   assert.equal(cleared.cooldownActive, false);
   assert.equal(cleared.cooldownUntil, null);
-  assert.equal(restarted.stopped(owner), false);
+  // The stop belongs to the workflow, not the cooldown: clearing on any host does not
+  // resume the challenged owner.
+  assert.equal(safety.stopped(owner), true);
+  safety.resume(owner);
   await restarted.guardNavigation(other, { origin: 'https://www.xiaohongshu.com' });
   assert.equal(JSON.parse(readFileSync(join(stateDir, 'safety.json'), 'utf8')).cooldownUntil, null);
 
@@ -154,6 +229,21 @@ test('a challenge writes a 24h cooldown, stops the workflow, and only confirm cl
   assert.equal(restarted.status(other).stopped, true);
   restarted.resume(other);
   await restarted.guardNavigation(other, { origin: 'https://www.xiaohongshu.com' });
+});
+
+test('clear removes only the cooldown; stop-all stays until the workflow resumes', async () => {
+  const { safety } = fixture();
+  safety.challenge({ owner, session: 'session-1', origin: 'https://www.xiaohongshu.com' });
+  assert.equal(safety.stopped(owner), true);
+  const cleared = safety.clear({ confirm: true });
+  assert.equal(cleared.cooldownActive, false);
+  assert.equal(cleared.cooldownReason, null);
+  assert.equal(safety.stopped(owner), true);
+  await assert.rejects(safety.guardNavigation(owner, { origin: 'https://example.org' }),
+    error => error.code === 'STOPPED');
+  safety.resume(owner);
+  assert.equal(safety.stopped(owner), false);
+  await safety.guardNavigation(owner, { origin: 'https://example.org' });
 });
 
 test('stop-all can be driven directly by a workflow and resumed with the round', async () => {

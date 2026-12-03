@@ -95,7 +95,10 @@ export async function nativeHost({
           reply({ value });
         } finally { pending--; }
       } catch (error) {
-        reply({ error: error.message, code: error.code || codes.ACTION_FAILED, status: error.status || 500 });
+        reply({
+          error: error.message, code: error.code || codes.ACTION_FAILED, status: error.status || 500,
+          ...(error.details ? { details: error.details } : {})
+        });
       }
     });
     socket.on('data', chunk => {

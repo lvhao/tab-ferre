@@ -43,8 +43,12 @@ export function client(owner) {
       catch (error) { finish(fail(error.message, 503, codes.DAEMON_OFFLINE)); }
     });
     const decode = createFrameDecoder(message => {
-      if (message.error) finish(fail(message.error, message.status || 500, message.code || codes.ACTION_FAILED));
-      else finish(null, message.value);
+      if (message.error) {
+        const error = fail(message.error, message.status || 500, message.code || codes.ACTION_FAILED);
+        // Structured safety fields (cooldown reason/remaining) ride along with the error.
+        if (message.details !== undefined) error.details = message.details;
+        finish(error);
+      } else finish(null, message.value);
     });
     socket.on('data', chunk => {
       try { decode(chunk); }

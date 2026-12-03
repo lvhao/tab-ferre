@@ -21,11 +21,20 @@ function memoryArchive() {
   };
 }
 function fakeBridge() {
-  const calls = [], failures = new Map();
+  const calls = [], failures = new Map(), nextFailures = new Map(), holds = new Map();
   return {
     ws: {},
     calls,
     fail(session, action, error) { failures.set(`${session}\0${action}`, error); },
+    failNext(action, error) { nextFailures.set(action, error); },
+    hold(session, action) {
+      const key = `${session}\0${action}`;
+      let release, started;
+      const startedPromise = new Promise(resolve => { started = resolve; });
+      const gate = new Promise(resolve => { release = resolve; });
+      holds.set(key, { gate, started });
+      return { started: startedPromise, release };
+    },
     async call(session, action, args = {}) {
       calls.push({ session, action, args });
       const key = `${session}\0${action}`;
@@ -33,6 +42,17 @@ function fakeBridge() {
         const error = failures.get(key);
         failures.delete(key);
         throw error;
+      }
+      if (nextFailures.has(action)) {
+        const error = nextFailures.get(action);
+        nextFailures.delete(action);
+        throw error;
+      }
+      const hold = holds.get(key);
+      if (hold) {
+        holds.delete(key);
+        hold.started();
+        await hold.gate;
       }
       if (action === 'open') return { mode: 'agent', windowId: 1, keepLive: Boolean(args.keepLive) };
       if (action === 'close') return { mode: 'closed' };
@@ -46,6 +66,10 @@ function fakeBridge() {
     }
   };
 }
+const challengeError = () => Object.assign(
+  new Error('Challenge page detected; the tab has been handed off to the human'),
+  { code: 'CHALLENGE', status: 409 }
+);
 function fixture(context, env = {}) {
   const archive = memoryArchive(), bridge = fakeBridge();
   let current = 1_000_000;
@@ -84,6 +108,10 @@ test('a CHALLENGE stops the workflow, hands off, closes siblings and writes cool
   assert.equal(failure.partial, true);
   assert.equal(failure.stopped, true);
   assert.ok(Date.parse(failure.cooldownUntil) > now());
+  assert.equal(failure.details.reason, 'challenge');
+  assert.equal(failure.details.cooldownUntil, failure.cooldownUntil);
+  assert.ok(failure.details.remainingMs > 0);
+  assert.equal(failure.details.stopped, true);
   assert.match(failure.message, /safety stop-all active/);
 
   assert.equal((await workspace.inspect({ owner }, challenged.id)).mode, 'human');
@@ -215,8 +243,75 @@ test('the cooldown blocks high-risk navigation from another connection', async c
   assert.ok(await workspace.perform({ owner: other }, otherTab.id, 'snapshot', {}));
   await assert.rejects(
     workspace.perform({ owner: other }, otherTab.id, 'navigate', { url: 'https://www.xiaohongshu.com/other' }),
-    error => error.code === 'COOLDOWN'
+    error => error.code === 'COOLDOWN' && error.details.reason === 'challenge' &&
+      error.details.remainingMs > 0
   );
   await assert.rejects(workspace.perform({ owner: other }, otherTab.id, 'reload', {}),
     error => error.code === 'COOLDOWN');
+});
+
+test('a sibling that is busy during a challenge is closed once its action ends', async context => {
+  const { workspace, bridge, now } = fixture(context);
+  const challenged = await workspace.open(owner, {
+    url: 'https://www.xiaohongshu.com/explore', name: '甲', new_round: true
+  }, now());
+  const sibling = await workspace.open(owner, { url: 'https://www.xiaohongshu.com/explore/2' }, now());
+  const hold = bridge.hold(sibling.id, 'snapshot');
+  const pending = workspace.perform({ owner }, sibling.id, 'snapshot', {});
+  await hold.started;
+  bridge.fail(challenged.id, 'snapshot', challengeError());
+  await assert.rejects(workspace.perform({ owner }, challenged.id, 'snapshot', {}),
+    error => error.code === 'CHALLENGE');
+
+  // The busy tab cannot be closed mid-action, but it is queued instead of leaked.
+  assert.equal((await workspace.inspect({ owner }, sibling.id)).mode, 'agent');
+  hold.release();
+  await pending;
+  await workspace.sweep();
+  assert.equal((await workspace.inspect({ owner }, sibling.id)).mode, 'closed');
+  assert.ok(bridge.calls.some(call => call.session === sibling.id && call.action === 'close'));
+});
+
+test('a CHALLENGE during open hands the opening tab off', async context => {
+  const { workspace, bridge, safety, now } = fixture(context);
+  bridge.failNext('open', challengeError());
+  let failure;
+  await assert.rejects(
+    workspace.open(owner, { url: 'https://www.xiaohongshu.com/explore', name: '甲', new_round: true }, now()),
+    error => { failure = error; return error.code === 'CHALLENGE'; }
+  );
+  const opened = bridge.calls.find(call => call.action === 'open');
+  assert.ok(opened);
+  assert.ok(bridge.calls.some(call => call.session === opened.session && call.action === 'handoff'));
+  assert.equal((await workspace.inspect({ owner }, opened.session)).mode, 'human');
+  assert.equal(failure.partial, true);
+  assert.equal(failure.details.reason, 'challenge');
+  assert.equal(safety.status(owner).cooldownActive, true);
+});
+
+test('a CHALLENGE during navigate hands the tab off like other actions', async context => {
+  const { workspace, bridge, now } = fixture(context);
+  const tab = await workspace.open(owner, {
+    url: 'https://www.xiaohongshu.com/explore', name: '甲', new_round: true
+  }, now());
+  bridge.fail(tab.id, 'navigate', challengeError());
+  await assert.rejects(
+    workspace.perform({ owner }, tab.id, 'navigate', { url: 'https://www.xiaohongshu.com/next' }),
+    error => error.code === 'CHALLENGE'
+  );
+  assert.ok(bridge.calls.some(call => call.session === tab.id && call.action === 'handoff'));
+  assert.equal((await workspace.inspect({ owner }, tab.id)).mode, 'human');
+});
+
+test('clearing the cooldown does not resume a stopped workflow', async context => {
+  const { workspace, safety, now } = fixture(context);
+  const tab = await workspace.open(owner, { url: 'https://example.org', name: '停止', new_round: true }, now());
+  safety.challenge({ owner, session: tab.id, origin: 'https://example.org' });
+  assert.equal(safety.stopped(owner), true);
+  assert.equal(workspace.safetyClear({ owner }, { confirm: true }).cooldownActive, false);
+  assert.equal(safety.stopped(owner), true);
+  await assert.rejects(workspace.perform({ owner }, tab.id, 'snapshot', {}),
+    error => error.code === 'STOPPED');
+  await workspace.endRound(owner);
+  assert.equal(safety.stopped(owner), false);
 });

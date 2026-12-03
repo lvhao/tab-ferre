@@ -122,7 +122,13 @@ export async function mcp() {
     } catch (error) {
       return {
         isError: true,
-        content: [{ type: 'text', text: JSON.stringify({ error: error.message, code: error.code || 'ACTION_FAILED' }) }]
+        content: [{
+          type: 'text',
+          text: JSON.stringify({
+            error: error.message, code: error.code || 'ACTION_FAILED',
+            ...(error.details !== undefined ? { details: error.details } : {})
+          })
+        }]
       };
     }
   });

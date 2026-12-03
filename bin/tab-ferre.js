@@ -478,7 +478,15 @@ try {
   if (result !== undefined) console.log(typeof result === 'string' ? result : JSON.stringify(result, null, 2));
 } catch (error) {
   if (args.includes('--json') || args.includes('--json=true'))
-    console.log(JSON.stringify({ ok: false, state: 'failed', code: error.code || 'INSTALL_FAILED', error: error.message }));
-  else console.error(`tab-ferre: ${error.code ? `[${error.code}] ` : ''}${error.message}`);
+    console.log(JSON.stringify({
+      ok: false, state: 'failed', code: error.code || 'INSTALL_FAILED', error: error.message,
+      ...(error.details !== undefined ? { details: error.details } : {})
+    }));
+  else {
+    console.error(`tab-ferre: ${error.code ? `[${error.code}] ` : ''}${error.message}`);
+    // Keep the structured safety fields visible without changing the one-line error format.
+    if (error.details !== undefined)
+      console.error(JSON.stringify({ code: error.code || 'ACTION_FAILED', details: error.details }));
+  }
   process.exitCode = 1;
 }

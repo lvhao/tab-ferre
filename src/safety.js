@@ -1,6 +1,6 @@
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { setTimeout as sleep } from 'node:timers/promises';
+import { setTimeout as delay } from 'node:timers/promises';
 import { home } from './config.js';
 import { codes, fail } from './errors.js';
 import { readJson, writeJson } from './files.js';
@@ -40,10 +40,11 @@ export function profileOf(name = defaultProfile, { allowFast = false } = {}) {
 // Host-wide safety state. The cooldown is persisted in ~/.tab-ferre/safety.json and can only
 // be removed through `safety clear --confirm` (a human decision). Stop-all is in memory: it
 // belongs to the challenged workflow and ends with that round, while the cooldown outlives it.
-export function createSafety({ stateDir = home, now = () => Date.now() } = {}) {
+export function createSafety({ stateDir = home, now = () => Date.now(), sleep = delay } = {}) {
   const statePath = join(stateDir, stateFileName);
   const record = readJson(statePath, null);
   let cooldownUntil = Number.isFinite(record?.cooldownUntil) ? record.cooldownUntil : 0;
+  let cooldownReason = cooldownUntil > now() ? (typeof record?.reason === 'string' ? record.reason : 'challenge') : '';
   let lastPersistError = null;
   const stops = new Map();
   const selected = new Map();
@@ -66,10 +67,20 @@ export function createSafety({ stateDir = home, now = () => Date.now() } = {}) {
       return false;
     }
   };
-  const cooldownFailure = () => fail(
-    `Safety cooldown is active until ${iso(cooldownUntil)} after a challenge; a human must run tab-ferre safety clear --confirm`,
-    429, codes.COOLDOWN
-  );
+  const cooldownFailure = () => {
+    const error = fail(
+      `Safety cooldown is active until ${iso(cooldownUntil)} after a challenge; a human must run tab-ferre safety clear --confirm`,
+      429, codes.COOLDOWN
+    );
+    // Structured fields survive the host socket so the agent can report the reason and the
+    // remaining time without parsing the message.
+    error.details = {
+      reason: cooldownReason || 'challenge',
+      cooldownUntil: iso(cooldownUntil),
+      remainingMs: Math.max(0, cooldownUntil - now())
+    };
+    return error;
+  };
   const stoppedFailure = () => fail(
     'Safety stop-all is active after a challenge; close or hand off tabs, then end the round',
     409, codes.STOPPED
@@ -90,6 +101,7 @@ export function createSafety({ stateDir = home, now = () => Date.now() } = {}) {
       hardMaxNavigationsPerMinute,
       cooldownUntil: iso(cooldownUntil),
       cooldownActive: cooldownActive(),
+      cooldownReason: cooldownActive() ? cooldownReason || 'challenge' : null,
       stopped: owner ? stops.has(owner) : false,
       navigationsLastMinute: navigations.length,
       ...(lastPersistError ? { persistError: lastPersistError } : {})
@@ -129,10 +141,33 @@ export function createSafety({ stateDir = home, now = () => Date.now() } = {}) {
     if (humanize === false && isHighRisk(origin)) throw humanizeFailure();
   }
 
+  // Refill a bucket to `now`, switching profile without resetting the bank. Called only from
+  // synchronous sections, so a refill and the following consume cannot interleave.
+  function refillBucket(owner, chosen) {
+    let bucket = buckets.get(owner);
+    if (!bucket) {
+      bucket = { profile: chosen.name, tokens: chosen.totalTabs, at: now() };
+      buckets.set(owner, bucket);
+      return bucket;
+    }
+    const previous = profiles[bucket.profile] || chosen;
+    const elapsed = Math.max(0, now() - bucket.at);
+    bucket.tokens = Math.min(previous.totalTabs, bucket.tokens + elapsed * previous.navigationsPerMinute / 60_000);
+    bucket.at = now();
+    bucket.profile = chosen.name;
+    bucket.tokens = Math.min(bucket.tokens, chosen.totalTabs);
+    return bucket;
+  }
+
   // Reserve one navigation from the owner's token bucket. Burst capacity is the profile's
   // total tab budget; the bucket refills at navigationsPerMinute. `waitMs` lets a batch wait
   // for the next token instead of failing; the interactive paths pass 0 and get RATE_LIMITED.
   // The 120/minute sliding window is host-wide so parallel owners cannot multiply the rate.
+  //
+  // The refill, window check, token consume and timestamp push all happen in one synchronous
+  // section. A waiter that wakes up re-enters that section and only takes a token if it is
+  // actually there, so concurrent waiters can neither overdraw the bucket nor slip past the
+  // 120/minute window.
   async function guardNavigation(owner, {
     origin, tabs = null, profile, humanize, allowFast = false, waitMs = 0
   } = {}) {
@@ -147,42 +182,38 @@ export function createSafety({ stateDir = home, now = () => Date.now() } = {}) {
       throw fail('Invalid tab count', 400, codes.INVALID_REQUEST);
     if (tabs !== null && tabs > limit)
       throw fail(`The ${chosen.name} profile allows at most ${limit} active tabs`, 409, codes.QUOTA_EXCEEDED);
-    prune();
-    if (navigations.length >= hardMaxNavigationsPerMinute)
-      throw fail(`Navigation hard limit of ${hardMaxNavigationsPerMinute}/minute exceeded`, 400, codes.INVALID_REQUEST);
-    let bucket = buckets.get(owner);
     const perMillisecond = chosen.navigationsPerMinute / 60_000;
-    if (!bucket) {
-      bucket = { profile: chosen.name, tokens: chosen.totalTabs, at: now() };
-      buckets.set(owner, bucket);
-    } else {
-      const previous = profiles[bucket.profile] || chosen;
-      const elapsed = Math.max(0, now() - bucket.at);
-      bucket.tokens = Math.min(previous.totalTabs, bucket.tokens + elapsed * previous.navigationsPerMinute / 60_000);
-      bucket.at = now();
-      bucket.profile = chosen.name;
-      bucket.tokens = Math.min(bucket.tokens, chosen.totalTabs);
-    }
+    const deadline = now() + waitMs;
     let waitedMs = 0;
-    if (bucket.tokens < 1) {
-      const wait = Math.ceil((1 - bucket.tokens) / perMillisecond);
-      if (wait > waitMs)
+    for (;;) {
+      // Synchronous reservation section. A long wait must not outlive a stop-all or a
+      // cooldown that started while this caller was asleep.
+      if (cooldownActive() && isHighRisk(origin)) throw cooldownFailure();
+      if (stops.has(owner)) throw stoppedFailure();
+      prune();
+      if (navigations.length >= hardMaxNavigationsPerMinute)
+        throw fail(`Navigation hard limit of ${hardMaxNavigationsPerMinute}/minute exceeded`, 400, codes.INVALID_REQUEST);
+      const bucket = refillBucket(owner, chosen);
+      if (bucket.tokens >= 1) {
+        bucket.tokens -= 1;
+        navigations.push(now());
+        return {
+          profile: chosen.name,
+          waitedMs,
+          navigationsLastMinute: navigations.length,
+          tabs
+        };
+      }
+      const wait = Math.max(1, Math.ceil((1 - bucket.tokens) / perMillisecond));
+      if (wait > deadline - now())
         throw fail(
           `Pacing profile ${chosen.name} allows ${chosen.navigationsPerMinute} navigations per minute; retry in ${wait} ms`,
           429, codes.RATE_LIMITED
         );
-      bucket.tokens = 0;
-      bucket.at = Math.max(bucket.at, now() + wait);
+      const before = now();
       await sleep(wait);
-      waitedMs = wait;
-    } else bucket.tokens -= 1;
-    navigations.push(now());
-    return {
-      profile: chosen.name,
-      waitedMs,
-      navigationsLastMinute: navigations.length,
-      tabs
-    };
+      waitedMs += Math.max(0, now() - before);
+    }
   }
 
   function selectProfile(owner, { profile = defaultProfile, allowFast = false } = {}) {
@@ -197,6 +228,7 @@ export function createSafety({ stateDir = home, now = () => Date.now() } = {}) {
     const at = now();
     stops.set(owner, { at, host: hostOf(origin), session: session || '', reason });
     cooldownUntil = Math.max(cooldownUntil, at + cooldownMs);
+    cooldownReason = reason;
     const persisted = persist({
       cooldownUntil, host: hostOf(origin), session: session || '', reason, at: iso(at)
     });
@@ -219,9 +251,11 @@ export function createSafety({ stateDir = home, now = () => Date.now() } = {}) {
     if (confirm !== true)
       throw fail('Clearing the safety cooldown requires --confirm (a human decision)', 400, codes.INVALID_REQUEST);
     cooldownUntil = 0;
-    stops.clear();
-    // Pacing buckets and the navigation window are deliberately not reset: clearing a
-    // cooldown must not become a way to bypass the rate governor.
+    cooldownReason = '';
+    // Only the cooldown is cleared. Stop-all belongs to the challenged workflow and ends
+    // through endRound/release (or `resume`), never through the cooldown command. Pacing
+    // buckets and the navigation window are also left untouched: clearing a cooldown must
+    // not become a way to bypass the rate governor.
     persist({ cooldownUntil: null, clearedAt: iso(now()) });
     return status();
   }

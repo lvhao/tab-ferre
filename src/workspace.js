@@ -226,6 +226,26 @@ export function createWorkspace({
     }
     return { closed, kept, failed };
   }
+  // Tabs that were busy when a challenge hit. They cannot be closed mid-action, so they stay
+  // queued and are closed as soon as their action ends (perform's finally) or a sweep runs.
+  // Stop-all must not leak a workflow tab just because it happened to be in flight.
+  const challengeCloses = new Set();
+  let drainingChallenges = null;
+  function drainChallengeCloses() {
+    if (drainingChallenges) return drainingChallenges;
+    drainingChallenges = (async () => {
+      for (const id of [...challengeCloses]) {
+        const item = archive.get(id);
+        if (!item || item.mode === 'closed' || !['agent', 'opening'].includes(item.mode)) {
+          challengeCloses.delete(id);
+          continue;
+        }
+        if (busy.has(id)) continue;
+        if (await closeSession(item, 'challenge-stop')) challengeCloses.delete(id);
+      }
+    })().catch(() => {}).finally(() => { drainingChallenges = null; });
+    return drainingChallenges;
+  }
   // A CHALLENGE is a whole-workflow stop, not a single-tab failure: no further automation
   // for this owner, the challenged tab stays with the human, the workflow round's other
   // agent tabs close, and a 24h cooldown is persisted. The error keeps its CHALLENGE code and
@@ -235,7 +255,9 @@ export function createWorkspace({
     error.safetyHandled = true;
     const info = safety.challenge({ owner: session.owner, session: session.id, origin: session.origin });
     try {
-      if (session.mode === 'agent' && bridge.ws) {
+      // An open failure can still have created the tab (the extension hands a challenged tab
+      // off itself), so an "opening" record gets the same handoff attempt as an agent one.
+      if (['agent', 'opening'].includes(session.mode) && bridge.ws) {
         const handed = await Promise.race([
           bridge.call(session.id, 'handoff').catch(() => null),
           new Promise(resolve => { const timer = setTimeout(() => resolve(null), 2000); timer.unref?.(); })
@@ -251,13 +273,29 @@ export function createWorkspace({
     let closed = 0;
     for (const item of archive.all()) {
       if (item.id === session.id || item.roundId !== session.roundId) continue;
-      if (item.mode !== 'agent' || busy.has(item.id)) continue;
+      if (!['agent', 'opening'].includes(item.mode)) continue;
+      if (busy.has(item.id)) {
+        challengeCloses.add(item.id);
+        continue;
+      }
       if (await closeSession(item, 'challenge-stop')) closed++;
+      // A transient close failure (offline bridge, another in-flight close) must not leak the
+      // tab: keep it queued for the next drain or sweep.
+      else if (['agent', 'opening'].includes(item.mode)) challengeCloses.add(item.id);
     }
     error.partial = true;
     error.stopped = true;
     error.cooldownUntil = info.cooldownUntil;
     error.closedTabs = closed;
+    error.details = {
+      ...(error.details || {}),
+      reason: 'challenge',
+      cooldownUntil: info.cooldownUntil,
+      remainingMs: Math.max(0, Date.parse(info.cooldownUntil) - now()),
+      stopped: true,
+      queuedTabs: challengeCloses.size,
+      closedTabs: closed
+    };
     if (!error.message.includes('safety stop-all'))
       error.message = `${error.message}; safety stop-all active, cooldown until ${info.cooldownUntil}`;
   }
@@ -292,13 +330,16 @@ export function createWorkspace({
       archive.log(session, 'open');
       return session;
     } catch (error) {
+      // A challenge during open must still hand the tab off (the extension may have created
+      // it), so run the stop-all handler while the record is still "opening". Only then apply
+      // the usual rejection rule.
+      if (error.code === codes.CHALLENGE) await stopAfterChallenge(session, error);
       // A definite rejection (any 4xx) closes the record. A timeout or disconnect may still
       // have opened the tab, so keep it "opening" for inventory reconciliation and round-end
       // cleanup.
       if (session.mode === 'opening' && error.status >= 400 && error.status < 500) session.mode = 'closed';
       archive.log(session, 'open', 'failed');
       archive.prune();
-      if (error.code === codes.CHALLENGE) await stopAfterChallenge(session, error);
       throw error;
     }
   }
@@ -490,7 +531,11 @@ export function createWorkspace({
         if (error.code === codes.CHALLENGE) await stopAfterChallenge(session, error);
         throw error;
       } finally {
-        if (exclusive) busy.delete(id);
+        if (exclusive) {
+          busy.delete(id);
+          // A challenge may have queued this tab for closure while it was in flight.
+          if (challengeCloses.size) void drainChallengeCloses().catch(() => {});
+        }
       }
     },
     bridgeEvent(event) {
@@ -518,6 +563,8 @@ export function createWorkspace({
       if (reaping) return;
       reaping = true;
       try {
+        // Drain challenge-queued tabs even if no further action releases them.
+        if (challengeCloses.size) await drainChallengeCloses();
         const current = now();
         for (const [owner, seen] of leases) {
           if (current - seen <= policy.leaseMs) continue;

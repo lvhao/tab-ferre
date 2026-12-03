@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { connect } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -107,6 +107,34 @@ test('maintenance reserves an idle host, blocks commands and checks reservation 
     host.workspace.bridgeEvent({ type: 'event', session: opened.value.id, mode: 'closed' });
     const idle = await request(socketPath, { action: 'maintenance', owner, args: { operation: 'begin' } });
     assert.ok(idle.value.token);
+  } finally {
+    host.stop();
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('a safety cooldown reaches CLI clients with structured details', async () => {
+  mkdirSync(home, { recursive: true, mode: 0o700 });
+  const until = Date.now() + 60 * 60 * 1000;
+  writeFileSync(join(home, 'safety.json'), JSON.stringify({
+    version: 1, cooldownUntil: until, host: 'www.xiaohongshu.com', reason: 'challenge',
+    at: new Date().toISOString()
+  }));
+  const socketPath = socketPathFor('safety');
+  const stdin = new PassThrough(), stdout = new PassThrough(), frames = [];
+  stdout.on('data', createFrameDecoder(message => frames.push(message)));
+  const host = await nativeHost({ stdin, stdout, socketPath, handleSignals: false, exit: () => {} });
+  try {
+    stdin.write(encodeFrame({ type: 'hello', version: '0.1.0', sessions: [] }));
+    await wait(20);
+    const reply = await request(socketPath, {
+      action: 'open', owner, args: { url: 'https://www.xiaohongshu.com/explore', name: '冷却' }
+    });
+    assert.equal(reply.code, 'COOLDOWN');
+    assert.equal(reply.status, 429);
+    assert.equal(reply.details.reason, 'challenge');
+    assert.equal(reply.details.cooldownUntil, new Date(until).toISOString());
+    assert.ok(reply.details.remainingMs > 0 && reply.details.remainingMs <= 60 * 60 * 1000);
   } finally {
     host.stop();
     rmSync(home, { recursive: true, force: true });
