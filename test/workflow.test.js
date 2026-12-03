@@ -50,7 +50,8 @@ function fakeBridge({ onOpen, onRead, onExtract, onClose, rowHref, readText, slo
     async call(id, action, args = {}, options = {}) {
       calls.push({ id, action, args });
       if (action === 'open') {
-        if (onOpen?.(args)) throw onOpen(args);
+        const openFailure = onOpen?.(args, id);
+        if (openFailure) throw openFailure;
         if (slowOpen?.(args.url)) {
           await new Promise((resolve, reject) => {
             const timer = setTimeout(resolve, slowOpenMs);
@@ -65,7 +66,8 @@ function fakeBridge({ onOpen, onRead, onExtract, onClose, rowHref, readText, slo
       }
       if (action === 'extract') {
         const page = pages.get(id);
-        if (onExtract?.(id, args, page)) throw onExtract(id, args, page);
+        const extractFailure = onExtract?.(id, args, page);
+        if (extractFailure) throw extractFailure;
         const rows = Array.from({ length: args.limit || 50 }, (_, index) => {
           const n = index + 1 + page.scrolls * 50;
           return {
@@ -79,7 +81,8 @@ function fakeBridge({ onOpen, onRead, onExtract, onClose, rowHref, readText, slo
       }
       if (action === 'scroll') { pages.get(id).scrolls++; return { ok: true }; }
       if (action === 'read') {
-        if (onRead?.(id, args)) throw onRead(id, args);
+        const readFailure = onRead?.(id, args);
+        if (readFailure) throw readFailure;
         return {
           title: `Detail ${id.slice(0, 6)}`, url: url(`/detail/${id.slice(0, 6)}`, 'secret-123'),
           text: readText ?? 'A'.repeat(5000), readyState: 'complete', truncated: true
@@ -100,7 +103,7 @@ function fakeBridge({ onOpen, onRead, onExtract, onClose, rowHref, readText, slo
   };
 }
 
-function fixture(context, { bridgeOptions = {}, env = {}, signal = null, onSleep, virtualPause = false } = {}) {
+function fixture(context, { bridgeOptions = {}, env = {}, signal = null, onSleep, virtualPause = false, cleanupMs } = {}) {
   const stateDir = mkdtempSync(join(tmpdir(), 'tab-ferre-workflow-'));
   context.after(() => rmSync(stateDir, { recursive: true, force: true }));
   let current = 1_000_000;
@@ -120,7 +123,7 @@ function fixture(context, { bridgeOptions = {}, env = {}, signal = null, onSleep
   // The test's virtual clock can only be advanced by safety sleeps; workflow `pause` steps use
   // real timers with signal support. No test sleeps for wall-clock time.
   const workflow = createWorkflow({
-    workspace, safety, stateDir, now: () => current, signal, ownerForRun: () => owner,
+    workspace, safety, stateDir, now: () => current, signal, ownerForRun: () => owner, cleanupMs,
     sleep: async (ms, options) => {
       if (options?.signal?.aborted) throw Object.assign(new Error('aborted'), { name: 'AbortError' });
       if (virtualPause) { current += ms; return; }
@@ -529,7 +532,8 @@ test('P0: cancelling during the final successful open still reports CANCELLED', 
 
 test('P0-2: prefixed and bare sensitive keys are redacted in errors, read snippets and artifacts', async context => {
   const errorToken = '{{SECRET_h4kd2m9q}}', readToken = '{{SECRET_p8vx3n5r}}';
-  const errorKeys = `prefix_xsec_token=${errorToken} my_token=${errorToken}2 auth_code=${errorToken}3`;
+  const errorKeys = `prefix_xsec_token=${errorToken} my_token=${errorToken}2 auth_code=${errorToken}3 ` +
+    `accessToken=${errorToken}4 {"token":"${errorToken}5"} token:${errorToken}6`;
   const failing = fixture(context, {
     bridgeOptions: { onOpen: args => /note\/1/.test(args.url)
       ? Object.assign(new Error(`blocked ${errorKeys}`), { code: 'ACTION_FAILED', status: 409 })
@@ -540,21 +544,24 @@ test('P0-2: prefixed and bare sensitive keys are redacted in errors, read snippe
     { type: 'open_batch', urls: [url('/note/1')], batchSize: 1, referrer: url('/explore') }
   ] });
   assert.equal(failed.ok, false);
-  for (const token of [`${errorToken}`, `${errorToken}2`, `${errorToken}3`]) {
-    assert.ok(!JSON.stringify(failed).includes(token));
+  for (const token of [`${errorToken}`, `${errorToken}2`, `${errorToken}3`, `${errorToken}4`, `${errorToken}5`, `${errorToken}6`]) {
+    const serialized = JSON.stringify(failed);
+    const at = serialized.indexOf(token);
+    assert.ok(at < 0, serialized.slice(Math.max(0, at - 400), at + 200));
     assert.ok(!JSON.stringify(failed.phases).includes(token));
     assert.ok(!readFileSync(failed.artifact, 'utf8').includes(token));
   }
 
   const reading = fixture(context, {
-    bridgeOptions: { readText: `plain prefix_xsec_token=${readToken} my_token=${readToken}2 auth_code=${readToken}3 end` }
+    bridgeOptions: { readText: `plain prefix_xsec_token=${readToken} my_token=${readToken}2 auth_code=${readToken}3 ` +
+      `accessToken=${readToken}4 {"token":"${readToken}5"} token:${readToken}6 Authorization: Bearer ${readToken}7 end` }
   });
   const read = await run(reading, { steps: [
     { type: 'open', url: url('/explore'), as: 'feed' },
     { type: 'open_batch', urls: [url('/detail/1')], batchSize: 1, referrer: url('/explore'), read: {} }
   ] });
   assert.equal(read.ok, true, JSON.stringify(read.errors));
-  for (const token of [`${readToken}`, `${readToken}2`, `${readToken}3`]) {
+  for (const token of [`${readToken}`, `${readToken}2`, `${readToken}3`, `${readToken}4`, `${readToken}5`, `${readToken}6`, `${readToken}7`]) {
     assert.ok(!JSON.stringify(read).includes(token));
     assert.ok(!readFileSync(read.artifact, 'utf8').includes(token));
   }
@@ -635,9 +642,12 @@ test('P0-3: a failed read item makes the workflow partial and is reported with i
 });
 
 test('P0-3: a persistent close failure is retried, reported and leaves a partial digest', async context => {
-  let closes = 0;
+  let closes = 0, feedId;
   const f = fixture(context, {
-    bridgeOptions: { onClose: () => { closes++; return new Error('close blocked'); } }
+    bridgeOptions: {
+      onOpen: (args, id) => { if (/explore/.test(args.url)) feedId = id; return null; },
+      onClose: () => { closes++; return new Error('close blocked'); }
+    }
   });
   const digest = await run(f, { steps: [
     { type: 'open', url: url('/explore'), as: 'feed' },
@@ -646,11 +656,35 @@ test('P0-3: a persistent close failure is retried, reported and leaves a partial
   ] });
   assert.equal(digest.ok, false);
   assert.equal(digest.partial, true);
-  // close_batch + one retry, plus the feed's endRound attempt.
+  // close_batch + one retry, plus the feed's endRound attempt and its retry.
   assert.ok(closes >= 3);
   assert.ok(digest.errors.some(item => item.type === 'close_batch' && item.failures?.length));
   assert.ok(digest.counts.failed >= 1);
   assert.ok(digest.phases.find(phase => phase.type === 'close_batch').errors.length >= 1);
+  // The final sweep reports the residual tab by session id, not just a count.
+  const cleanupError = digest.errors.find(item => item.phase === 'cleanup');
+  assert.equal(cleanupError?.failures?.[0]?.session, feedId);
+  assert.match(cleanupError?.failures?.[0]?.error || '', /close blocked/);
+});
+
+test('P2-5: the final cleanup retries a feed close that fails once', async context => {
+  let feedId, closeAttempts = 0;
+  const f = fixture(context, {
+    bridgeOptions: {
+      onOpen: (args, id) => { if (/explore/.test(args.url)) feedId = id; return null; },
+      onClose: id => {
+        if (id !== feedId) return { mode: 'closed' };
+        closeAttempts++;
+        return closeAttempts === 1 ? new Error('close blocked once') : { mode: 'closed' };
+      }
+    }
+  });
+  const digest = await run(f, { steps: [{ type: 'open', url: url('/explore'), as: 'feed' }] });
+  assert.equal(digest.ok, true, JSON.stringify(digest.errors));
+  assert.equal(digest.partial, false);
+  assert.equal(closeAttempts, 2);
+  assert.equal(f.archive.get(feedId).mode, 'closed');
+  assert.ok(!digest.errors.some(item => item.phase === 'cleanup'));
 });
 
 test('P0-3: a failed open in a batch is partial and reports the failed URL', async context => {
@@ -698,4 +732,134 @@ test('P1-5: a challenge aborts a sibling in-flight open instead of waiting for i
   assert.equal(digest.challenge, true);
   assert.ok(Date.now() - began < 2000, `challenge did not abort the sibling open in time: ${Date.now() - began}ms`);
   assert.equal(digest.partial, true);
+});
+
+test('P0-1: a failed read inside open_batch is partial and reported with its session', async context => {
+  let reads = 0;
+  const failingRead = () => (++reads === 2
+    ? Object.assign(new Error('detail read blocked'), { code: 'ACTION_FAILED' }) : null);
+  const f = fixture(context, { bridgeOptions: { onRead: failingRead } });
+  const steps = [
+    { type: 'open', url: url('/explore'), as: 'feed' },
+    { type: 'open_batch', urls: [url('/detail/1'), url('/detail/2')], batchSize: 2, referrer: url('/explore'), read: { concurrency: 1 } }
+  ];
+  const digest = await run(f, { steps });
+  assert.equal(digest.ok, false);
+  assert.equal(digest.partial, true);
+  assert.equal(digest.reason, null);
+  assert.equal(digest.counts.read, 1);
+  const error = digest.errors.find(item => item.phase === 'read');
+  assert.equal(error?.failures?.length, 1);
+  assert.equal(error?.code, 'ACTION_FAILED');
+  assert.match(error.failures[0].session, /^[0-9a-f-]{36}$/);
+  assert.match(error.failures[0].error, /detail read blocked/);
+  const phase = digest.phases.find(item => item.type === 'open_batch');
+  assert.ok(phase.errors.some(item => /detail read blocked/.test(item.error)));
+
+  // The async status path must keep those errors after steps are stripped.
+  let asyncReads = 0;
+  const asyncF = fixture(context, {
+    bridgeOptions: { onRead: () => (++asyncReads === 2
+      ? Object.assign(new Error('detail read blocked'), { code: 'ACTION_FAILED' }) : null) }
+  });
+  const started = await run(asyncF, { async: true, steps });
+  const status = await settle(asyncF, started.runId);
+  assert.equal(status.ok, false);
+  assert.equal(status.partial, true);
+  assert.ok(status.errors.some(item => item.phase === 'read' && item.failures?.length === 1));
+});
+
+test('P0-1: a cooldown during open_batch reads stops later reads and reports COOLDOWN', async context => {
+  let reads = 0;
+  let f;
+  f = fixture(context, {
+    bridgeOptions: {
+      onRead: () => {
+        if (++reads === 1) f.safety.challenge({ owner, origin: url('/explore'), reason: 'challenge' });
+        return null;
+      }
+    }
+  });
+  const digest = await run(f, { steps: [
+    { type: 'open', url: url('/explore'), as: 'feed' },
+    { type: 'open_batch', urls: [url('/detail/1'), url('/detail/2')], batchSize: 2, referrer: url('/explore'), read: { concurrency: 1 } }
+  ] });
+  assert.equal(digest.ok, false);
+  assert.equal(digest.partial, true);
+  assert.equal(digest.reason, 'COOLDOWN');
+  assert.deepEqual(digest.reasons, ['COOLDOWN']);
+  assert.ok(digest.cooldownUntil);
+  assert.equal(digest.counts.read, 1);
+  assert.equal(f.bridge.calls.filter(call => call.action === 'read').length, 1);
+  assert.ok(digest.errors.some(item => item.phase === 'read' && item.code === 'COOLDOWN'));
+});
+
+test('P0-2: challenge cleanup is bounded when close queues behind a slow open', async context => {
+  const f = fixture(context, {
+    bridgeOptions: {
+      onOpen: args => /challenge/.test(args.url)
+        ? Object.assign(new Error('Challenge page detected'), { code: 'CHALLENGE', status: 409 }) : null,
+      slowOpen: target => /slow/.test(target),
+      slowOpenMs: 3000,
+      onClose: () => new Promise(() => {})
+    }
+  });
+  const began = Date.now();
+  const digest = await run(f, { steps: [
+    { type: 'open', url: url('/explore'), as: 'feed' },
+    { type: 'open_batch', urls: [url('/challenge/1'), url('/slow/1')], batchSize: 2, referrer: url('/explore') }
+  ] });
+  const elapsed = Date.now() - began;
+  assert.equal(digest.challenge, true, JSON.stringify({
+    reason: digest.reason, reasons: digest.reasons, errors: digest.errors
+  }));
+  assert.ok(elapsed < 2000, `challenge cleanup kept the run ${elapsed}ms`);
+  assert.equal(digest.partial, true);
+  assert.ok(digest.errors.some(item => item.phase === 'cleanup' && item.code === 'OUTCOME_UNKNOWN'));
+});
+
+test('P1-4: a read_batch item failure leaves the feed and sibling tabs to normal cleanup', async context => {
+  let feedId, reads = 0;
+  const f = fixture(context, {
+    bridgeOptions: {
+      onOpen: (args, id) => { if (/explore/.test(args.url)) feedId = id; return null; },
+      onRead: () => (++reads === 2
+        ? Object.assign(new Error('read blocked'), { code: 'ACTION_FAILED' }) : null),
+      onClose: id => id === feedId ? new Error('feed close blocked') : { mode: 'closed' }
+    }
+  });
+  const digest = await run(f, { steps: [
+    { type: 'open', url: url('/explore'), as: 'feed' },
+    { type: 'open_batch', urls: [url('/detail/1'), url('/detail/2')], batchSize: 2, referrer: url('/explore'), as: 'opened' },
+    { type: 'read_batch', from: '$opened', concurrency: 1 }
+  ] });
+  assert.equal(digest.ok, false);
+  assert.equal(digest.partial, true);
+  const readError = digest.errors.find(item => item.type === 'read_batch');
+  assert.equal(readError?.failures?.length, 1);
+  // The item failure must not trigger the stop-only whole-set close.
+  assert.ok(!digest.errors.some(item => item.type === 'read_batch' && item.phase === 'close'));
+  const cleanupError = digest.errors.find(item => item.phase === 'cleanup');
+  assert.equal(cleanupError?.failures?.[0]?.session, feedId);
+  assert.match(cleanupError?.failures?.[0]?.error || '', /feed close blocked/);
+});
+
+test('P2-6: an ordinary first-batch open failure does not stop later batches', async context => {
+  const f = fixture(context, {
+    bridgeOptions: { onOpen: args => /note\/1/.test(args.url)
+      ? Object.assign(new Error('open blocked'), { code: 'ACTION_FAILED', status: 409 }) : null }
+  });
+  const digest = await run(f, { steps: [
+    { type: 'open', url: url('/explore'), as: 'feed' },
+    { type: 'open_batch', urls: [url('/note/1'), url('/note/2'), url('/note/3')], batchSize: 1, referrer: url('/explore') }
+  ] });
+  assert.equal(digest.ok, false);
+  assert.equal(digest.partial, true);
+  assert.equal(digest.counts.opened, 3);
+  assert.equal(digest.counts.failed, 1);
+  const opened = f.bridge.calls.filter(call => call.action === 'open').map(call => call.args.url);
+  assert.ok(opened.some(target => /note\/2/.test(target)));
+  assert.ok(opened.some(target => /note\/3/.test(target)));
+  const error = digest.errors.find(item => item.type === 'open_batch');
+  assert.ok(error?.failures?.some(item => /open blocked/.test(item.error)));
 });

@@ -27,6 +27,9 @@ export const maxNavigations = maxDetails + maxSteps;
 export const minBudgetMs = 1000;
 export const maxBudgetMs = 120_000;
 export const defaultBudgetMs = 90_000;
+// Cleanup after a challenge/cancel is bounded so a close queued behind an in-flight open
+// cannot stretch the run past the 2s challenge bound. 1.8s leaves scheduling headroom.
+export const cleanupDeadlineMs = 1800;
 export const maxStepTimeoutMs = 30_000;
 export const maxPauseMs = 10_000;
 export const maxScrollPx = 4000;
@@ -228,8 +231,9 @@ export function normalizeWorkflow(args, { safety } = {}) {
         step.ramp.some(value => !Number.isInteger(value) || value < 1 || value > maxBatch)))
       throw failStep(index, 'invalid ramp');
     if (present(step, 'read') && (!step.read || typeof step.read !== 'object' || Array.isArray(step.read) ||
-        Object.keys(step.read).some(key => !['maxChars', 'includeText'].includes(key)) ||
+        Object.keys(step.read).some(key => !['maxChars', 'includeText', 'concurrency'].includes(key)) ||
         (present(step.read, 'maxChars') && (!Number.isInteger(step.read.maxChars) || step.read.maxChars < 1 || step.read.maxChars > 100000)) ||
+        (present(step.read, 'concurrency') && (!Number.isInteger(step.read.concurrency) || step.read.concurrency < 1 || step.read.concurrency > maxBatch)) ||
         (present(step.read, 'includeText') && typeof step.read.includeText !== 'boolean')))
       throw failStep(index, 'invalid read options');
     if (type === 'open' && (typeof step.url !== 'string' || step.url.length < 1 || step.url.length > 2048))
@@ -278,11 +282,34 @@ const summaryOf = result => {
   return { ok: true };
 };
 
+// A key is sensitive when any camelCase/snake/kebab segment names a credential, matching the
+// host URL sanitizer. This is what makes accessToken, XSRF-TOKEN and prefix_xsec_token match.
+const sensitiveSegments = new Set([
+  'token', 'tokens', 'auth', 'authorization', 'authtoken', 'session', 'sessionid', 'sessiontoken',
+  'sid', 'phpsessid', 'csrf', 'xsrf', 'code', 'sig', 'signature', 'sign', 'key', 'apikey', 'secret',
+  'clientsecret', 'password', 'passwd', 'pwd', 'credential', 'credentials', 'otp', 'jwt', 'bearer',
+  'sso', 'ticket', 'cookie', 'nonce'
+]);
+const sensitiveKey = key => String(key)
+  .replace(/([a-z0-9])([A-Z])/g, '$1_$2').toLowerCase()
+  .split(/[^a-z0-9]+/).filter(Boolean)
+  .some(segment => sensitiveSegments.has(segment));
 const redactText = value => String(value ?? '')
   .replace(/https?:\/\/[^\s"'<>]+/gi, match => redactUrl(match))
-  // Match a sensitive key after a non-alphanumeric boundary, so prefixed variants such as
-  // prefix_xsec_token= and my_token= are covered without redacting ordinary words.
-  .replace(/(^|[^A-Za-z0-9])(xsec_token|access_token|refresh_token|id_token|csrf_token|xsrf_token|auth_code|token|auth|authorization|sessionid|api_key|key|sig|signature|secret)\s*=\s*[^&\s"'<>]+/gi, '$1$2=redacted');
+  // Authorization headers can carry a scheme plus a space-delimited credential.
+  .replace(/\b((?:proxy-)?authorization)\s*[:=]\s*[^\r\n]+/gi, '$1=redacted')
+  // key=value (includes camelCase and prefixed keys).
+  .replace(/([A-Za-z_$][A-Za-z0-9_$-]*)\s*=\s*([^&\s"'<>]+)/g,
+    (match, key) => sensitiveKey(key) ? `${key}=redacted` : match)
+  // Quoted JSON / object form: "key":"value" and 'key': 'value'. Quoted values may contain
+  // braces, so the value is delimited by its own quote instead of a character class.
+  .replace(/(["']?)([A-Za-z_$][A-Za-z0-9_$-]*)\1\s*:\s*(["'])([^"'\r\n]*)\3/g,
+    (match, quote, key, valueQuote) =>
+      sensitiveKey(key) ? `${quote}${key}${quote}:${valueQuote}redacted${valueQuote}` : match)
+  // Bare key: value. Allows brace-shaped tokens; a trailing object brace is consumed with the
+  // value, which only affects the redacted text, never parsed data.
+  .replace(/(["']?)([A-Za-z_$][A-Za-z0-9_$-]*)\1\s*:\s*([^\s"',<>&]+)/g,
+    (match, quote, key) => sensitiveKey(key) ? `${quote}${key}${quote}:redacted` : match);
 const redactDeep = (value, depth = 0) => {
   if (depth > 8) return null;
   if (typeof value === 'string') return redactText(value);
@@ -383,7 +410,8 @@ export function createRunStore({ stateDir = home, now = () => Date.now(), clean 
 
 export function createWorkflow({
   workspace, safety, stateDir = home, now = () => Date.now(),
-  sleep = delay, signal = null, store = null, ownerForRun = id => `workflow-${id}`
+  sleep = delay, signal = null, store = null, ownerForRun = id => `workflow-${id}`,
+  cleanupMs = cleanupDeadlineMs
 } = {}) {
   const runs = store || createRunStore({ stateDir, now });
   const active = new Map();
@@ -402,8 +430,15 @@ export function createWorkflow({
     pending++;
     const controller = new AbortController();
     let externalCancel = false;
+    // One cleanup budget per run: every close attempted after a halt shares it, so a close
+    // serialized behind an in-flight open cannot stack phase after phase past the bound.
+    let cleanupStartedAt = null;
+    const armCleanup = () => { if (cleanupStartedAt === null) cleanupStartedAt = Date.now(); };
+    const cleanupRemainingMs = () => cleanupStartedAt === null
+      ? cleanupMs : Math.max(0, cleanupStartedAt + cleanupMs - Date.now());
     const cancelRun = () => {
       externalCancel = true;
+      armCleanup();
       controller.abort();
     };
     entry.controller = controller;
@@ -430,6 +465,7 @@ export function createWorkflow({
     const abort = reason => {
       if (!halted) {
         rememberReason(reason);
+        armCleanup();
         controller.abort();
         safety.stop(ownerId, { reason, origin: definition.steps[0]?.url });
       }
@@ -441,20 +477,53 @@ export function createWorkflow({
     }));
     // A close failure is retried once; anything still open is reported as a residual tab so
     // the digest is partial and the caller knows cleanup was incomplete.
-    const closeWithRetry = async ids => {
+    const closeWithRetry = async (ids, { bounded = false } = {}) => {
       const collect = result => (result.results || [])
         .filter(item => !item.ok && !item.skipped)
         .map(item => ({ session: item.session, error: item.error, code: item.code }));
-      const first = await workspace.closeMany({ owner: ownerId }, { sessions: ids });
-      let closed = first.closed || 0, skipped = first.skipped || 0;
-      let residual = collect(first);
+      const timedOut = targets => ({
+        closed: 0, skipped: 0, failed: targets.length,
+        failures: targets.map(session => ({
+          session, error: `close timed out after ${cleanupMs}ms`, code: codes.OUTCOME_UNKNOWN
+        }))
+      });
+      const closeOnce = async targets => {
+        if (!bounded) return { result: await workspace.closeMany({ owner: ownerId }, { sessions: targets }) };
+        const remaining = cleanupRemainingMs();
+        if (remaining <= 0) return { timedOut: true };
+        const done = await withDeadline(workspace.closeMany({ owner: ownerId }, { sessions: targets }), remaining);
+        return done.timedOut ? { timedOut: true } : { result: done.value };
+      };
+      const first = await closeOnce(ids);
+      if (first.timedOut) return timedOut(ids);
+      let closed = first.result.closed || 0, skipped = first.result.skipped || 0;
+      let residual = collect(first.result);
       if (residual.length) {
-        const retry = await workspace.closeMany({ owner: ownerId }, { sessions: residual.map(item => item.session) });
-        closed += retry.closed || 0;
-        skipped += retry.skipped || 0;
-        residual = collect(retry);
+        const retry = await closeOnce(residual.map(item => item.session));
+        if (retry.timedOut) {
+          const waited = timedOut(residual.map(item => item.session));
+          return { closed, skipped, failed: waited.failed, failures: waited.failures };
+        }
+        closed += retry.result.closed || 0;
+        skipped += retry.result.skipped || 0;
+        residual = collect(retry.result);
       }
       return { closed, skipped, failed: residual.length, failures: failureDetails(residual) };
+    };
+    // The extension serializes close behind an in-flight open. A bounded cleanup keeps a
+    // challenge/cancel from stretching into the 20s bridge timeout; the abandoned close keeps
+    // running and the normal round sweep is the backstop.
+    const withDeadline = async (promise, milliseconds) => {
+      let timer;
+      const outcome = await Promise.race([
+        promise.then(value => ({ value }), error => ({ error })),
+        new Promise(resolve => {
+          timer = setTimeout(() => resolve({ timedOut: true }), milliseconds);
+          timer.unref?.();
+        })
+      ]);
+      clearTimeout(timer);
+      return outcome;
     };
     const timing = () => ({ at: now(), now: () => now(), tabs: () => digest.peakTabs });
     // A budget/cancel stop breaks pacing waits immediately; the safety governor's pacing wait
@@ -553,7 +622,11 @@ export function createWorkflow({
             });
             const opened = await workspace.open(ownerId, {
               url: url.href, ...(step.name ? { name: step.name } : {}), new_round: true
-            }, startedAt, { signal: controller.signal });
+            }, startedAt, {
+              signal: controller.signal,
+              cleanupRemaining: () => cleanupRemainingMs(),
+              onChallenge: () => abort('CHALLENGE')
+            });
             if (!opened?.id) throw fail('Open did not return a session id', 409, codes.UNKNOWN_SESSION);
             digest.navigations++;
             digest.counts.opened++;
@@ -639,7 +712,11 @@ export function createWorkflow({
                 ...(step.ramp ? { ramp: step.ramp } : {}),
                 batchPauseMs: step.batchPauseMs ?? 0,
                 cleanup: 'close_opened'
-              }, startedAt, { guard, signal: controller.signal, onChallenge: () => abort('CHALLENGE') });
+              }, startedAt, {
+                guard, signal: controller.signal,
+                cleanupRemaining: () => cleanupRemainingMs(),
+                onChallenge: () => abort('CHALLENGE')
+              });
               digest.navigations += opened.opened || 0;
               digest.counts.opened += opened.opened || 0;
               digest.counts.failed += opened.failed || 0;
@@ -654,6 +731,28 @@ export function createWorkflow({
                 }, { guard, signal: controller.signal, onChallenge: () => abort('CHALLENGE') });
                 digest.counts.read += read.results.filter(item => item.ok).length;
                 digest.counts.failed += read.errors || 0;
+                const readStopped = read.stopped || read.code || read.challenge || externalCancel;
+                const readFailures = read.results.filter(item => !item.ok && !item.skipped);
+                if (readFailures.length) {
+                  digest.errors.push({
+                    step: index + 1, type: step.type, phase: 'read',
+                    error: read.error || `${readFailures.length} read(s) failed`,
+                    code: read.code || readFailures[0].code || codes.ACTION_FAILED,
+                    failures: failureDetails(readFailures)
+                  });
+                  batchFailures.push(...failureDetails(readFailures));
+                }
+                if (read.stopped || read.code) {
+                  const stopCode = read.code || (read.challenge ? 'CHALLENGE' : 'STOPPED');
+                  rememberReason(externalCancel ? 'CANCELLED' : stopCode);
+                  digest.errors.push({
+                    step: index + 1, type: step.type, phase: 'read',
+                    ...errorOf({ message: read.error || stopCode, code: read.code || stopCode })
+                  });
+                  if (stopCode === codes.COOLDOWN)
+                    digest.cooldownUntil = safety.status(ownerId).cooldownUntil || digest.cooldownUntil;
+                  if (stopCode !== 'CHALLENGE') abort(stopCode);
+                }
                 for (const item of read.results) {
                   // Artifact keeps the full bounded read; the digest gets only a snippet.
                   sessions.push({
@@ -671,7 +770,7 @@ export function createWorkflow({
                   });
                 }
                 digest.reads = digest.reads.slice(0, maxDetails);
-                const closed = await closeWithRetry(okSessions.map(item => item.id));
+                const closed = await closeWithRetry(okSessions.map(item => item.id), { bounded: readStopped });
                 digest.counts.closed += closed.closed || 0;
                 digest.counts.failed += closed.failed || 0;
                 if (closed.failed) {
@@ -694,22 +793,26 @@ export function createWorkflow({
               } else sessions.push(...okSessions.map(item => ({ ...item, url: redactUrl(item.url) })));
               digest.peakTabs = Math.max(digest.peakTabs, digest.counts.opened - digest.counts.closed);
               const openFailures = (opened.sessions || []).filter(item => !item.ok && !item.skipped);
-              if (opened.code === 'CHALLENGE') {
+              if (opened.code === 'CHALLENGE' || openFailures.some(item => item.code === codes.CHALLENGE)) {
                 digest.challenge = true;
                 abort('CHALLENGE');
                 digest.cooldownUntil = safety.status(ownerId).cooldownUntil;
               } else if (!opened.ok || opened.partial || openFailures.length) {
-                batchCode = opened.code || 'PARTIAL';
-                rememberReason(externalCancel ? 'CANCELLED' : batchCode);
-                // An internal stop (budget/cancel/guard) comes back as a batch result rather
-                // than a thrown error; keep it in the digest's error list too.
+                const code = opened.code || 'PARTIAL';
                 digest.errors.push({
                   step: index + 1, type: step.type,
-                  error: redactText(opened.error || opened.code || 'partial').slice(0, 500),
-                  code: opened.code || codes.ACTION_FAILED,
+                  error: redactText(opened.error || code || 'partial').slice(0, 500),
+                  code: code || codes.ACTION_FAILED,
                   failures: failureDetails(openFailures)
                 });
                 batchFailures.push(...failureDetails(openFailures));
+                // A single open failure is reported but does not stop later batches. Stops,
+                // quota, cooldown and cancellation do.
+                const stopCodes = new Set([codes.QUOTA_EXCEEDED, codes.COOLDOWN, codes.STOPPED, 'BUDGET_EXCEEDED', 'CANCELLED']);
+                if (externalCancel || stopCodes.has(code)) {
+                  batchCode = code;
+                  rememberReason(externalCancel ? 'CANCELLED' : code);
+                }
               }
             }
             result = {
@@ -734,25 +837,28 @@ export function createWorkflow({
               digest.cooldownUntil = safety.status(ownerId).cooldownUntil;
             }
             const readFailures = read.results.filter(item => !item.ok && !item.skipped);
-            if (read.stopped || read.code || externalCancel || readFailures.length) {
-              // read_many's per-item guard sees the cancel/stop; propagate it into the digest
-              // and close the tabs this batch was reading so a cancel cannot leak them.
-              if (read.stopped || read.code || externalCancel)
-                rememberReason(externalCancel ? 'CANCELLED' : (read.code || 'STOPPED'));
+            const readStopped = read.stopped || read.code || read.challenge || externalCancel;
+            if (readStopped || readFailures.length) {
+              if (readStopped)
+                rememberReason(externalCancel ? 'CANCELLED' : (read.code || (read.challenge ? 'CHALLENGE' : 'STOPPED')));
               digest.errors.push({
                 step: index + 1, type: 'read_batch',
                 ...errorOf({ message: read.error || read.code || `${readFailures.length} read(s) failed`, code: read.code }),
                 ...(readFailures.length ? { failures: failureDetails(readFailures) } : {})
               });
-              const closed = await closeWithRetry(ids);
-              digest.counts.closed += closed.closed || 0;
-              digest.counts.failed += closed.failed || 0;
-              if (closed.failed) {
-                digest.errors.push({
-                  step: index + 1, type: 'read_batch', phase: 'close',
-                  error: `${closed.failed} tab(s) could not be closed`,
-                  code: codes.ACTION_FAILED, failures: closed.failures
-                });
+              // A stop/cancel closes the whole read set. A single item failure must not close
+              // a successful feed or sibling tab; the final round cleanup handles them.
+              if (readStopped) {
+                const closed = await closeWithRetry(ids, { bounded: true });
+                digest.counts.closed += closed.closed || 0;
+                digest.counts.failed += closed.failed || 0;
+                if (closed.failed) {
+                  digest.errors.push({
+                    step: index + 1, type: 'read_batch', phase: 'close',
+                    error: `${closed.failed} tab(s) could not be closed`,
+                    code: codes.ACTION_FAILED, failures: closed.failures
+                  });
+                }
               }
               result = {
                 ...read, ok: false, partial: true,
@@ -833,8 +939,19 @@ export function createWorkflow({
       // Always clean up this workflow's own round. Challenge tabs were handed off by the
       // workspace and are left for the human; all other agent tabs are closed here.
       let cleanup = { closed: 0, failed: 0 };
-      try { cleanup = await workspace.endRound(ownerId); }
-      catch (error) { digest.errors.push({ step: 0, phase: 'cleanup', ...errorOf(error) }); }
+      const ending = workspace.endRound(ownerId);
+      ending.catch(() => {});
+      const remaining = cleanupRemainingMs();
+      const ended = remaining <= 0 ? { timedOut: true } : await withDeadline(ending, remaining);
+      if (ended.timedOut) {
+        digest.errors.push({
+          step: 0, phase: 'cleanup',
+          error: `cleanup timed out after ${cleanupMs}ms`,
+          code: codes.OUTCOME_UNKNOWN
+        });
+      } else if (ended.error) {
+        digest.errors.push({ step: 0, phase: 'cleanup', ...errorOf(ended.error) });
+      } else cleanup = ended.value;
       // An external cancel can arrive while the final close is running; it still decides the
       // outcome, even when every step and every close succeeded.
       if (externalCancel) rememberReason('CANCELLED');
@@ -842,7 +959,8 @@ export function createWorkflow({
         digest.errors.push({
           step: 0, phase: 'cleanup',
           error: `${cleanup.failed} tab(s) remain open after cleanup`,
-          code: codes.ACTION_FAILED
+          code: codes.ACTION_FAILED,
+          ...(cleanup.failures ? { failures: cleanup.failures } : {})
         });
       }
       safety.resume(ownerId);
