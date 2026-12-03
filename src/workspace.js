@@ -14,6 +14,31 @@ const roundText = value => {
 const roundKey = (owner, roundId) =>
   createHash('sha256').update(owner).update('\0').update(roundId).digest('base64url').slice(0, 22);
 const compactNode = ({ ref, role, name, depth, frame }) => ({ ref, role, name, depth, frame });
+// Raw detail URLs for internal callers such as a workflow's openReadClose. The values live in
+// a module-private WeakMap, so no property walk, symbol registry, JSON or structured clone can
+// reach them; only rawHrefsOf() can. The host strips the extension's rawHrefs before any
+// client, archive or log sees the result.
+const rawStore = new WeakMap();
+// A module-private symbol cannot be forged from outside this module, so a client cannot ask for
+// raw tokens by guessing a global registry key.
+export const internalRaw = Symbol('tab-ferre.internalRaw');
+export function rawHrefsOf(result) {
+  return result && typeof result === 'object' ? rawStore.get(result) : undefined;
+}
+// Return an array aligned with result.rows (null where a row had no raw values), so callers
+// index by row position exactly as they do for the public rows.
+function takeRawHrefs(result) {
+  if (!result || typeof result !== 'object' || !Array.isArray(result.rows)) return undefined;
+  let found = false;
+  const raws = result.rows.map(row => {
+    const raw = row && typeof row === 'object' ? row.rawHrefs : undefined;
+    if (row && typeof row === 'object') delete row.rawHrefs;
+    if (!raw || typeof raw !== 'object') return null;
+    found = true;
+    return raw;
+  });
+  return found ? raws : undefined;
+}
 // Refs identify the same element across snapshots while its role and semantic name hold. A
 // second snapshot can therefore report only what actually changed instead of repeating 600
 // nodes into the agent's context.
@@ -46,7 +71,8 @@ function snapshotDelta(previous, current, snapshotId) {
   return {
     snapshotId, document: current.document, title: current.title, url: current.url,
     frame: current.frame, selectedFrame: current.selectedFrame,
-    delta: true, added, removed, changed, truncated: Boolean(current.truncated)
+    delta: true, added, removed, changed, truncated: Boolean(current.truncated),
+    ...(current.linksTruncated && { linksTruncated: true })
   };
 }
 
@@ -302,7 +328,19 @@ export function createWorkspace({ archive, bridge, policy, now = () => Date.now(
       session.lastUsed = now();
       if (!Object.hasOwn(inputs, action))
         throw fail('Action not allowed', 403, codes.FORBIDDEN);
+      // The raw-URL flag is internal only: it is a module-private symbol set by this process
+      // for a workflow call, never decoded from client JSON, so an external caller cannot
+      // request raw tokens. Object.hasOwn avoids inherited or truthy lookalikes.
+      const internal = Boolean(args && typeof args === 'object' && Object.hasOwn(args, internalRaw));
+      // Validate the client-visible shape first; `raw` is a host-only field the extension reads
+      // and is added after validation so it can never be requested through a public schema.
       validateAction(action, args);
+      if (internal && action === 'extract') {
+        const rawFields = Object.entries(args.fields || {})
+          .filter(([, field]) => field && field.kind === 'attr' && ['href', 'src'].includes(field.attribute))
+          .map(([name]) => name);
+        if (rawFields.length) args.raw = rawFields;
+      }
       if (action === 'navigate' && webUrl(args.url).origin !== session.origin)
         throw fail('Navigation outside the session origin', 400, codes.ORIGIN_MISMATCH);
       if (session.mode === 'closed')
@@ -350,6 +388,10 @@ export function createWorkspace({ archive, bridge, policy, now = () => Date.now(
           } else result = full;
         }
         if (action === 'keep_live') session.keepLive = Boolean(result.keepLive);
+        if (action === 'extract') {
+          const raws = takeRawHrefs(result);
+          if (raws) rawStore.set(result, raws);
+        }
         if (action === 'set') session.settings = { ...(session.settings || {}), ...(result.settings || {}) };
         if (action === 'console') session.console = args.clear ? [] : (result.console || []);
         if (action === 'errors') session.errors = args.clear ? [] : (result.errors || []);

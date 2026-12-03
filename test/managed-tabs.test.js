@@ -41,6 +41,36 @@ test('tab interface owns attachment, issued refs and close cleanup', async conte
   await assert.rejects(tabs.execute('first','snapshot'),/No such managed tab/);
 });
 
+test('extract and snapshot href/src run through the tab interface with tokens redacted', async context => {
+  const { tabs,browserTab } = await fixture(context);
+  const { document } = browserTab.dom.window;
+  document.querySelector('main').insertAdjacentHTML('beforeend',
+    '<a href="/one?xsec_token=tok-tab">One</a><img alt="Pic" src="/pic.png?access_token=tok-img">');
+  const snapshot = await tabs.execute('first','snapshot',{ include:['href', 'src'] });
+  assert.equal(snapshot.nodes.find(node => node.role === 'link').href,
+    'https://fixture.test/one?xsec_token=redacted');
+  assert.equal(snapshot.nodes.find(node => node.role === 'image').src,
+    'https://fixture.test/pic.png?access_token=redacted');
+  assert.doesNotMatch(JSON.stringify(snapshot), /tok-tab|tok-img/);
+  const extracted = await tabs.execute('first','extract',{
+    root:'main',
+    fields:{ heading:{ selector:'h1', kind:'text' }, action:{ selector:'button', kind:'text' } }
+  });
+  assert.equal(extracted.ok, true);
+  assert.equal(extracted.count, 1);
+  assert.equal(extracted.rows[0].index, 0);
+  assert.equal(extracted.rows[0].heading, 'Research desk');
+  assert.equal(extracted.rows[0].action, 'Read');
+  assert.equal(extracted.rows[0].valid, true);
+  assert.deepEqual([...extracted.rows[0].missing], []);
+  const internal = await tabs.execute('first','extract',{
+    root:'main', raw:['href'],
+    fields:{ href:{ selector:'a', kind:'attr', attribute:'href' } }
+  });
+  assert.equal(internal.rows[0].href, 'https://fixture.test/one?xsec_token=redacted');
+  assert.equal(internal.rows[0].rawHrefs.href, 'https://fixture.test/one?xsec_token=tok-tab');
+});
+
 test('round groups title and share their Chrome tab group', async context => {
   const { tabs,host } = await fixture(context);
   const opened = await tabs.execute('second','open',{ url:'https://fixture.test/second', group:'round-a', title:'🐛 修复登录', window:1 });

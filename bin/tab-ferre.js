@@ -23,8 +23,9 @@ A lightweight MCP plugin that ferries agent commands to concurrent browser tabs.
   setup, update and doctor print a human summary; pass --json for the structured result.
   tab-ferre guide | install-guide [--zh-CN] | extension-path | version
   tab-ferre open URL [NAME] [--new-round] | list | inspect SESSION [--sections LIST]
-  tab-ferre snapshot SESSION [--interactive] [--compact] [--depth N] [--selector CSS] [--frames all|top] [--since ID]
+  tab-ferre snapshot SESSION [--interactive] [--compact] [--depth N] [--selector CSS] [--frames all|top] [--include href,src] [--since ID]
   tab-ferre read SESSION | get SESSION KIND [REF|SELECTOR] [--attr NAME]
+  tab-ferre extract SESSION ROOT --fields JSON [--limit N] [--frames all|top] [--required LIST]
   tab-ferre is SESSION visible|enabled|checked REF
   tab-ferre find SESSION BY VALUE ACTION [TEXT] [--exact] [--name NAME]
   tab-ferre wait SESSION time|text|url|load|ref [VALUE] [--state STATE] [--timeout MS]
@@ -211,6 +212,7 @@ async function main() {
       ...(values.depth !== undefined ? { depth: integer(values.depth, 'depth') } : {}),
       ...(values.selector !== undefined ? { selector: values.selector } : {}),
       ...(values.frames !== undefined ? { frames: values.frames } : {}),
+      ...(values.include !== undefined ? { include: values.include.split(',').filter(Boolean) } : {}),
       ...(values.since !== undefined ? { since: values.since } : {})
     });
   }
@@ -218,6 +220,20 @@ async function main() {
     required(args, 1);
     if (args.length !== 1) throw new Error('Expected SESSION');
     return action(call, command, args[0]);
+  }
+  if (command === 'extract') {
+    const { positional, values } = options(args);
+    if (positional.length !== 2) throw new Error('Expected SESSION ROOT');
+    if (values.fields === undefined) throw new Error('Expected --fields JSON');
+    let fields;
+    try { fields = JSON.parse(values.fields); } catch { throw new Error('--fields must be a JSON object'); }
+    return action(call, command, positional[0], {
+      root: positional[1],
+      fields,
+      ...(values.limit !== undefined ? { limit: integer(values.limit, 'limit') } : {}),
+      ...(values.frames !== undefined ? { frames: values.frames } : {}),
+      ...(values.required !== undefined ? { required: values.required.split(',').filter(Boolean) } : {})
+    });
   }
   if (command === 'get') {
     const { positional, values } = options(args);

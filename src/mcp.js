@@ -54,6 +54,7 @@ const allTools = [
 // (pointer primitives, iframe frames, keep-live, emulation, dialogs, diagnostics, PDF) stay in `full`.
 const coreNames = new Set(['open','round_end','list','inspect','run','snapshot','read','get','is','wait','find','click','dblclick','fill','type','press','hover','focus','check','uncheck','select','scroll','scrollintoview','navigate','back','forward','reload','screenshot','handoff','close','skills','run_skill']
   .map(name => `tab_ferre_${name}`));
+coreNames.add('tab_ferre_extract');
 export function toolList(profile = 'full') {
   return profile === 'core' ? allTools.filter(item => coreNames.has(item.name)) : allTools;
 }
