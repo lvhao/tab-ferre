@@ -58,6 +58,8 @@ Use the smallest primitive that finishes the job. `workflow` is not a scripting 
 
 ## Batch primitives
 
+Batch results redact returned URLs: credential query and fragment parameters (`token`, `auth`, `code`, `state`, `csrf`, `session`, …) become `redacted`, and URL userinfo is stripped. The caller keeps the original input when it needs to reopen a page.
+
 ### extract
 
 `extract SESSION ROOT --fields '<json>' [--limit N] [--frames top|all] [--required a,b]` (MCP `tab_ferre_extract`) reads a repeated structure in one pass. For each element matching `root`, each field's `selector` is looked up on the element itself and then in its subtree; text is whitespace-collapsed and truncated, attributes are read only from an allowlist, and no page JavaScript runs.
@@ -97,8 +99,8 @@ Result: `{ok, count, concurrency, elapsedMs, errors, skipped, results, truncated
 
 - `name` (max 24 characters) titles the round/group; `newRound` supersedes a round created before this call; `keepLive` keeps tabs running at foreground speed without focusing Chrome.
 - `concurrency` (1-10) is the lane count; `ramp` gives the sizes of the first waves; `batchPauseMs` (default 1200) waits between waves.
-- Quotas are checked before any tab opens: a `urls` list larger than the profile's total-tab budget is rejected outright with `QUOTA_EXCEEDED`. Otherwise the round quota, browser quota, remaining profile budget and the host-wide batch budget shared by concurrent calls decide how many seats this call gets; URLs that do not fit are returned as `skipped: "quota"` with `partial: true` instead of over-opening.
-- Every actual open consumes one navigation from the safety governor before it runs, waiting for a token when necessary. On a halt (challenge, stop-all, cooldown, quota), `cleanup: "close_opened"` (the default) closes the tabs this call opened; `cleanup: "keep_opened"` leaves them for the caller.
+- Quotas are checked before any tab opens. The round quota and the browser-wide quota are all-or-nothing: if the whole `urls` list does not fit the target round or the browser, the call fails with `QUOTA_EXCEEDED` before any tab opens. A list larger than the profile's total-tab budget is also rejected outright. Only the remaining profile budget and the host-wide batch budget shared by concurrent calls can shrink a request; URLs that do not fit there are returned as `skipped: "quota"` with `ok: false` and `partial: true`, and the tabs that did open stay open for the caller.
+- Every actual open consumes one navigation from the safety governor before it runs, waiting for a token when necessary. On a halt (challenge, stop-all, cooldown, open failure), `cleanup: "close_opened"` (the default) closes the tabs this call opened; `cleanup: "keep_opened"` leaves them for the caller. A quota partial is not a halt: it does not close the tabs already opened, and `cleanup` reports no closes.
 - Result: `{ok, count, opened, createdTabs, failed, skipped, concurrency, elapsedMs, roundId, round, cleanup, sessions, stopped?, partial?, error?, code?, challenge?, closedByChallenge?}`; `cleanup` is `{policy, closed, failed, timedOut?, failures?}`, each session is `{index, id?, url, ok, skipped?, error?, code?, elapsedMs}`, and URLs are redacted.
 
 `open_many` has no per-call profile argument; it runs at the owner's selected profile, which is `safe` unless a workflow selected another one. Use a workflow to run a wider batch: under `safe`, at most four tabs are active at once (feed included) and navigation is paced at 6/minute.
@@ -107,21 +109,23 @@ Result: `{ok, count, concurrency, elapsedMs, errors, skipped, results, truncated
 
 The governor is a host-side constraint, not advice. It applies to opens, batches and workflows for every owner.
 
-| Profile | Detail tabs | Total active tabs (feed included) | Navigations per minute | When |
-| --- | ---: | ---: | ---: | --- |
-| `safe` (default) | 3 | 4 | 6 | Every call that does not select a profile |
-| `balanced` | 6 | 7 | 30 | A workflow that explicitly selects it |
-| `fast` | 9 | 10 | 84 | Only with `allowFast: true` and explicit human approval |
+| Profile | Total active tabs (feed included) | Navigations per minute | When |
+| --- | ---: | ---: | --- |
+| `safe` (default) | 4 | 6 | Default for batches/workflows that do not select a profile |
+| `balanced` | 7 | 30 | A workflow that explicitly selects it |
+| `fast` | 10 | 84 | Only with `allowFast: true` and explicit human approval |
+
+Profiles bound batch and workflow tab budgets. A plain single `open` is not a batch: it is paced, subject to cooldown and stop-all, and capped by the hard 10-tab round limit, but it is not bound by the profile's total-tab budget, so consecutive single opens under `safe` can reach 10 tabs. `safety status` still reports each profile's `detailTabs` value, but the scheduler enforces the total-tab budget; the detail number is descriptive, not a separate cap.
 
 Hard rules, not overridable by environment variables or callers:
 
 - At most 10 active tabs per batch/workflow and per round; a round's cap is the lower of `TAB_FERRE_MAX_TABS_PER_ROUND` and 10.
-- At most 120 real navigations per minute host-wide. Pacing uses a token bucket: burst capacity is the profile's total-tab budget and the bucket refills at the profile rate. A batch waits for the next token; an interactive single navigation fails with `RATE_LIMITED` instead.
+- At most 120 real navigations per minute host-wide. Pacing uses a token bucket: burst capacity is the profile's total-tab budget and the bucket refills at the profile rate. A batch waits for the next token; an interactive single navigation whose profile bucket is empty fails with `RATE_LIMITED`. Pushing the host-wide window past 120/minute is rejected with `INVALID_REQUEST`.
 - Navigations are `open`, `navigate`, `reload`, `click new_tab` and every `open_many` tab. `read`, `snapshot`, `get`, `extract`, `scroll` and `close` do not consume pacing.
 - `humanize: false` is refused on high-risk sites; batched input keeps the normal humanized path.
 - `challengePolicy` is fixed to stop-all: a `CHALLENGE` stops scheduling, hands the challenged tab to the person, closes the workflow's other agent tabs within a bounded cleanup window, and writes a 24-hour cooldown. Nothing retries.
 - Cooldown is persisted in `~/.tab-ferre/safety.json`. While active, every `open_many`/workflow batch and every high-risk single `open` returns `COOLDOWN` with `details.cooldownUntil` and `details.remainingMs`; ordinary-site opens by other owners keep working, while the challenged owner's stop-all still applies.
-- Only a human can clear the cooldown: `tab-ferre safety clear --confirm` (MCP `tab_ferre_safety` with `action: "clear", confirm: true`). Clearing removes only the cooldown; stop-all normally ends with a clean round/workflow cleanup, and a failed cleanup keeps it. Never clear the cooldown automatically after a challenge.
+- Only a human can clear the cooldown: `tab-ferre safety clear --confirm` (MCP `tab_ferre_safety` with `action: "clear", confirm: true`). Clearing removes only the cooldown; stop-all belongs to the workflow/round and ends when that workflow finishes (a workflow always releases its dedicated owner) or when an interactive round closes with successful cleanup. Never clear the cooldown automatically after a challenge.
 
 `safety status` returns `{ok, profile, profiles, defaultProfile, hardMaxTabs, hardMaxNavigationsPerMinute, cooldownUntil, cooldownActive, cooldownReason, cooldownRemainingMs, stopped, navigationsLastMinute}`. `profile` is the profile selected for the current owner (`safe` unless a workflow selected another one), `stopped` is this owner's stop-all state, and `navigationsLastMinute` is the host-wide 60-second window.
 
@@ -138,11 +142,11 @@ Hard rules, not overridable by environment variables or callers:
 | `maxChars` | integer | Snippet cap in `digest.reads`, 1-100000, default 1200 |
 | `async` | boolean | Return `{runId}` immediately instead of waiting for the digest |
 
-Each step has a `type`, may set `as` (variable name, `[A-Za-z][A-Za-z0-9_-]{0,39}`) and `timeoutMs` (1-30000, default 30000), and is one of:
+Each step has a `type`, may set `as` (variable name, `[A-Za-z][A-Za-z0-9_-]{0,39}`) and `timeoutMs` (1-30000), and is one of:
 
 | `type` | Required | Optional | Behavior |
 | --- | --- | --- | --- |
-| `open` | `url` | `name` (1-24 characters) | Opens one tab and counts one navigation; every workflow URL must share one origin |
+| `open` | `url` | `name` (1-24 characters; overrides the definition name for this round) | Opens one tab and counts one navigation; every workflow URL must share one origin |
 | `scroll` | `session` (`$ref`) | `dy`, `dx`, `waitMs` | Humanized scroll, distance ≤4000 per axis, optional wait up to 10 seconds |
 | `extract` | `session`, `root`, `fields` | `limit`, `frames`, `required`, `append`, `dedupeBy` | Same semantics as the `extract` action. It keeps scrolling (1200 px + 400 ms) for up to 4 passes until `limit` is reached or a pass returns no rows; `append` merges a previous `as` result, `dedupeBy` drops duplicate values, and the chain holds at most 100 rows |
 | `open_batch` | `from` (`$rows`) or `urls` | `field` (default `href`), `batchSize` (default 10), `concurrency`, `ramp`, `referrer`, `keepLive`, `batchPauseMs`, `noRound`, `read` | Opens detail tabs in chunks of at most `batchSize`, shrunk to the free round/profile slots. Each chunk is all-or-nothing: a failed open stops the rest of that chunk and `close_opened` closes what it opened; later chunks continue. `read` runs `read_many` on the opened sessions and then closes them |
@@ -151,7 +155,7 @@ Each step has a `type`, may set `as` (variable name, `[A-Za-z][A-Za-z0-9_-]{0,39
 | `pause` | `ms` | | Waits 1-10000 ms |
 | `assert` | `from` (`$ref`), `atLeast` | | Fails the run when the referenced result has fewer than `atLeast` items (1-50) |
 
-`read` on `open_batch` and `read_batch` takes `{maxChars, includeText, concurrency}` and is passed to `read_many`. Variables are literal `$name` references to earlier `as` results. `session`, `from` and `sessions` must be `$name`; `field` is a literal field name such as `href`. There are no expressions, arithmetic, conditions, loops or JavaScript: anything conditional is the agent's decision between separate calls.
+`read` on `open_batch` and `read_batch` takes `{maxChars, includeText, concurrency}` and is passed to `read_many`. An explicit `timeoutMs` is a hard per-step deadline: on expiry the host stops waiting for the in-flight browser call (the page action may already have run), the run stops with `STEP_TIMEOUT`, and cleanup runs. When `timeoutMs` is omitted, only `budgetMs` bounds the step, because batch steps can legitimately spend their time in pacing waits. Variables are literal `$name` references to earlier `as` results. `session`, `from` and `sessions` must be `$name`; `field` is a literal field name such as `href`. There are no expressions, arithmetic, conditions, loops or JavaScript: anything conditional is the agent's decision between separate calls.
 
 | Bound | Value |
 | --- | --- |
@@ -160,7 +164,7 @@ Each step has a `type`, may set `as` (variable name, `[A-Za-z][A-Za-z0-9_-]{0,39
 | Tabs per `open_batch` / `read_batch` / `close_batch` chunk | 10 |
 | Detail-navigation budget in the definition | 50 (10 charged per `open_batch` step) |
 | Total navigation budget in the definition | 82 (50 detail + 32 steps); each `open` step also checks it at runtime |
-| Step timeout | 30 seconds |
+| Step timeout | Optional `timeoutMs` per step, 1-30000; the hard ceiling is 30 seconds |
 | Run budget | 1-120 seconds, default 90 |
 | Active tabs | The profile's total, hard maximum 10 |
 
@@ -293,7 +297,7 @@ Failed tools return `isError` with `{"error":"...","code":"..."}`; `code` is a s
 | `ok` | boolean | `true` only when the run finished with no error, halt or partial result |
 | `partial` | boolean | At least one step, error or cleanup left work unfinished |
 | `reason` | string \| null | First stop reason: `CHALLENGE`, `COOLDOWN`, `BUDGET_EXCEEDED`, `STEP_TIMEOUT`, `QUOTA_EXCEEDED`, `CANCELLED`, `STOPPED`, or an error code |
-| `reasons` | string[] | Every distinct stop reason, in the order encountered |
+| `reasons` | string[] | Stop reasons recorded before the run halted; normally a single reason |
 | `elapsedMs` / `budgetMs` | number | Wall time used / budget requested |
 | `peakTabs` | number | Highest number of live tabs recorded during the run (≤10) |
 | `navigations` | number | Real page loads: every `open` step and every opened `open_batch` tab, including the feed |
@@ -305,7 +309,7 @@ Failed tools return `isError` with `{"error":"...","code":"..."}`; `code` is a s
 | `phases` | array | One object per executed step (see below) |
 | `errors` | array | Up to three step/phase `{step,type,phase?,error,code,hasSecret?,failures?}` objects in the digest; if writing the artifact fails, one more `phase: 'artifact'` error is appended, so the digest can hold four. The artifact keeps the full list. The digest has no `details` field, and each `failures[]` item is `{session,error,code,hasSecret?}` |
 | `cards` | array | Extracted rows, redacted and capped |
-| `reads` | array | `{index,title,url,snippet,ok,code?}` per read; snippets are capped |
+| `reads` | array | Reads performed by `open_batch`'s `read` option: `{index,title,url,snippet,ok,code?}` per read, snippets capped. `read_batch` results appear in `counts.read` and its phase, not in `reads` |
 | `budget` | object | `{maxTabs,maxNavigations,stepTimeoutMs}` hard ceilings |
 | `artifact` | string \| null | Absolute path of the local run artifact, when it could be written |
 

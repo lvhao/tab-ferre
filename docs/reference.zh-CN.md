@@ -58,6 +58,8 @@ README 讲定位与快速开始；安装、修复、升级与卸载见 [INSTALL.
 
 ## 批量原语
 
+批量结果会 redact 返回的 URL：query 与 fragment 中的凭据参数（`token`、`auth`、`code`、`state`、`csrf`、`session` 等）变成 `redacted`，URL userinfo 被去除。调用方需要重新打开页面时保留自己的原始输入。
+
 ### extract
 
 `extract SESSION ROOT --fields '<json>' [--limit N] [--frames top|all] [--required a,b]`（MCP `tab_ferre_extract`）一次读取重复结构。对每个匹配 `root` 的元素，每个字段的 `selector` 先在该元素自身、再在其子树中查找；文本折叠空白并截断，属性只读允许清单内的项，不执行任何页面 JavaScript。
@@ -97,8 +99,8 @@ tab-ferre extract SESSION 'section.card' --fields '{
 
 - `name`（最多 24 字符）是本轮/分组标题；`newRound` 会结束本次调用之前创建的轮次；`keepLive` 让标签以接近前台的速度运行，但不聚焦 Chrome。
 - `concurrency`（1-10）是并发通道数；`ramp` 指定前几波的批量；`batchPauseMs`（默认 1200）是波间等待。
-- 打开前会检查全部配额：`urls` 数量超过档位总标签预算时整批直接 `QUOTA_EXCEEDED`；否则由轮次配额、浏览器配额、剩余档位预算和并发调用共享的 host 级批量预算决定本次能占多少槽位，放不下的 URL 以 `skipped: "quota"` 返回并置 `partial: true`，不会超开。
-- 每次真实打开前都从安全治理器领取一个导航额度，需要时等待补充。发生停止（挑战、stop-all、冷却、配额）时，`cleanup: "close_opened"`（默认）关闭本次调用已打开的标签；`cleanup: "keep_opened"` 留给调用方。
+- 打开前会检查全部配额。轮次配额和浏览器全局配额是 all-or-nothing：整个 `urls` 放不进目标轮次或浏览器时，调用在打开任何标签前直接 `QUOTA_EXCEEDED`。`urls` 数量超过档位总标签预算时也整批拒绝。只有剩余档位预算和并发调用共享的 host 级批量预算会让请求缩水；放不下的 URL 以 `skipped: "quota"` 返回，同时 `ok: false`、`partial: true`，已经打开的标签保留给调用方。
+- 每次真实打开前都从安全治理器领取一个导航额度，需要时等待补充。发生停止（挑战、stop-all、冷却、打开失败）时，`cleanup: "close_opened"`（默认）关闭本次调用已打开的标签；`cleanup: "keep_opened"` 留给调用方。配额缩水不是 halt：它不会关闭已打开的标签，`cleanup` 也报告没有关闭。
 - 返回 `{ok, count, opened, createdTabs, failed, skipped, concurrency, elapsedMs, roundId, round, cleanup, sessions, stopped?, partial?, error?, code?, challenge?, closedByChallenge?}`；`cleanup` 为 `{policy, closed, failed, timedOut?, failures?}`，每个会话为 `{index, id?, url, ok, skipped?, error?, code?, elapsedMs}`，URL 已 redact。
 
 `open_many` 没有单次调用的档位参数；它使用当前 owner 已选的档位，未选择时是 `safe`。需要更宽的批量时放进 `workflow`：`safe` 下同一时间最多 4 个活跃标签（含 feed），导航速率 6/分钟。
@@ -107,21 +109,23 @@ tab-ferre extract SESSION 'section.card' --fields '{
 
 治理器是 host 侧硬约束，不是建议；对每个 owner 的 open、批量和 workflow 生效。
 
-| 档位 | 详情标签 | 总活跃标签（含 feed） | 导航/分钟 | 何时使用 |
-| --- | ---: | ---: | ---: | --- |
-| `safe`（默认） | 3 | 4 | 6 | 所有未显式选择档位的调用 |
-| `balanced` | 6 | 7 | 30 | 显式选择该档位的 workflow |
-| `fast` | 9 | 10 | 84 | 仅在 `allowFast: true` 且人工明确批准时 |
+| 档位 | 总活跃标签（含 feed） | 导航/分钟 | 何时使用 |
+| --- | ---: | ---: | --- |
+| `safe`（默认） | 4 | 6 | 未显式选择档位的批量/workflow 默认值 |
+| `balanced` | 7 | 30 | 显式选择该档位的 workflow |
+| `fast` | 10 | 84 | 仅在 `allowFast: true` 且人工明确批准时 |
+
+档位约束的是批量与 workflow 的标签预算。普通单次 `open` 不是批量：它受 pacing、冷却、stop-all 和 10 个标签的轮次硬上限约束，但不受档位总标签预算约束，因此 `safe` 下连续单开也可以达到 10 个标签。`safety status` 仍会返回每个档位的 `detailTabs`，但调度器实际执行的是总标签预算；详情标签数只是描述值，不是单独的硬上限。
 
 不可被环境变量或调用方突破的硬规则：
 
 - 每个批量/workflow、每个轮次最多 10 个活跃标签；轮次上限取 `TAB_FERRE_MAX_TABS_PER_ROUND` 与 10 的较小值。
-- host 全局最多 120 次真实导航/分钟。Pacing 使用 token bucket：突发容量等于档位总标签预算，按档位速率补充。批量会等待下一个 token；交互式单次导航则直接返回 `RATE_LIMITED`。
+- host 全局最多 120 次真实导航/分钟。Pacing 使用 token bucket：突发容量等于档位总标签预算，按档位速率补充。批量会等待下一个 token；交互式单次导航在档位 token 用尽时返回 `RATE_LIMITED`。把 host 全局窗口推过 120/分钟会以 `INVALID_REQUEST` 拒绝。
 - 计入导航的是 `open`、`navigate`、`reload`、`click new_tab` 和每个 `open_many` 标签。`read`、`snapshot`、`get`、`extract`、`scroll`、`close` 不消耗 pacing。
 - 高风险站点拒绝 `humanize: false`；批量输入仍走正常拟人路径。
 - `challengePolicy` 固定为 stop-all：`CHALLENGE` 停止调度，把被挑战标签交给人工，在有界清理窗口内关闭 workflow 的其他 Agent 标签，并写入 24 小时冷却。不重试。
 - 冷却持久化在 `~/.tab-ferre/safety.json`。生效期间，所有 `open_many`/workflow 批量和高风险单次 `open` 返回 `COOLDOWN`，带 `details.cooldownUntil` 与 `details.remainingMs`；其他 owner 在普通站点仍可工作，被挑战 owner 的 stop-all 仍生效。
-- 只有人工能清除冷却：`tab-ferre safety clear --confirm`（MCP `tab_ferre_safety` 传 `action: "clear", confirm: true`）。清除只移除冷却；stop-all 通常在轮次/workflow 清理成功后结束，清理失败则会保留。挑战后不要自动清除。
+- 只有人工能清除冷却：`tab-ferre safety clear --confirm`（MCP `tab_ferre_safety` 传 `action: "clear", confirm: true`）。清除只移除冷却；stop-all 属于 workflow/轮次，workflow 结束时会释放自己的专用 owner，交互轮次则在清理成功关闭时结束。挑战后不要自动清除冷却。
 
 `safety status` 返回 `{ok, profile, profiles, defaultProfile, hardMaxTabs, hardMaxNavigationsPerMinute, cooldownUntil, cooldownActive, cooldownReason, cooldownRemainingMs, stopped, navigationsLastMinute}`。`profile` 是当前 owner 选中的档位（除非 workflow 选择，否则为 `safe`），`stopped` 是该 owner 的 stop-all 状态，`navigationsLastMinute` 是 host 全局 60 秒窗口计数。
 
@@ -138,11 +142,11 @@ tab-ferre extract SESSION 'section.card' --fields '{
 | `maxChars` | integer | `digest.reads` 的 snippet 上限，1-100000，默认 1200 |
 | `async` | boolean | 立即返回 `{runId}`，不等待 digest |
 
-每个步骤有 `type`，可选 `as`（变量名，`[A-Za-z][A-Za-z0-9_-]{0,39}`）和 `timeoutMs`（1-30000，默认 30000），类型如下：
+每个步骤有 `type`，可选 `as`（变量名，`[A-Za-z][A-Za-z0-9_-]{0,39}`）和 `timeoutMs`（1-30000），类型如下：
 
 | `type` | 必填 | 可选 | 行为 |
 | --- | --- | --- | --- |
-| `open` | `url` | `name`（1-24 字符） | 打开一个标签，计 1 次导航；所有 workflow URL 必须同源 |
+| `open` | `url` | `name`（1-24 字符；覆盖本轮的定义名） | 打开一个标签，计 1 次导航；所有 workflow URL 必须同源 |
 | `scroll` | `session`（`$ref`） | `dy`、`dx`、`waitMs` | 拟人滚动，单轴距离 ≤4000，可选等待最多 10 秒 |
 | `extract` | `session`、`root`、`fields` | `limit`、`frames`、`required`、`append`、`dedupeBy` | 语义同 `extract` 动作。未达到 `limit` 时会自行滚动（1200px + 400ms），最多 4 轮，直到达标或某一轮为空；`append` 合并前一个 `as` 结果，`dedupeBy` 去重，整条链最多 100 行 |
 | `open_batch` | `from`（`$rows`）或 `urls` | `field`（默认 `href`）、`batchSize`（默认 10）、`concurrency`、`ramp`、`referrer`、`keepLive`、`batchPauseMs`、`noRound`、`read` | 按每批最多 `batchSize` 打开详情，实际会缩减到轮次/档位的空闲槽位。每批 all-or-nothing：某个 open 失败会停止该批剩余打开，并由 `close_opened` 关闭本批已开标签；后续批继续。`read` 会对打开的会话执行 `read_many`，随后关闭 |
@@ -151,7 +155,7 @@ tab-ferre extract SESSION 'section.card' --fields '{
 | `pause` | `ms` | | 等待 1-10000ms |
 | `assert` | `from`（`$ref`）、`atLeast` | | 引用结果少于 `atLeast` 项（1-50）时让运行失败 |
 
-`open_batch` 和 `read_batch` 的 `read` 取 `{maxChars, includeText, concurrency}`，会传给 `read_many`。变量只能是引用前序 `as` 结果的字面量 `$name`。`session`、`from`、`sessions` 必须是 `$name`；`field` 是 `href` 这类字面字段名。没有表达式、算术、条件、循环或 JavaScript：任何条件判断都由 Agent 在多次调用之间决定。
+`open_batch` 和 `read_batch` 的 `read` 取 `{maxChars, includeText, concurrency}`，会传给 `read_many`。显式 `timeoutMs` 是该步骤的硬截止：超时后 host 不再等待在途浏览器调用（页面动作可能已经执行），运行以 `STEP_TIMEOUT` 停止并执行清理。省略 `timeoutMs` 时只有 `budgetMs` 约束该步骤，因为批量步骤可能合法地花时间在 pacing 等待上。变量只能是引用前序 `as` 结果的字面量 `$name`。`session`、`from`、`sessions` 必须是 `$name`；`field` 是 `href` 这类字面字段名。没有表达式、算术、条件、循环或 JavaScript：任何条件判断都由 Agent 在多次调用之间决定。
 
 | 边界 | 值 |
 | --- | --- |
@@ -160,7 +164,7 @@ tab-ferre extract SESSION 'section.card' --fields '{
 | 单个 `open_batch` / `read_batch` / `close_batch` 批次标签数 | 10 |
 | 定义中的详情导航预算 | 50（每个 `open_batch` 步骤计 10） |
 | 定义中的总导航预算 | 82（50 详情 + 32 步）；每个 `open` 步骤运行时也会检查 |
-| 单步超时 | 30 秒 |
+| 单步超时 | 可选的每步 `timeoutMs`，1-30000；硬上限 30 秒 |
 | 运行预算 | 1-120 秒，默认 90 |
 | 活跃标签 | 档位总量，硬上限 10 |
 
@@ -293,7 +297,7 @@ claude mcp add --scope user --transport stdio tab-ferre -- "/绝对路径/node" 
 | `ok` | boolean | 仅当没有错误、停止或部分结果时为 `true` |
 | `partial` | boolean | 至少一个步骤、错误或清理留下未完成的工作 |
 | `reason` | string \| null | 首个停止原因：`CHALLENGE`、`COOLDOWN`、`BUDGET_EXCEEDED`、`STEP_TIMEOUT`、`QUOTA_EXCEEDED`、`CANCELLED`、`STOPPED` 或错误码 |
-| `reasons` | string[] | 所有不同的停止原因，按出现顺序 |
+| `reasons` | string[] | 运行停止前记录到的停止原因；通常只有一个 |
 | `elapsedMs` / `budgetMs` | number | 实际耗时 / 请求预算 |
 | `peakTabs` | number | 运行期间记录到的最大活跃标签数（≤10） |
 | `navigations` | number | 真实页面加载：每个 `open` 步骤和每个成功打开的 `open_batch` 标签（含 feed） |
@@ -305,7 +309,7 @@ claude mcp add --scope user --transport stdio tab-ferre -- "/绝对路径/node" 
 | `phases` | array | 每个实际执行的步骤一个对象（见下） |
 | `errors` | array | digest 中最多三条 step/phase 错误 `{step,type,phase?,error,code,hasSecret?,failures?}`；若 artifact 写入失败，会再追加一条 `phase: 'artifact'` 错误，因此 digest 最多可有四条。artifact 保留完整列表。digest 没有 `details` 字段，`failures[]` 每项为 `{session,error,code,hasSecret?}` |
 | `cards` | array | 提取出的行，已 redact 并截断 |
-| `reads` | array | 每次读取的 `{index,title,url,snippet,ok,code?}`；snippet 已截断 |
+| `reads` | array | 由 `open_batch` 的 `read` 选项产生的读取：每次为 `{index,title,url,snippet,ok,code?}`，snippet 已截断。`read_batch` 的结果计入 `counts.read` 和对应 phase，不写入 `reads` |
 | `budget` | object | `{maxTabs,maxNavigations,stepTimeoutMs}` 硬上限 |
 | `artifact` | string \| null | 运行 artifact 的本地绝对路径（写入成功时） |
 

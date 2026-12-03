@@ -95,13 +95,14 @@ Do not use `workflow` for a single page read or a one-off click; `read`, `extrac
 
 Every open is paced by the safety governor. The default is `safe`:
 
-| Profile | Active tabs | Navigations/minute | Use |
+| Profile | Active tabs (batch/workflow) | Navigations/minute | Use |
 | --- | ---: | ---: | --- |
-| `safe` | 4 (feed + 3 details) | 6 | Default; always start here |
+| `safe` | 4 (for example feed + 3 details) | 6 | Default; always start here |
 | `balanced` | 7 | 30 | Only when the user accepts a wider batch |
 | `fast` | 10 | 84 | Only after the user explicitly approves; pass `safety: {profile: "fast", allowFast: true}` |
 
 - Never select `balanced` or `fast` on your own. State the profile and the expected tab count to the user; `fast` needs explicit approval.
+- The active-tab column is the batch/workflow budget. A plain single `open` is paced but only capped by the hard 10-tab round limit; do not use single opens to get around a batch quota.
 - `open-many` has no profile parameter and runs at `safe`. Put a wider batch in a `workflow`.
 - `safety status` (MCP `tab_ferre_safety`) shows the current profile, cooldown, stop-all and the last-minute navigation count. Never clear a cooldown automatically; only the user can run `tab-ferre safety clear --confirm`.
 - Do not fan out parallel tool calls to get around pacing or the 10-tab cap. The 120/minute window is host-wide, tab caps are per batch/round, and a challenge stops the whole owner, not just one tab.
