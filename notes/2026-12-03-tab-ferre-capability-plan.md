@@ -61,6 +61,8 @@
 
 **结论：** `for_each` 适合“同一页面列表 + 共享详情面板”（例如点一条职位、右侧详情面板异步刷新、再 `get` 固定 selector）。小红书卡片点击后是新的详情文档/子 tab，旧 ref 会失效，且没有子 session 句柄，所以 `for_each` 不能完成“开 50 个详情并读”。
 
+`for_each` 没有自己的总时限；其 snapshot 受 12s frame budget，内层每个动作仍受 10/18s（normal/heavy）约束。
+
 > 实测规范化阶段：`for_each` 内写 `{"action":"get","args":{"kind":"attr","attribute":"href"}}` 会直接报 `get attr requires ref or selector`；它不是“运行时拿不到 ref”，而是**先在参数校验就失败**。
 
 > 一个更小的 stopgap 是把 `get` 也加入 `selectorActions`，让 `for_each` 能读当前 item 的 href/text；但它只能读被匹配的那个节点（通常是标题链接），读不到同卡的作者/点赞/评论等兄弟字段，仍需要 `extract` 做卡片级结构化。这个 stopgap 可做，但不足以替代 `extract`。
@@ -265,7 +267,7 @@
 - `urls` 1–10；`concurrency` 1–10；`ramp` 是前几批的 batch size，后续用 `concurrency`；`batchPauseMs` 为批间停顿。
 - `referrer` 必须是和首个目标同源的 http(s) URL；不合法则清空。
 - **所有 `urls` 必须同源**；混源直接 `INVALID_REQUEST`，避免一个 batch 跨站点共享 quota/round。
-- **高风险站点（含小红书）默认要求 referrer**：没有 referrer 时 `open_many` 返回 `INVALID_REQUEST`；只有显式 `allowDirect:true` 才允许直开，并记录为风险操作。理由：批量直开深链比“从 feed 点开”更像脚本。
+- **高风险站点（含小红书）强制要求 referrer**：没有 referrer 时 `open_many` 直接返回 `INVALID_REQUEST`，不提供 `allowDirect` 绕过。理由：批量直开深链比“从 feed 点开”更像脚本。非高风险站点才允许无 referrer。
 - **quota 原子检查：** 先检查目标 round 的 active tabs + urls.length ≤ `maxTabsPerRound`，且全局 active + urls.length ≤ `globalTabs`；不足时在打开前返回 `QUOTA_EXCEEDED`，不先开一半。
 - **部分失败：** 打开失败时默认 `cleanup:"close_opened"`，关闭本批已开的 tab，返回已开/失败列表；workflow 内部固定使用这个策略。
 - 返回 `{ok, sessions:[{index,id,url,ok,error?}], opened, failed, elapsedMs}`；`url` 默认 redact token/认证参数。
@@ -468,6 +470,8 @@
 **workflow 步骤：** R1 workflow 返回 50 卡 → 模型选 5 条（或 workflow 用评论数启发式选）→ 第二次 workflow `openReadClose`（batchSize 5，不 ramp，referrer=explore）→ digest。
 
 **能力需求：** `extract` + `open_many` + `read_many` + `close_many` + `workflow`。
+
+**口径：** 这里的 22–36s 是按 `openReadClose` + `open_many` 估算（与 G 同打开语义，只是 5 条）；如果按附录 R2 要求“5 次真实人化 click”，则用现有单条 `click` 逐条（或 P2 的顺序 `clickBatch`），浏览器时间多约 7s，仍在这个量级，但风险按附录 R2 评估，不要把它当成 `open_many` 的低风险。
 
 **预估：**
 
