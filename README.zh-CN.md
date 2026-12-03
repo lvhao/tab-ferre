@@ -85,6 +85,7 @@ Agent 会：
 | 等状态 | `wait`（时间 / 文字 / URL / 加载） |
 | 留证据 | `screenshot`、`pdf`、`inspect`（动作日志） |
 | 批量处理 | `run`（一次最多 20 步，支持 `for_each` 列表） |
+| 批量标签与流水线 | `extract`、`open-many` / `read-many` / `close-many`、`workflow`（一次有界跨标签运行） |
 
 完整命令见 [命令参考](docs/reference.zh-CN.md)。
 

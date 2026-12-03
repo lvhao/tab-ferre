@@ -1,3 +1,6 @@
+# Built-in YAML workflow executed by TabFerre itself (`tab-ferre skill run tab-ferre@1.0.0 SESSION`).
+# It is not the MCP tool catalog: tool schemas live in src/actions.js and are documented in
+# docs/reference.md (extract, read_many/close_many/open_many, workflow, safety).
 name: tab-ferre
 version: 1.0.0
 description: 读取当前页面的无障碍结构，不更改页面。
