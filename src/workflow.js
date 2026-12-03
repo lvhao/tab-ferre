@@ -346,9 +346,14 @@ const countFor = result => {
   if (typeof result.waitedMs === 'number') return 1;
   return 0;
 };
-const phaseOf = (name, type, timing, result, { navigations = 0, errors = [] } = {}) => ({
-  name, type, durationMs: Math.max(0, timing.now() - timing.at),
+const phaseOf = (name, type, timing, result, { navigations = 0, errors = [], concurrency } = {}) => ({
+  name, type, startedAt: new Date(timing.at).toISOString(),
+  durationMs: Math.max(0, timing.now() - timing.at),
   ...summaryOf(result), count: countFor(result), navigations,
+  // Batch steps report the parallel lane count they actually used; a single action is 1.
+  concurrency: Number.isInteger(concurrency)
+    ? concurrency
+    : Number.isInteger(result?.concurrency) ? result.concurrency : 1,
   errors: errors.slice(0, 3), peakTabs: timing.tabs()
 });
 const dedupe = (rows, field, extract = row => row) => {
@@ -413,6 +418,50 @@ export function createRunStore({ stateDir = home, now = () => Date.now(), clean 
         return JSON.parse(readFileSync(path, 'utf8'));
       } catch { return null; }
     },
+    // Metadata for `tab-ferre runs list`: enough to identify a run without loading step
+    // bodies into a terminal. Corrupt or expired artifacts are ignored, never fatal.
+    list() {
+      prune();
+      let entries;
+      try { entries = readdirSync(directory); } catch { return []; }
+      const values = [];
+      for (const entry of entries) {
+        if (!entry.endsWith('.json')) continue;
+        const runId = entry.slice(0, -'.json'.length);
+        if (!/^[a-f0-9-]{36}$/.test(runId)) continue;
+        try {
+          const path = join(directory, entry);
+          const info = statSync(path);
+          if (info.mtimeMs <= now() - runRetentionMs) continue;
+          const value = JSON.parse(readFileSync(path, 'utf8'));
+          values.push({
+            runId, name: typeof value.name === 'string' ? value.name : '',
+            ok: value.ok === true, partial: value.partial === true,
+            reason: typeof value.reason === 'string' ? value.reason : null,
+            finishedAt: typeof value.finishedAt === 'string' ? value.finishedAt : null,
+            elapsedMs: Number.isFinite(value.elapsedMs) ? value.elapsedMs : null,
+            peakTabs: Number.isFinite(value.peakTabs) ? value.peakTabs : null,
+            navigations: Number.isFinite(value.navigations) ? value.navigations : null,
+            detailNavigations: Number.isFinite(value.detailNavigations) ? value.detailNavigations : null,
+            artifactBytes: info.size
+          });
+        } catch {}
+      }
+      return values.sort((left, right) =>
+        String(right.finishedAt || '').localeCompare(String(left.finishedAt || '')));
+    },
+    // `tab-ferre runs clear`: delete every artifact this store owns. Only UUID-named JSON
+    // files are touched, so an unrelated file in the directory survives.
+    clear() {
+      let entries;
+      try { entries = readdirSync(directory); } catch { return 0; }
+      let deleted = 0;
+      for (const entry of entries) {
+        if (!entry.endsWith('.json') || !/^[a-f0-9-]{36}\.json$/.test(entry)) continue;
+        try { rmSync(join(directory, entry), { force: true }); deleted++; } catch {}
+      }
+      return deleted;
+    },
     prune
   };
 }
@@ -459,7 +508,7 @@ export function createWorkflow({
       phases: [], errors: [], reasons: [], cards: [], reads: [],
       budget: { maxTabs: 10, maxNavigations, stepTimeoutMs: maxStepTimeoutMs },
       counts: { opened: 0, read: 0, closed: 0, extracted: 0, failed: 0, steps: 0 },
-      peakTabs: 0, navigations: 0, navigationsPerMinute: 0,
+      peakTabs: 0, navigations: 0, detailNavigations: 0, navigationsPerMinute: 0,
       challenge: false, cooldownUntil: null, partial: false,
       artifact: null, reason: null
     };
@@ -518,13 +567,19 @@ export function createWorkflow({
         const retry = await closeOnce(residual.map(item => item.session));
         if (retry.timedOut) {
           const waited = timedOut(residual.map(item => item.session));
-          return { closed, skipped, failed: waited.failed, failures: waited.failures };
+          return {
+            closed, skipped, failed: waited.failed, failures: waited.failures,
+            ...(Number.isInteger(first.result?.concurrency) ? { concurrency: first.result.concurrency } : {})
+          };
         }
         closed += retry.result.closed || 0;
         skipped += retry.result.skipped || 0;
         residual = collect(retry.result);
       }
-      return { closed, skipped, failed: residual.length, failures: failureDetails(residual) };
+      return {
+        closed, skipped, failed: residual.length, failures: failureDetails(residual),
+        ...(Number.isInteger(first.result?.concurrency) ? { concurrency: first.result.concurrency } : {})
+      };
     };
     // The extension serializes close behind an in-flight open. A bounded cleanup keeps a
     // challenge/cancel from stretching into the 20s bridge timeout; the abandoned close keeps
@@ -718,23 +773,43 @@ export function createWorkflow({
                 throw fail('open_batch URL leaves the workflow origin', 409, codes.ORIGIN_MISMATCH);
             }
             // batchSize defaults to one full batch (maxBatch); concurrency only controls the
-            // wave size inside that batch, never the grouping.
-            const batchSize = step.batchSize ?? maxBatch;
-            const batches = [];
-            for (let offset = 0; offset < urls.length; offset += batchSize)
-              batches.push(urls.slice(offset, offset + batchSize));
+            // wave size inside that batch, never the grouping. The round may already hold a
+            // feed, a kept-live tab or earlier batch results, so every chunk is also lowered to
+            // the slots actually free. Without that, openMany's all-or-nothing round pre-check
+            // would fail the whole step with QUOTA_EXCEEDED instead of opening what fits.
+            const requestedBatchSize = step.batchSize ?? maxBatch;
+            const roundRoom = () => {
+              if (typeof workspace.quota !== 'function') return maxBatch;
+              const quota = workspace.quota(ownerId);
+              // openMany supersedes an older round before opening; that round's tabs free up.
+              const supersedes = !step.noRound && quota.roundCreated !== null && quota.roundCreated < startedAt;
+              const roundRoom = supersedes ? quota.roundCap : quota.roundRoom;
+              const globalRoom = supersedes
+                ? Math.max(0, quota.globalTabs - (quota.activeTabs - quota.inRound))
+                : quota.globalRoom;
+              return Math.max(0, Math.min(roundRoom, globalRoom));
+            };
             const sessions = [];
             const batchFailures = [];
-            let batchCode = null;
-            for (const batch of batches) {
+            const skippedQuota = [];
+            let batchCode = null, batchConcurrency = 1;
+            for (let offset = 0; offset < urls.length;) {
               check();
+              const room = roundRoom();
+              if (room <= 0) {
+                skippedQuota.push(...urls.slice(offset));
+                break;
+              }
+              const size = Math.min(requestedBatchSize, room);
+              const batch = urls.slice(offset, offset + size);
+              offset += size;
               const opened = await workspace.openMany(ownerId, {
                 urls: batch.map(url => webUrl(url).href),
                 name: definition.name,
                 ...(step.noRound ? {} : { newRound: true }),
                 ...(step.referrer ? { referrer: redactUrl(step.referrer) } : {}),
                 ...(step.keepLive ? { keepLive: true } : {}),
-                concurrency: step.concurrency ?? batchSize,
+                concurrency: step.concurrency ?? size,
                 ...(step.ramp ? { ramp: step.ramp } : {}),
                 batchPauseMs: step.batchPauseMs ?? 0,
                 cleanup: 'close_opened'
@@ -743,10 +818,15 @@ export function createWorkflow({
                 cleanupRemaining: () => cleanupRemainingMs(),
                 onChallenge: () => abort('CHALLENGE')
               });
+              batchConcurrency = Math.max(batchConcurrency, opened.concurrency || 1);
               const liveBefore = digest.counts.opened - digest.counts.closed;
               digest.navigations += opened.opened || 0;
+              digest.detailNavigations += opened.opened || 0;
               digest.counts.opened += opened.opened || 0;
               digest.counts.failed += opened.failed || 0;
+              // Tabs closed by the challenge sibling sweep are as closed as the ones this
+              // call's close_opened cleanup reports; both belong to the run's closed count.
+              digest.counts.closed += opened.closedByChallenge || 0;
               // Peak counts every session the call created, including a tab whose open failed
               // after the record existed and is closed by close_opened below. Successful opens
               // alone undercount that transient.
@@ -785,6 +865,9 @@ export function createWorkflow({
                 });
                 digest.counts.read += read.results.filter(item => item.ok).length;
                 digest.counts.failed += read.errors || 0;
+                // A read challenge sweeps the round's other tabs inside readMany; those are
+                // closed for this run even though closeWithRetry will only see them as skipped.
+                digest.counts.closed += read.closedByChallenge || 0;
                 const readStopped = read.stopped || read.code || read.challenge || externalCancel;
                 const readFailures = read.results.filter(item => !item.ok && !item.skipped);
                 if (readFailures.length) {
@@ -871,10 +954,22 @@ export function createWorkflow({
                 }
               }
             }
+            // URLs that found no free slot were never attempted; report them as a quota
+            // partial (the same contract open_many uses) instead of a fatal step.
+            if (skippedQuota.length) {
+              const message = `${skippedQuota.length} URL(s) skipped: the round tab quota is full`;
+              batchCode = batchCode || codes.QUOTA_EXCEEDED;
+              rememberReason(codes.QUOTA_EXCEEDED);
+              digest.errors.push({
+                step: index + 1, type: step.type, error: message, code: codes.QUOTA_EXCEEDED
+              });
+              batchFailures.push({ session: '', error: message, code: codes.QUOTA_EXCEEDED });
+            }
             result = {
               ok: !halted && batchFailures.length === 0, sessions, count: sessions.length,
+              concurrency: batchConcurrency,
               partial: Boolean(halted) || batchFailures.length > 0,
-              ...(halted ? { code: batchCode || halted } : {}),
+              ...(batchCode || halted ? { code: batchCode || halted } : {}),
               ...(batchFailures.length ? { failures: batchFailures } : {})
             };
           } else if (step.type === 'read_batch') {
@@ -891,6 +986,8 @@ export function createWorkflow({
             });
             digest.counts.read += read.results.filter(item => item.ok).length;
             digest.counts.failed += read.errors || 0;
+            // Tabs closed by the challenge sibling sweep belong to this run's closed count.
+            digest.counts.closed += read.closedByChallenge || 0;
             if (read.challenge) {
               digest.challenge = true;
               abort('CHALLENGE');
@@ -971,11 +1068,25 @@ export function createWorkflow({
             break;
           }
         } catch (error) {
-          if (error.code === codes.CHALLENGE) {
+          // A challenge must always surface in the digest, even when this step stopped with
+          // STOPPED before reaching the branch that records it: a read skipped after a
+          // same-batch challenge is the common case, where the open already aborted the run.
+          const challengeStop = error.code === codes.CHALLENGE ||
+            error.workflowReason === 'CHALLENGE' || halted === 'CHALLENGE';
+          if (challengeStop) {
             digest.challenge = true;
             abort('CHALLENGE');
-            digest.cooldownUntil = error.cooldownUntil || error.details?.cooldownUntil || digest.cooldownUntil;
+            digest.cooldownUntil = error.cooldownUntil || error.details?.cooldownUntil ||
+              safety.status(ownerId).cooldownUntil || digest.cooldownUntil;
           }
+          // The workspace challenge handler closes the round's sibling tabs before returning;
+          // those closes belong to this run's counts, or opened-closed drifts by their number.
+          digest.counts.closed += Number.isInteger(error.closedTabs) ? error.closedTabs : 0;
+          // A step stopped because the run was already challenged reports CHALLENGE, not the
+          // generic STOPPED code, so error consumers stay consistent with digest.reason.
+          const reported = challengeStop && error.code !== codes.CHALLENGE
+            ? { message: error.message, code: codes.CHALLENGE }
+            : error;
           if (error.workflowReason) {
             rememberReason(error.workflowReason);
             if (error.code === 'BUDGET_EXCEEDED') {
@@ -985,11 +1096,11 @@ export function createWorkflow({
           else if (error.code === codes.STOPPED) rememberReason('STOPPED');
           else if (error.code === codes.CHALLENGE) rememberReason('CHALLENGE');
           else rememberReason(error.code || 'FAILED');
-          digest.errors.push({ step: index + 1, type: step.type, ...errorOf(error) });
-          digest.phases.push(phaseOf(label, step.type, stepStart, { ok: false, ...errorOf(error) }, {
-            navigations: digest.navigations - navBefore, errors: [errorOf(error)]
+          digest.errors.push({ step: index + 1, type: step.type, ...errorOf(reported) });
+          digest.phases.push(phaseOf(label, step.type, stepStart, { ok: false, ...errorOf(reported) }, {
+            navigations: digest.navigations - navBefore, errors: [errorOf(reported)]
           }));
-          steps.push({ index: index + 1, type: step.type, name: label, ok: false, durationMs: now() - stepStart.at, ...errorOf(error) });
+          steps.push({ index: index + 1, type: step.type, name: label, ok: false, durationMs: now() - stepStart.at, ...errorOf(reported) });
           fatal = error;
           break;
         }

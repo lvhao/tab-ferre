@@ -15,6 +15,7 @@ README 讲定位与快速开始；安装、修复、升级与卸载见 [INSTALL.
 | 枚举与读取 | `list`、`inspect SESSION [--sections logs,ax,console,errors]`、`snapshot SESSION [--interactive] [--compact] [--depth N] [--selector CSS] [--frames all|top] [--since ID]`、`read SESSION`、`get SESSION KIND ...`、`is SESSION STATE REF` |
 | 定位与等待 | `find SESSION BY VALUE ACTION ...`、`wait SESSION time/text/url/load/ref VALUE`；`load networkidle` 等待网络静默 |
 | 批量执行 | `run SESSION FILE\|- [--snapshot]`：按顺序执行 JSON 步骤数组（最多 20 步，`[{"action":"fill","args":{...}}, ...]`），首个失败即停并返回已完成结果；`--snapshot` 在末尾追加一次快照；步骤支持 `for_each`，一次调用遍历一组列表项（见下节） |
+| 工作流与运行记录 | `workflow FILE\|-`、`workflow-status RUN_ID [--cancel]`：执行一条有界声明式流水线（最多 32 步）并取回 digest；`runs list`、`runs show RUN_ID`、`runs clear`：列出、查看或删除本地保留 7 天的运行 artifact（见下方 digest 表） |
 | 页面操作 | `click`、`tap`、`dblclick`、`fill`、`type`、`press`、`keyboard`、`hover`、`focus`、`check`、`uncheck`、`select`、`scroll`、`scrollintoview`、`drag`、`mouse`；`type` 默认按键串输入（英文逐键、中文整段上屏），`fill ... --humanize` 同样按键串输入，`--humanize=false` 回到最快的赋值方式；高危站点默认启用拟人输入；同源链接可用 `click ... --new-tab` 创建新的受管会话，子标签自动加入本轮分组、继承父标签的 `keep-live` 状态，并以父页面 URL 作为 referrer |
 | 导航与 frame | `navigate`、`back`、`forward`、`reload`、`frame`、`frame-main` |
 | 后台运行 | `keep-live SESSION on/off`：不聚焦 Chrome，为后台标签启用焦点/可见性模拟和 best-effort 前台调度 |
@@ -153,6 +154,50 @@ claude mcp add --scope user --transport stdio tab-ferre -- "/绝对路径/node" 
 `tab_ferre_run` 用一次调用执行最多 20 个顺序动作（`steps: [{"action":"fill","args":{...}}, ...]`），首个失败即停并返回已完成结果，适合 fill → click → wait 这类短序列；部分失败以 `{"ok":false,"completed":N,"failed":{...}}` 返回，而不是 `isError`，便于读取已完成的部分；`screenshot` 和 `pdf` 仍用单独工具。`tab_ferre_snapshot` 返回的 `snapshotId` 可在下一次调用时作为 `since` 传入，只返回 `added`、`removed`、`changed` 节点；`since` 失效（文档变化或不是最近一次快照）时返回完整快照并带 `sinceStale: true`。默认 MCP 暴露全部工具；设置 `TAB_FERRE_MCP_PROFILE=core` 可以只暴露日常导航、观察、交互和轮次工具，减少客户端上下文占用。
 
 工具失败时返回 `isError`，内容为 `{"error":"...","code":"..."}`；`code` 是稳定标识（例如 `DOCUMENT_LOADING`、`HUMAN_CONTROL`、`CHALLENGE`、`TAB_BUSY`、`QUOTA_EXCEEDED`、`OUTCOME_UNKNOWN`、`RESULT_TOO_LARGE`），可据此决定重新快照、重试或交给人工，不要依赖错误文案。`CHALLENGE` 表示页面进入了验证码或人机验证：TabFerre 会停止 Agent 操作并发起自动交接。若无法确认调试连接已释放或页面控制权已切换，错误会明确报告交接未确认，而不是宣称成功。Agent 应停止操作、等待人工处理，不要重试。`RESULT_TOO_LARGE` 表示截图或 PDF 超过桥接上限，改用视口截图、JPEG 或更低质量。`tab_ferre_inspect` 可传 `sections`（`logs`、`ax`、`console`、`errors`）只取需要的字段。`console`/`errors` 在首次请求时才开启诊断，之前的消息不会补发。CLI 的文本错误格式为 `tab-ferre: [CODE] ...`；安装、更新命令传入 `--json` 时，失败输出为包含 `ok: false`、`state`、`code`、`error` 的 JSON。
+
+## 工作流 digest 与运行 artifact
+
+`tab_ferre_workflow`（CLI `workflow`）返回 digest；`tab_ferre_workflow_status`（CLI `workflow-status RUN_ID`）为已结束的运行返回同一组字段。下列字段名与类型是稳定契约，skill 与基准脚本可以依赖。
+
+| 字段 | 类型 | 含义 |
+| --- | --- | --- |
+| `runId` | string | 随机 UUID，不含站点、账号或 token |
+| `ok` | boolean | 仅当没有错误、停止或部分结果时为 `true` |
+| `partial` | boolean | 至少一个步骤、错误或清理留下未完成的工作 |
+| `reason` | string \| null | 首个停止原因：`CHALLENGE`、`COOLDOWN`、`BUDGET_EXCEEDED`、`STEP_TIMEOUT`、`QUOTA_EXCEEDED`、`CANCELLED`、`STOPPED` 或错误码 |
+| `reasons` | string[] | 所有不同的停止原因，按出现顺序 |
+| `elapsedMs` / `budgetMs` | number | 实际耗时 / 请求预算 |
+| `peakTabs` | number | 运行期间记录到的最大活跃标签数（≤10） |
+| `navigations` | number | 真实页面加载：每个 `open` 步骤和每个成功打开的 `open_batch` 标签（含 feed） |
+| `detailNavigations` | number | 只统计详情页导航（`open_batch` 成功打开的标签） |
+| `navigationsPerMinute` | number | `navigations` 按 `elapsedMs` 折算的每分钟次数 |
+| `challenge` | boolean | 检测到挑战；已执行 stop-all 与 handoff |
+| `cooldownUntil` | string \| null | 24 小时冷却生效期间的 ISO 时间戳 |
+| `counts` | object | `opened`、`read`、`closed`、`extracted`、`failed`、`steps`，均为 number；`closed` 含挑战兄弟清理与最终轮次清理关闭的标签 |
+| `phases` | array | 每个实际执行的步骤一个对象（见下） |
+| `errors` | array | digest 中最多三条 `{step,type,phase?,error,code,failures?}`；artifact 保留完整列表 |
+| `cards` | array | 提取出的行，已 redact 并截断 |
+| `reads` | array | 每次读取的 `{index,title,url,snippet,ok,code?}`；snippet 已截断 |
+| `budget` | object | `{maxTabs,maxNavigations,stepTimeoutMs}` 硬上限 |
+| `artifact` | string \| null | 运行 artifact 的本地绝对路径（写入成功时） |
+
+每个 phase 对象包含：
+
+| 字段 | 类型 | 含义 |
+| --- | --- | --- |
+| `name` | string | 步骤的 `as` 名或 `<type>-<序号>` |
+| `type` | string | 步骤类型：`open`、`scroll`、`extract`、`open_batch`、`read_batch`、`close_batch`、`pause`、`assert` |
+| `startedAt` | string | phase 开始的 ISO 时间戳 |
+| `durationMs` | number | phase 耗时 |
+| `count` | number | phase 产出或处理的条目数（行、会话、关闭标签等） |
+| `concurrency` | number | phase 实际使用的并行通道数；单动作固定为 `1` |
+| `peakTabs` | number | 截至 phase 结束观察到的运行峰值标签数 |
+| `navigations` | number | 本 phase 计入的导航次数 |
+| `errors` | array | 最多三条 phase 错误 |
+| `ok` | boolean | phase 结果 |
+| 以及按类型的摘要字段 | boolean/number | `rows`、`opened`、`failed`、`skipped`、`partial`、`closed`、`truncated` |
+
+运行 artifact 写入 `~/.tab-ferre/runs/<runId>.json`（目录 `0700`，文件 `0600`），包含完整 digest、每步结果和有界正文，默认保留 7 天。写盘前会对每个 URL 和字段值做 redact：凭据类查询参数（`xsec_token`、`sessionid` 等）、URL userinfo、`Authorization` 头以及敏感的 `key=value`/JSON 字段都不会进入文件。`runs list` 只列元数据（不含正文），`runs show RUN_ID` 输出单个 artifact，`runs clear` 删除全部 artifact；`list`/`write`/`read` 还会自动清理过期文件。artifact 属于本地状态，不进入 git。
 
 ## YAML 流程（内部）
 

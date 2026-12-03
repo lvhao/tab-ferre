@@ -47,6 +47,9 @@ export async function nativeHost({
   const safety = createSafety({ now });
   workspace = createWorkspace({ archive, bridge, policy, now, safety });
   const workflow = createWorkflow({ workspace, safety, now });
+  // Retain run artifacts for seven days. Prune on host start as well as on every run write,
+  // so an idle machine still drops expired artifacts without a new workflow.
+  workflow.store.prune?.();
   const rpc = createRpc({ workspace, workflow });
   const status = () => ({
     online: true, ...workspace.status(), pid: process.pid, root, build,

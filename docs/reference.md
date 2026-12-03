@@ -15,6 +15,7 @@ Below, `tab-ferre` means the installed CLI. In a source checkout use `node bin/t
 | Enumerate and read | `list`, `inspect SESSION [--sections logs,ax,console,errors]`, `snapshot SESSION [--interactive] [--compact] [--depth N] [--selector CSS] [--frames all|top] [--since ID]`, `read SESSION`, `get SESSION KIND ...`, `is SESSION STATE REF` |
 | Locate and wait | `find SESSION BY VALUE ACTION ...`, `wait SESSION time/text/url/load/ref VALUE`; `load networkidle` waits for network quiet |
 | Batch execution | `run SESSION FILE\|- [--snapshot]`: run a JSON step array in order (max 20 steps, `[{"action":"fill","args":{...}}, ...]`), stop at the first failure and return completed results. `--snapshot` appends a snapshot at the end. Steps support `for_each` to process a list in one call (see below) |
+| Workflow and runs | `workflow FILE\|-`, `workflow-status RUN_ID [--cancel]`: run one bounded declarative pipeline (max 32 steps) and fetch its digest. `runs list`, `runs show RUN_ID`, `runs clear`: list, show or delete the local 7-day run artifacts (see the digest table below) |
 | Page actions | `click`, `tap`, `dblclick`, `fill`, `type`, `press`, `keyboard`, `hover`, `focus`, `check`, `uncheck`, `select`, `scroll`, `scrollintoview`, `drag`, `mouse`. `type` sends a key sequence by default (English key by key, Chinese as a segment); `fill ... --humanize` also uses key input, while `--humanize=false` returns to the fastest assignment. High-risk sites enable human-like input by default. For same-origin links, `click ... --new-tab` creates a new managed session; the child tab joins the current group, inherits the parent's `keep-live` state, and uses the parent URL as referrer |
 | Navigation and frames | `navigate`, `back`, `forward`, `reload`, `frame`, `frame-main` |
 | Background operation | `keep-live SESSION on/off`: keep Chrome unfocused, enable focus/visibility emulation for a background tab, and use best-effort foreground scheduling |
@@ -153,6 +154,50 @@ The standard sequence is `tab_ferre_open → tab_ferre_snapshot / tab_ferre_read
 `tab_ferre_run` executes up to 20 sequential actions in one call (`steps: [{"action":"fill","args":{...}}, ...]`), stops at the first failure and returns completed results. It suits short sequences such as fill → click → wait; partial failures return `{"ok":false,"completed":N,"failed":{...}}` rather than `isError`, so the completed part is readable. `screenshot` and `pdf` remain separate tools. The `snapshotId` returned by `tab_ferre_snapshot` can be passed as `since` on the next call to return only `added`, `removed` and `changed` nodes; if `since` is stale (document changed or not the latest snapshot), a full snapshot is returned with `sinceStale: true`. By default MCP exposes all tools; set `TAB_FERRE_MCP_PROFILE=core` to expose only everyday navigation, observation, interaction and round tools, reducing client context usage.
 
 Failed tools return `isError` with `{"error":"...","code":"..."}`; `code` is a stable identifier (for example `DOCUMENT_LOADING`, `HUMAN_CONTROL`, `CHALLENGE`, `TAB_BUSY`, `QUOTA_EXCEEDED`, `OUTCOME_UNKNOWN`, `RESULT_TOO_LARGE`) for deciding whether to re-snapshot, retry or hand off; do not depend on the message text. `CHALLENGE` means the page entered a CAPTCHA or human-verification challenge: TabFerre stops agent actions and starts automatic handoff. If debugger detachment or the page's control switch cannot be confirmed, the error reports an unconfirmed handoff instead of success. Stop and wait for the person; do not retry. `RESULT_TOO_LARGE` means a screenshot or PDF exceeded the bridge limit; use a viewport screenshot, JPEG or lower quality. `tab_ferre_inspect` accepts `sections` (`logs`, `ax`, `console`, `errors`) to return only the needed fields. `console`/`errors` enable diagnostics on first request; earlier messages are not replayed. CLI text errors use `tab-ferre: [CODE] ...`; when installation and update commands receive `--json`, failures are JSON containing `ok: false`, `state`, `code` and `error`.
+
+## Workflow digests and run artifacts
+
+`tab_ferre_workflow` (CLI `workflow`) returns a digest, and `tab_ferre_workflow_status` (CLI `workflow-status RUN_ID`) returns the same surface for a finished run. These field names and types are the stable contract that skills and benchmark harnesses may depend on.
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `runId` | string | Random UUID; never contains a site, account or token |
+| `ok` | boolean | `true` only when the run finished with no error, halt or partial result |
+| `partial` | boolean | At least one step, error or cleanup left work unfinished |
+| `reason` | string \| null | First stop reason: `CHALLENGE`, `COOLDOWN`, `BUDGET_EXCEEDED`, `STEP_TIMEOUT`, `QUOTA_EXCEEDED`, `CANCELLED`, `STOPPED`, or an error code |
+| `reasons` | string[] | Every distinct stop reason, in the order encountered |
+| `elapsedMs` / `budgetMs` | number | Wall time used / budget requested |
+| `peakTabs` | number | Highest number of live tabs recorded during the run (≤10) |
+| `navigations` | number | Real page loads: every `open` step and every opened `open_batch` tab, including the feed |
+| `detailNavigations` | number | Successful detail opens (`open_batch` tabs) only |
+| `navigationsPerMinute` | number | `navigations` scaled by `elapsedMs` |
+| `challenge` | boolean | A challenge was detected; stop-all and handoff ran |
+| `cooldownUntil` | string \| null | ISO timestamp of the 24-hour cooldown while it is active |
+| `counts` | object | `opened`, `read`, `closed`, `extracted`, `failed`, `steps`, all numbers. `closed` includes tabs closed by challenge sibling sweeps and final round cleanup |
+| `phases` | array | One object per executed step (see below) |
+| `errors` | array | Up to three `{step,type,phase?,error,code,failures?}` objects in the digest; the artifact keeps the full list |
+| `cards` | array | Extracted rows, redacted and capped |
+| `reads` | array | `{index,title,url,snippet,ok,code?}` per read; snippets are capped |
+| `budget` | object | `{maxTabs,maxNavigations,stepTimeoutMs}` hard ceilings |
+| `artifact` | string \| null | Absolute path of the local run artifact, when it could be written |
+
+Each phase object contains:
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `name` | string | The step's `as` name or `<type>-<index>` |
+| `type` | string | Step type: `open`, `scroll`, `extract`, `open_batch`, `read_batch`, `close_batch`, `pause`, `assert` |
+| `startedAt` | string | ISO timestamp for the start of the phase |
+| `durationMs` | number | Phase duration |
+| `count` | number | Items the phase produced or handled (rows, sessions, closed tabs, …) |
+| `concurrency` | number | Parallel lanes the phase actually used; `1` for a single action |
+| `peakTabs` | number | Run peak tabs observed up to the end of the phase |
+| `navigations` | number | Navigations charged during the phase |
+| `errors` | array | Up to three phase errors |
+| `ok` | boolean | Phase outcome |
+| plus type-specific summary fields | boolean/number | `rows`, `opened`, `failed`, `skipped`, `partial`, `closed`, `truncated` |
+
+Run artifacts are written to `~/.tab-ferre/runs/<runId>.json` (directory `0700`, file `0600`). They contain the full digest plus per-step results and bounded read bodies, retained for seven days. Every URL and field value is redacted before writing: credential query parameters (`xsec_token`, `sessionid`, …), URL userinfo, `Authorization` headers and sensitive `key=value`/JSON fields never reach the file. `runs list` shows metadata (no page bodies), `runs show RUN_ID` prints one artifact, and `runs clear` deletes every artifact; `list`/`write`/`read` also prune expired files automatically. Artifacts are local state and are never added to git.
 
 ## YAML workflows (internal)
 

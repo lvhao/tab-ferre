@@ -658,3 +658,66 @@ test('open_many reports a challenge through onChallenge so a workflow can abort 
   assert.equal(result.challenge, true);
   assert.equal(seen, 1);
 });
+
+test('open_many cleanup with an exhausted deadline skips tabs already closed or handed off', async () => {
+  const { workspace, archive, bridge, now } = fixture({}, {
+    onOpen: args => args.url.endsWith('/1')
+      ? Object.assign(new Error('Challenge page detected'), { code: 'CHALLENGE', status: 409 }) : null
+  });
+  // The challenge handoff and sibling sweep get a real budget; by the time close_opened runs,
+  // the run's shared cleanup clock is spent.
+  let budgetCalls = 0;
+  const result = await workspace.openMany(owner, {
+    urls: ['https://fixture.test/exhausted/0', 'https://fixture.test/exhausted/1'],
+    concurrency: 1, newRound: true, batchPauseMs: 0
+  }, now(), { cleanupRemaining: () => (++budgetCalls <= 2 ? 1000 : 0) });
+  assert.ok(budgetCalls >= 3);
+  assert.equal(result.challenge, true);
+  assert.equal(result.opened, 1);
+  // The sweep closed the successful sibling and handed the challenged tab off; with no budget
+  // left, cleanup must not report either as a residual failure.
+  assert.equal(result.closedByChallenge, 1);
+  assert.deepEqual([result.cleanup.closed, result.cleanup.failed], [0, 0]);
+  assert.equal(result.cleanup.failures, undefined);
+  assert.equal(bridge.calls.filter(call => call.action === 'close').length, 1);
+  assert.equal(archive.all().filter(item => item.mode === 'human').length, 1);
+});
+
+test('open_many cleanup re-checks a tab that leaves agent control while its close is pending', async () => {
+  let f;
+  f = fixture({}, {
+    onOpen: args => args.url.endsWith('/1')
+      ? Object.assign(new Error('open blocked'), { code: 'ACTION_FAILED', status: 409 }) : null,
+    onClose: id => {
+      // The close never resolves; the tab becomes human before the cleanup deadline fires.
+      setImmediate(() => f.workspace.bridgeEvent({ type: 'event', session: id, mode: 'human' }));
+      return new Promise(() => {});
+    }
+  });
+  const began = Date.now();
+  const result = await f.workspace.openMany(owner, {
+    urls: ['https://fixture.test/pending/0', 'https://fixture.test/pending/1'],
+    concurrency: 2, newRound: true, batchPauseMs: 0
+  }, f.now(), { cleanupRemaining: () => 25 });
+  assert.ok(Date.now() - began >= 20, 'cleanup waited for its bounded deadline');
+  assert.equal(result.ok, false);
+  assert.equal(result.opened, 1);
+  // The timed-out close is not a failure once the mode re-check sees the human takeover.
+  assert.deepEqual([result.cleanup.closed, result.cleanup.failed], [0, 0]);
+  assert.equal(result.cleanup.timedOut, undefined);
+  assert.equal(f.archive.all().filter(item => item.mode === 'human').length, 1);
+});
+
+test('open_many gives every session entry an elapsedMs, including quota skips', async () => {
+  const { workspace, now } = fixture();
+  const filled = await workspace.openMany(owner, {
+    urls: Array.from({ length: 10 }, (_, index) => `https://fixture.test/fill/${index}`), newRound: true
+  }, now());
+  assert.equal(filled.opened, 10);
+  const blocked = await workspace.openMany('b'.repeat(32), {
+    urls: ['https://fixture.test/late/0'], newRound: true
+  }, now());
+  assert.equal(blocked.sessions[0].skipped, 'quota');
+  assert.equal(blocked.sessions[0].elapsedMs, 0);
+  assert.ok(filled.sessions.every(item => Number.isFinite(item.elapsedMs)));
+});
