@@ -290,6 +290,16 @@ export function createWorkspace({
   // gains partial/cooldown fields so a later workflow can return them in its digest.
   // Sibling closes share a bounded deadline: the extension may serialize them behind an
   // in-flight open, and a challenge must not wait that out before reporting.
+  // The caller's cleanup clock must start at the challenge, before the sibling sweep, or a
+  // challenge path would get a fresh budget after the sweep and exceed the 2s bound. Every
+  // path (open/read/scroll/extract/navigate) notifies exactly once.
+  const notifyChallenge = (error, onChallenge) => {
+    if (error.challengeNotified) return;
+    if (typeof onChallenge === 'function') {
+      onChallenge(error);
+      error.challengeNotified = true;
+    }
+  };
   const challengeCleanupMs = 1800;
   async function stopAfterChallenge(session, error, { cleanupRemaining = null } = {}) {
     if (error.safetyHandled) return;
@@ -301,13 +311,21 @@ export function createWorkspace({
       // An open failure can still have created the tab (the extension hands a challenged tab
       // off itself), so an "opening" record gets the same handoff attempt as an agent one.
       if (['agent', 'opening'].includes(session.mode) && bridge.ws) {
-        const handed = await Promise.race([
-          bridge.call(session.id, 'handoff').catch(() => null),
-          new Promise(resolve => { const timer = setTimeout(() => resolve(null), 2000); timer.unref?.(); })
-        ]);
-        if (handed?.mode) {
-          session.mode = handed.mode;
-          archive.log(session, 'challenge-handoff', handed.mode);
+        const handoffMs = Math.min(2000, remainingMs());
+        if (handoffMs > 0) {
+          let timer;
+          const handed = await Promise.race([
+            bridge.call(session.id, 'handoff').catch(() => null),
+            new Promise(resolve => {
+              timer = setTimeout(() => resolve(null), handoffMs);
+              timer.unref?.();
+            })
+          ]);
+          clearTimeout(timer);
+          if (handed?.mode) {
+            session.mode = handed.mode;
+            archive.log(session, 'challenge-handoff', handed.mode);
+          }
         }
       }
     } catch {
@@ -388,10 +406,7 @@ export function createWorkspace({
       // the usual rejection rule. Notify the caller first so its cleanup clock starts before
       // the bounded sibling sweep.
       if (error.code === codes.CHALLENGE) {
-        if (!error.challengeNotified) {
-          onChallenge?.(error);
-          error.challengeNotified = Boolean(onChallenge);
-        }
+        notifyChallenge(error, onChallenge);
         await stopAfterChallenge(session, error, { cleanupRemaining });
       }
       // A definite rejection (any 4xx) closes the record. A timeout or disconnect may still
@@ -562,7 +577,8 @@ export function createWorkspace({
             name: target.host,
             keepLive: Boolean(session.keepLive),
             referrer: result.referrer,
-            windowId: session.roundWindowId
+            windowId: session.roundWindowId,
+            onChallenge: options.onChallenge, cleanupRemaining: options.cleanupRemaining
           });
           result.newTab = summary(child);
         }
@@ -592,7 +608,10 @@ export function createWorkspace({
         return result;
       } catch (error) {
         archive.log(session, action, 'failed');
-        if (error.code === codes.CHALLENGE) await stopAfterChallenge(session, error);
+        if (error.code === codes.CHALLENGE) {
+          notifyChallenge(error, options.onChallenge);
+          await stopAfterChallenge(session, error, { cleanupRemaining: options.cleanupRemaining });
+        }
         throw error;
       } finally {
         if (exclusive) {
@@ -733,7 +752,8 @@ export function createWorkspace({
       } catch (error) {
         if (error.code === codes.CHALLENGE) {
           challenge = true;
-          options.onChallenge?.(error);
+          // perform() already notified and ran the bounded sibling sweep for a read challenge.
+          notifyChallenge(error, options.onChallenge);
           halt = halt || { reason: 'challenge', error: error.message, code: error.code };
         } else if (error.code === codes.HUMAN_CONTROL) {
           return { ...item, skipped: 'human', elapsedMs: now() - itemStarted };
@@ -982,7 +1002,7 @@ export function createWorkspace({
               // A challenge outranks concurrent failures: the abort it triggers can make a
               // sibling open reject with OUTCOME_UNKNOWN first, and that must not mask the
               // whole-batch stop. openTab already notified the caller before its sibling sweep.
-              if (!error.challengeNotified) options.onChallenge?.(error);
+              notifyChallenge(error, options.onChallenge);
               halt = { reason: 'challenge', error: error.message, code: error.code };
             } else halt = halt || { reason: 'open_failed', error: error.message, code: error.code || codes.ACTION_FAILED };
             entries[index] = {
@@ -1018,18 +1038,28 @@ export function createWorkspace({
       const deadlineMs = typeof options.cleanupRemaining === 'function'
         ? options.cleanupRemaining() : null;
       const outcomes = await mapLimit(created, manyMaxConcurrency, async session => {
-        if (session.mode === 'closed') return { ok: true, skipped: true };
+        if (session.mode === 'closed') return { session: session.id, ok: true, skipped: true };
         const attempt = closeSession(session, 'batch-cleanup');
-        if (deadlineMs === null) return { ok: await attempt };
-        if (deadlineMs <= 0) return { ok: false, timedOut: true };
+        if (deadlineMs === null)
+          return { session: session.id, ok: await attempt, error: session.autoCloseError };
+        if (deadlineMs <= 0)
+          return { session: session.id, ok: false, timedOut: true, error: 'close timed out' };
         const done = await withDeadline(attempt, deadlineMs);
-        return done.timedOut ? { ok: false, timedOut: true } : { ok: done.value };
+        return done.timedOut
+          ? { session: session.id, ok: false, timedOut: true, error: 'close timed out' }
+          : { session: session.id, ok: done.value, error: session.autoCloseError };
       });
+      const failures = outcomes.filter(item => !item.ok).map(item => ({
+        session: item.session,
+        error: item.error || (item.timedOut ? 'close timed out' : 'close failed'),
+        code: item.timedOut ? codes.OUTCOME_UNKNOWN : codes.ACTION_FAILED
+      }));
       cleanupResult = {
         policy: cleanup,
         closed: outcomes.filter(item => item.ok && !item.skipped).length,
-        failed: outcomes.filter(item => !item.ok).length,
-        ...(outcomes.some(item => item.timedOut) ? { timedOut: true } : {})
+        failed: failures.length,
+        ...(outcomes.some(item => item.timedOut) ? { timedOut: true } : {}),
+        ...(failures.length ? { failures } : {})
       };
     }
     const quotaStopped = exhausted && !halt;

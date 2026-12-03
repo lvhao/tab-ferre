@@ -282,33 +282,42 @@ const summaryOf = result => {
   return { ok: true };
 };
 
-// A key is sensitive when any camelCase/snake/kebab segment names a credential, matching the
-// host URL sanitizer. This is what makes accessToken, XSRF-TOKEN and prefix_xsec_token match.
-const sensitiveSegments = new Set([
-  'token', 'tokens', 'auth', 'authorization', 'authtoken', 'session', 'sessionid', 'sessiontoken',
-  'sid', 'phpsessid', 'csrf', 'xsrf', 'code', 'sig', 'signature', 'sign', 'key', 'apikey', 'secret',
-  'clientsecret', 'password', 'passwd', 'pwd', 'credential', 'credentials', 'otp', 'jwt', 'bearer',
-  'sso', 'ticket', 'cookie', 'nonce'
+// A segment such as token/auth keeps its meaning through prefixes and camelCase
+// (prefix_xsec_token, accessToken). Generic words (code/session/key/sig) only match as the
+// complete key, so statusCode, sessionCount, sortKey and design survive.
+const strongSegments = new Set([
+  'token', 'tokens', 'auth', 'authorization', 'authtoken', 'sessionid', 'sessiontoken',
+  'phpsessid', 'csrf', 'xsrf', 'apikey', 'secret', 'clientsecret', 'password', 'passwd',
+  'pwd', 'credential', 'credentials', 'otp', 'jwt', 'bearer', 'cookie', 'nonce',
+  'signature', 'sign'
 ]);
-const sensitiveKey = key => String(key)
+const exactKeys = new Set([
+  ...strongSegments, 'code', 'session', 'session_id', 'sid', 'sig', 'key', 'sso', 'ticket',
+  'api_key', 'access_key'
+]);
+const keySegments = key => String(key)
   .replace(/([a-z0-9])([A-Z])/g, '$1_$2').toLowerCase()
-  .split(/[^a-z0-9]+/).filter(Boolean)
-  .some(segment => sensitiveSegments.has(segment));
+  .split(/[^a-z0-9]+/).filter(Boolean);
+const sensitiveKey = key => {
+  const segments = keySegments(key);
+  return segments.some(segment => strongSegments.has(segment)) ||
+    exactKeys.has(segments.join('_'));
+};
 const redactText = value => String(value ?? '')
   .replace(/https?:\/\/[^\s"'<>]+/gi, match => redactUrl(match))
-  // Authorization headers can carry a scheme plus a space-delimited credential.
-  .replace(/\b((?:proxy-)?authorization)\s*[:=]\s*[^\r\n]+/gi, '$1=redacted')
-  // key=value (includes camelCase and prefixed keys).
-  .replace(/([A-Za-z_$][A-Za-z0-9_$-]*)\s*=\s*([^&\s"'<>]+)/g,
+  // Authorization headers: stop at a comma/semicolon so later fields on the same line survive.
+  // A quoted JSON value is left to the quoted-key rule below.
+  .replace(/\b((?:proxy-)?authorization)\s*[:=][ \t]*(?!["'])[^\r\n,;]+/gi, '$1=redacted')
+  // key=value (includes camelCase and prefixed keys); braces open a nested object, not a
+  // scalar credential, so the value never consumes them.
+  .replace(/([A-Za-z_$][A-Za-z0-9_$-]*)\s*=\s*([^&\s"'<>{}]+)/g,
     (match, key) => sensitiveKey(key) ? `${key}=redacted` : match)
-  // Quoted JSON / object form: "key":"value" and 'key': 'value'. Quoted values may contain
-  // braces, so the value is delimited by its own quote instead of a character class.
-  .replace(/(["']?)([A-Za-z_$][A-Za-z0-9_$-]*)\1\s*:\s*(["'])([^"'\r\n]*)\3/g,
+  // Quoted JSON / object value: escaped quotes and backslashes stay inside the value.
+  .replace(/(["']?)([A-Za-z_$][A-Za-z0-9_$-]*)\1\s*:\s*(["'])((?:\\[\s\S]|[^"'\\\r\n])*)\3/g,
     (match, quote, key, valueQuote) =>
       sensitiveKey(key) ? `${quote}${key}${quote}:${valueQuote}redacted${valueQuote}` : match)
-  // Bare key: value. Allows brace-shaped tokens; a trailing object brace is consumed with the
-  // value, which only affects the redacted text, never parsed data.
-  .replace(/(["']?)([A-Za-z_$][A-Za-z0-9_$-]*)\1\s*:\s*([^\s"',<>&]+)/g,
+  // Bare key: value; never consumes object braces, so {"token": {...}} stays parseable.
+  .replace(/(["']?)([A-Za-z_$][A-Za-z0-9_$-]*)\1\s*:\s*([^\s"',<>&{}]+)/g,
     (match, quote, key) => sensitiveKey(key) ? `${quote}${key}${quote}:redacted` : match);
 const redactDeep = (value, depth = 0) => {
   if (depth > 8) return null;
@@ -481,12 +490,19 @@ export function createWorkflow({
       const collect = result => (result.results || [])
         .filter(item => !item.ok && !item.skipped)
         .map(item => ({ session: item.session, error: item.error, code: item.code }));
-      const timedOut = targets => ({
-        closed: 0, skipped: 0, failed: targets.length,
-        failures: targets.map(session => ({
-          session, error: `close timed out after ${cleanupMs}ms`, code: codes.OUTCOME_UNKNOWN
-        }))
-      });
+      // Only tabs that may still be open (agent/opening) count as residual close failures.
+      // A human tab is deliberately kept, and an already-closed session is skipped, so neither
+      // belongs in failures after a timeout.
+      const timedOut = targets => {
+        const modes = new Map(workspace.list({ owner: ownerId }).map(item => [item.id, item.mode]));
+        const pending = targets.filter(id => ['agent', 'opening'].includes(modes.get(id)));
+        return {
+          closed: 0, skipped: targets.length - pending.length, failed: pending.length,
+          failures: pending.map(session => ({
+            session, error: `close timed out after ${cleanupMs}ms`, code: codes.OUTCOME_UNKNOWN
+          }))
+        };
+      };
       const closeOnce = async targets => {
         if (!bounded) return { result: await workspace.closeMany({ owner: ownerId }, { sessions: targets }) };
         const remaining = cleanupRemainingMs();
@@ -581,6 +597,13 @@ export function createWorkflow({
       });
       check();
     };
+    // A challenge raised by read/scroll/extract/navigate must start the run's cleanup clock
+    // and abort the workflow before stopAfterChallenge sweeps siblings.
+    const actionOptions = () => ({
+      signal: controller.signal,
+      cleanupRemaining: () => cleanupRemainingMs(),
+      onChallenge: () => abort('CHALLENGE')
+    });
     const job = (async () => {
     try {
       // A fresh owner never inherits an earlier stop, so select the workflow's profile once
@@ -638,7 +661,7 @@ export function createWorkflow({
             const session = resolve(step.session);
             result = await workspace.perform({ owner: ownerId }, session, 'scroll', {
               dy: step.dy ?? 0, dx: step.dx ?? 0
-            }, { signal: controller.signal });
+            }, actionOptions());
             if (step.waitMs) await pause(step.waitMs, timeoutMs);
           } else if (step.type === 'extract') {
             const session = resolve(step.session);
@@ -650,13 +673,13 @@ export function createWorkflow({
                 root: step.root, fields: step.fields, limit,
                 ...(step.frames ? { frames: step.frames } : {}),
                 ...(step.required ? { required: step.required } : {})
-              }, { internalRaw: true, signal: controller.signal });
+              }, { ...actionOptions(), internalRaw: true });
               rows.push(...(extracted.rows || []));
               const raw = rawHrefsOf(extracted);
               if (raw) raws.push(...raw);
               if (rows.length >= limit || !(extracted.rows || []).length) break;
               check();
-              await workspace.perform({ owner: ownerId }, session, 'scroll', { dy: 1200 }, { signal: controller.signal });
+              await workspace.perform({ owner: ownerId }, session, 'scroll', { dy: 1200 }, actionOptions());
               await pause(400, timeoutMs);
             }
             // Keep each row's host-only raw hrefs aligned through truncation and dedupe, then
@@ -694,9 +717,12 @@ export function createWorkflow({
               if (targetOrigin !== definition.origin)
                 throw fail('open_batch URL leaves the workflow origin', 409, codes.ORIGIN_MISMATCH);
             }
+            // batchSize defaults to one full batch so omitting it is not an empty-batch error;
+            // concurrency is the wave size used by the underlying open_many call.
+            const batchSize = step.batchSize ?? step.concurrency ?? maxBatch;
             const batches = [];
-            for (let offset = 0; offset < urls.length; offset += step.batchSize)
-              batches.push(urls.slice(offset, offset + step.batchSize));
+            for (let offset = 0; offset < urls.length; offset += batchSize)
+              batches.push(urls.slice(offset, offset + batchSize));
             const sessions = [];
             const batchFailures = [];
             let batchCode = null;
@@ -708,7 +734,7 @@ export function createWorkflow({
                 ...(step.noRound ? {} : { newRound: true }),
                 ...(step.referrer ? { referrer: redactUrl(step.referrer) } : {}),
                 ...(step.keepLive ? { keepLive: true } : {}),
-                concurrency: step.concurrency ?? step.batchSize,
+                concurrency: step.concurrency ?? batchSize,
                 ...(step.ramp ? { ramp: step.ramp } : {}),
                 batchPauseMs: step.batchPauseMs ?? 0,
                 cleanup: 'close_opened'
@@ -720,6 +746,25 @@ export function createWorkflow({
               digest.navigations += opened.opened || 0;
               digest.counts.opened += opened.opened || 0;
               digest.counts.failed += opened.failed || 0;
+              // Record the peak before close_opened lowers the live count, then again after the
+              // merge so the closed/failed totals stay consistent with what actually ran.
+              digest.peakTabs = Math.max(digest.peakTabs, digest.counts.opened - digest.counts.closed);
+              // open_many's close_opened cleanup runs inside the step; its closed/failed tabs
+              // belong to this workflow's counts and errors, not only to the nested call.
+              if (opened.cleanup) {
+                digest.counts.closed += opened.cleanup.closed || 0;
+                digest.counts.failed += opened.cleanup.failed || 0;
+                if (opened.cleanup.failed) {
+                  const cleanupFailures = failureDetails(opened.cleanup.failures || []);
+                  digest.errors.push({
+                    step: index + 1, type: step.type, phase: 'cleanup',
+                    error: `${opened.cleanup.failed} tab(s) could not be closed`,
+                    code: opened.cleanup.timedOut ? codes.OUTCOME_UNKNOWN : codes.ACTION_FAILED,
+                    failures: cleanupFailures
+                  });
+                  batchFailures.push(...cleanupFailures.map(item => ({ ...item, error: `close failed: ${item.error}` })));
+                }
+              }
               digest.peakTabs = Math.max(digest.peakTabs, digest.counts.opened - digest.counts.closed);
               const okSessions = (opened.sessions || []).filter(item => item.ok && item.id);
               if (step.read && okSessions.length) {
@@ -728,7 +773,11 @@ export function createWorkflow({
                   sessions: okSessions.map(item => item.id),
                   ...(step.concurrency ? { concurrency: step.concurrency } : {}),
                   ...(step.read || {})
-                }, { guard, signal: controller.signal, onChallenge: () => abort('CHALLENGE') });
+                }, {
+                  guard, signal: controller.signal,
+                  cleanupRemaining: () => cleanupRemainingMs(),
+                  onChallenge: () => abort('CHALLENGE')
+                });
                 digest.counts.read += read.results.filter(item => item.ok).length;
                 digest.counts.failed += read.errors || 0;
                 const readStopped = read.stopped || read.code || read.challenge || externalCancel;
@@ -828,7 +877,11 @@ export function createWorkflow({
               sessions: ids,
               ...(step.concurrency ? { concurrency: step.concurrency } : {}),
               ...(step.read || {})
-            }, { guard, signal: controller.signal, onChallenge: () => abort('CHALLENGE') });
+            }, {
+              guard, signal: controller.signal,
+              cleanupRemaining: () => cleanupRemainingMs(),
+              onChallenge: () => abort('CHALLENGE')
+            });
             digest.counts.read += read.results.filter(item => item.ok).length;
             digest.counts.failed += read.errors || 0;
             if (read.challenge) {
@@ -838,9 +891,14 @@ export function createWorkflow({
             }
             const readFailures = read.results.filter(item => !item.ok && !item.skipped);
             const readStopped = read.stopped || read.code || read.challenge || externalCancel;
+            const stopCode = externalCancel ? 'CANCELLED' : (read.code || (read.challenge ? 'CHALLENGE' : 'STOPPED'));
+            if (readStopped) {
+              rememberReason(stopCode);
+              if (stopCode === codes.COOLDOWN)
+                digest.cooldownUntil = safety.status(ownerId).cooldownUntil || digest.cooldownUntil;
+              if (stopCode !== 'CHALLENGE') abort(stopCode);
+            }
             if (readStopped || readFailures.length) {
-              if (readStopped)
-                rememberReason(externalCancel ? 'CANCELLED' : (read.code || (read.challenge ? 'CHALLENGE' : 'STOPPED')));
               digest.errors.push({
                 step: index + 1, type: 'read_batch',
                 ...errorOf({ message: read.error || read.code || `${readFailures.length} read(s) failed`, code: read.code }),
@@ -941,8 +999,14 @@ export function createWorkflow({
       let cleanup = { closed: 0, failed: 0 };
       const ending = workspace.endRound(ownerId);
       ending.catch(() => {});
-      const remaining = cleanupRemainingMs();
-      const ended = remaining <= 0 ? { timedOut: true } : await withDeadline(ending, remaining);
+      // A successful run has no challenge budget: normal closes may legitimately be slow, so
+      // wait for endRound (each bridge command has its own host timeout). Only a
+      // challenge/cancel/halt arms the shared 1800ms cleanup budget.
+      const armed = cleanupStartedAt !== null;
+      const remaining = armed ? cleanupRemainingMs() : null;
+      const ended = !armed
+        ? { value: await ending }
+        : remaining <= 0 ? { timedOut: true } : await withDeadline(ending, remaining);
       if (ended.timedOut) {
         digest.errors.push({
           step: 0, phase: 'cleanup',

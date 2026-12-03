@@ -531,9 +531,10 @@ test('P0: cancelling during the final successful open still reports CANCELLED', 
 });
 
 test('P0-2: prefixed and bare sensitive keys are redacted in errors, read snippets and artifacts', async context => {
-  const errorToken = '{{SECRET_h4kd2m9q}}', readToken = '{{SECRET_p8vx3n5r}}';
+  const errorToken = 'err-' + 'xh373' + '-mou', readToken = 'rd-' + 'p8vx3' + '-n5r';
   const errorKeys = `prefix_xsec_token=${errorToken} my_token=${errorToken}2 auth_code=${errorToken}3 ` +
-    `accessToken=${errorToken}4 {"token":"${errorToken}5"} token:${errorToken}6`;
+    `accessToken=${errorToken}4 {"token":"${errorToken}5"} token:${errorToken}6 sessionId=${errorToken}7 key=${errorToken}8 ` +
+    'statusCode=200 sortKey=name sessionCount=3 design=ok';
   const failing = fixture(context, {
     bridgeOptions: { onOpen: args => /note\/1/.test(args.url)
       ? Object.assign(new Error(`blocked ${errorKeys}`), { code: 'ACTION_FAILED', status: 409 })
@@ -544,29 +545,41 @@ test('P0-2: prefixed and bare sensitive keys are redacted in errors, read snippe
     { type: 'open_batch', urls: [url('/note/1')], batchSize: 1, referrer: url('/explore') }
   ] });
   assert.equal(failed.ok, false);
-  for (const token of [`${errorToken}`, `${errorToken}2`, `${errorToken}3`, `${errorToken}4`, `${errorToken}5`, `${errorToken}6`]) {
+  for (const token of [`${errorToken}`, `${errorToken}2`, `${errorToken}3`, `${errorToken}4`,
+    `${errorToken}5`, `${errorToken}6`, `${errorToken}7`, `${errorToken}8`]) {
     const serialized = JSON.stringify(failed);
     const at = serialized.indexOf(token);
     assert.ok(at < 0, serialized.slice(Math.max(0, at - 400), at + 200));
     assert.ok(!JSON.stringify(failed.phases).includes(token));
     assert.ok(!readFileSync(failed.artifact, 'utf8').includes(token));
   }
+  // Generic words are only sensitive as complete keys, so ordinary fields survive.
+  for (const kept of ['statusCode=200', 'sortKey=name', 'sessionCount=3', 'design=ok'])
+    assert.ok(JSON.stringify(failed).includes(kept), `${kept} was over-redacted`);
 
   const reading = fixture(context, {
     bridgeOptions: { readText: `plain prefix_xsec_token=${readToken} my_token=${readToken}2 auth_code=${readToken}3 ` +
-      `accessToken=${readToken}4 {"token":"${readToken}5"} token:${readToken}6 Authorization: Bearer ${readToken}7 end` }
+      `accessToken=${readToken}4 {"token":"${readToken}5"} token:${readToken}6 ` +
+      `{"token":"${readToken}7\\"escaped"} {"token":{"inner":"keep"}} ` +
+      `Authorization: Bearer ${readToken}8, next=keep end ` +
+      'statusCode=200 sortKey=name sessionCount=3 design=ok country_code=CN' }
   });
   const read = await run(reading, { steps: [
     { type: 'open', url: url('/explore'), as: 'feed' },
     { type: 'open_batch', urls: [url('/detail/1')], batchSize: 1, referrer: url('/explore'), read: {} }
   ] });
   assert.equal(read.ok, true, JSON.stringify(read.errors));
-  for (const token of [`${readToken}`, `${readToken}2`, `${readToken}3`, `${readToken}4`, `${readToken}5`, `${readToken}6`, `${readToken}7`]) {
+  for (const token of [`${readToken}`, `${readToken}2`, `${readToken}3`, `${readToken}4`,
+    `${readToken}5`, `${readToken}6`, `${readToken}7`, `${readToken}8`]) {
     assert.ok(!JSON.stringify(read).includes(token));
     assert.ok(!readFileSync(read.artifact, 'utf8').includes(token));
   }
   assert.match(read.reads[0].snippet, /xsec_token=redacted/);
   assert.match(read.reads[0].snippet, /auth_code=redacted/);
+  assert.match(read.reads[0].snippet, /next=keep/);
+  assert.match(read.reads[0].snippet, /\{"token":\{"inner":"keep"\}\}/);
+  for (const kept of ['statusCode=200', 'sortKey=name', 'sessionCount=3', 'design=ok', 'country_code=CN'])
+    assert.ok(read.reads[0].snippet.includes(kept), `${kept} was over-redacted`);
 });
 
 test('P1-7: an internal budget abort does not also report CANCELLED', async context => {
@@ -862,4 +875,153 @@ test('P2-6: an ordinary first-batch open failure does not stop later batches', a
   assert.ok(opened.some(target => /note\/3/.test(target)));
   const error = digest.errors.find(item => item.type === 'open_batch');
   assert.ok(error?.failures?.some(item => /open blocked/.test(item.error)));
+});
+
+test('P0: a read_batch challenge is bounded by the run cleanup budget', async context => {
+  let challengedId;
+  const f = fixture(context, {
+    bridgeOptions: {
+      onRead: id => {
+        challengedId = id;
+        return Object.assign(new Error('Challenge page detected'), { code: 'CHALLENGE', status: 409 });
+      },
+      onClose: () => new Promise(() => {})
+    }
+  });
+  const began = Date.now();
+  const digest = await run(f, { steps: [
+    { type: 'open', url: url('/explore'), as: 'feed' },
+    { type: 'open_batch', urls: [url('/detail/1'), url('/detail/2')], batchSize: 2, referrer: url('/explore'), as: 'opened' },
+    { type: 'read_batch', from: '$opened', concurrency: 1 }
+  ] });
+  const elapsed = Date.now() - began;
+  assert.equal(digest.challenge, true);
+  assert.ok(elapsed < 2000, `challenge read cleanup kept the run ${elapsed}ms`);
+  assert.equal(digest.partial, true);
+  // The challenged tab was handed to the human; a close timeout must only flag agent tabs.
+  const closeFailures = digest.errors
+    .filter(item => item.phase === 'close' || item.phase === 'cleanup')
+    .flatMap(item => item.failures || []);
+  assert.ok(!closeFailures.some(item => item.session === challengedId));
+});
+
+test('P1: a normal slow cleanup waits for every close instead of reporting OUTCOME_UNKNOWN', async context => {
+  const f = fixture(context, {
+    bridgeOptions: {
+      onClose: async () => {
+        await new Promise(resolve => setTimeout(resolve, 200));
+        return { mode: 'closed' };
+      }
+    }
+  });
+  const digest = await run(f, { steps: [
+    { type: 'open', url: url('/explore'), as: 'feed' },
+    { type: 'open_batch', urls: Array.from({ length: 9 }, (_, i) => url(`/note/${i}`)), batchSize: 9, referrer: url('/explore') }
+  ] });
+  assert.equal(digest.ok, true, JSON.stringify(digest.errors));
+  assert.equal(digest.partial, false);
+  assert.equal(digest.counts.closed, 10);
+  assert.ok(!digest.errors.some(item => item.phase === 'cleanup'));
+});
+
+test('P1: open_batch without batchSize defaults to one full batch', async context => {
+  const single = fixture(context);
+  const one = await run(single, { steps: [
+    { type: 'open', url: url('/explore'), as: 'feed' },
+    { type: 'open_batch', urls: [url('/detail/1')], referrer: url('/explore') }
+  ] });
+  assert.equal(one.ok, true, JSON.stringify(one.errors));
+  assert.equal(one.counts.opened, 2);
+  const multi = fixture(context);
+  const many = await run(multi, { steps: [
+    { type: 'open', url: url('/explore'), as: 'feed' },
+    { type: 'open_batch', urls: [url('/detail/1'), url('/detail/2'), url('/detail/3')], referrer: url('/explore') }
+  ] });
+  assert.equal(many.ok, true, JSON.stringify(many.errors));
+  assert.equal(many.counts.opened, 4);
+});
+
+test('P1: an open failure stops the rest of its batch but later batches still run', async context => {
+  const f = fixture(context, {
+    bridgeOptions: { onOpen: args => /note\/1/.test(args.url)
+      ? Object.assign(new Error('open blocked'), { code: 'ACTION_FAILED', status: 409 }) : null }
+  });
+  const digest = await run(f, { steps: [
+    { type: 'open', url: url('/explore'), as: 'feed' },
+    { type: 'open_batch', urls: [url('/note/1'), url('/note/2'), url('/note/3')], batchSize: 2, concurrency: 1, referrer: url('/explore') }
+  ] });
+  assert.equal(digest.ok, false);
+  assert.equal(digest.partial, true);
+  const opened = f.bridge.calls.filter(call => call.action === 'open').map(call => call.args.url);
+  assert.ok(!opened.some(target => /note\/2/.test(target)), 'the rest of the failed batch must not open');
+  assert.ok(opened.some(target => /note\/3/.test(target)), 'the next batch must still run');
+  assert.equal(digest.counts.opened, 2);
+});
+
+test('P2: read_batch reports cooldownUntil when a read is stopped by cooldown', async context => {
+  let reads = 0;
+  let f;
+  f = fixture(context, {
+    bridgeOptions: {
+      onRead: () => {
+        if (++reads === 1) f.safety.challenge({ owner, origin: url('/explore'), reason: 'challenge' });
+        return null;
+      }
+    }
+  });
+  const digest = await run(f, { steps: [
+    { type: 'open', url: url('/explore'), as: 'feed' },
+    { type: 'open_batch', urls: [url('/detail/1'), url('/detail/2')], batchSize: 2, referrer: url('/explore'), as: 'opened' },
+    { type: 'read_batch', from: '$opened', concurrency: 1 }
+  ] });
+  assert.equal(digest.ok, false);
+  assert.equal(digest.partial, true);
+  assert.equal(digest.reason, 'COOLDOWN');
+  assert.ok(digest.cooldownUntil);
+  assert.equal(digest.counts.read, 1);
+  assert.ok(digest.errors.some(item => item.type === 'read_batch' && item.code === 'COOLDOWN'));
+});
+
+test('P2: open_batch counts tabs closed by its own failure cleanup', async context => {
+  const f = fixture(context, {
+    bridgeOptions: { onOpen: args => /note\/2/.test(args.url)
+      ? Object.assign(new Error('open blocked'), { code: 'ACTION_FAILED', status: 409 }) : null }
+  });
+  const digest = await run(f, { steps: [
+    { type: 'open', url: url('/explore'), as: 'feed' },
+    { type: 'open_batch', urls: [url('/note/1'), url('/note/2')], batchSize: 2, referrer: url('/explore') }
+  ] });
+  assert.equal(digest.ok, false);
+  assert.equal(digest.partial, true);
+  // note/1 is closed by close_opened; the feed is closed by the final cleanup.
+  assert.equal(digest.counts.opened, 2);
+  assert.equal(digest.counts.closed, 2, JSON.stringify({
+    counts: digest.counts, errors: digest.errors,
+    cleanup: digest.phases.find(item => item.type === 'open_batch')
+  }));
+  assert.equal(digest.counts.failed, 1);
+  assert.equal(digest.peakTabs, 2);
+});
+
+test('P2: open_batch cleanup failures are reported with their session ids', async context => {
+  let noteId;
+  const f = fixture(context, {
+    bridgeOptions: {
+      onOpen: (args, id) => {
+        if (/note\/1/.test(args.url)) noteId = id;
+        return /note\/2/.test(args.url)
+          ? Object.assign(new Error('open blocked'), { code: 'ACTION_FAILED', status: 409 }) : null;
+      },
+      onClose: id => id === noteId ? new Error('close blocked') : { mode: 'closed' }
+    }
+  });
+  const digest = await run(f, { steps: [
+    { type: 'open', url: url('/explore'), as: 'feed' },
+    { type: 'open_batch', urls: [url('/note/1'), url('/note/2')], batchSize: 2, referrer: url('/explore') }
+  ] });
+  assert.equal(digest.ok, false);
+  const cleanup = digest.errors.find(item => item.type === 'open_batch' && item.phase === 'cleanup');
+  assert.equal(cleanup?.failures?.[0]?.session, noteId);
+  assert.match(cleanup?.failures?.[0]?.error || '', /close blocked/);
+  assert.ok(digest.counts.failed >= 1);
 });
