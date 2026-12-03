@@ -44,6 +44,8 @@
 
 **结论：** `run` 能省“同一 tab 内短序列”的**模型-工具往返**，把 9 分钟压到单 tab 顺序的 90–110s 量级；但每个 step 仍是一次 host 调用，150 次浏览器动作没有变少，也不能跨 tab 并行。它不是 G。
 
+> 实测 `normalizeSteps` 对 `{"action":"open",...}` 直接报 `Unsupported step 1: open`；`open` 只能作为 MCP tool/CLI 命令单独调用，不能塞进 `run`。
+
 ### 1.3 `for_each`
 
 | 维度 | 现状 | 代码位置 |
@@ -58,6 +60,8 @@
 | 子 tab | 不能切到 `click new_tab` 创建的子 tab | `src/batch.js:128` |
 
 **结论：** `for_each` 适合“同一页面列表 + 共享详情面板”（例如点一条职位、右侧详情面板异步刷新、再 `get` 固定 selector）。小红书卡片点击后是新的详情文档/子 tab，旧 ref 会失效，且没有子 session 句柄，所以 `for_each` 不能完成“开 50 个详情并读”。
+
+> 实测规范化阶段：`for_each` 内写 `{"action":"get","args":{"kind":"attr","attribute":"href"}}` 会直接报 `get attr requires ref or selector`；它不是“运行时拿不到 ref”，而是**先在参数校验就失败**。
 
 > 一个更小的 stopgap 是把 `get` 也加入 `selectorActions`，让 `for_each` 能读当前 item 的 href/text；但它只能读被匹配的那个节点（通常是标题链接），读不到同卡的作者/点赞/评论等兄弟字段，仍需要 `extract` 做卡片级结构化。这个 stopgap 可做，但不足以替代 `extract`。
 
