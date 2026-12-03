@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { extname, join } from 'node:path';
-import { packageName, packageVersion, protocolVersion, root } from '../src/config.js';
+import { home, packageName, packageVersion, protocolVersion, root } from '../src/config.js';
 import { client } from '../src/client.js';
 import { ensureSocketHost, onDemand } from '../src/service.js';
 import { installedDir } from '../src/installation.js';
@@ -10,6 +10,7 @@ import { validateAction } from '../src/actions.js';
 import { runSteps } from '../src/batch.js';
 import { doctor } from '../src/doctor.js';
 import { setupReport, updateReport, doctorReport, uninstallReport } from '../src/report.js';
+import { createRunStore, runRetentionMs } from '../src/workflow.js';
 
 const [command = 'help', ...args] = process.argv.slice(2);
 const help = `TabFerre — An agent plugin to operate multiple browser tabs
@@ -49,6 +50,8 @@ A lightweight MCP plugin that ferries agent commands to concurrent browser tabs.
   tab-ferre read-many SESSION... [--concurrency N] [--max-chars N] [--no-text] [--fail-fast]
   tab-ferre close-many SESSION... [--concurrency N] [--no-keep-human]
   tab-ferre workflow FILE|- | workflow-status RUN_ID [--cancel]
+  tab-ferre runs list | runs show RUN_ID | runs clear
+                  list/show/clear the local 7-day workflow artifacts under ~/.tab-ferre/runs
   tab-ferre open-many URL... [--name NAME] [--new-round] [--referrer URL] [--keep-live]
                   [--concurrency N] [--ramp 3,6,9] [--batch-pause-ms N] [--keep-opened]
   tab-ferre skill list | skill run NAME@VERSION SESSION
@@ -138,6 +141,29 @@ async function main() {
   }
   if (command === 'mcp') { await (await import('../src/mcp.js')).mcp(); return; }
   if (command === 'native-host') { await (await import('../src/host.js')).nativeHost(); return; }
+  // Run artifacts are local files, so listing/showing/clearing them works without a host.
+  if (command === 'runs') {
+    const { positional } = options(args, ['json']);
+    if (positional.length < 1 || positional.length > 2 || !['list', 'show', 'clear'].includes(positional[0]))
+      throw new Error('Expected runs list|show RUN_ID|clear');
+    const store = createRunStore({ stateDir: home });
+    if (positional[0] === 'list') {
+      const values = store.list();
+      return {
+        ok: true, directory: store.directory, retentionDays: Math.round(runRetentionMs / 86_400_000),
+        count: values.length, runs: values
+      };
+    }
+    if (positional[0] === 'show') {
+      if (positional.length !== 2) throw new Error('Expected RUN_ID');
+      const value = store.read(positional[1]);
+      if (!value)
+        throw Object.assign(new Error(`Unknown or expired run: ${positional[1]}`), { code: 'NOT_FOUND' });
+      return value;
+    }
+    if (positional.length !== 1) throw new Error('runs clear takes no arguments');
+    return { ok: true, directory: store.directory, deleted: store.clear() };
+  }
   const raw = client(process.env.TAB_FERRE_OWNER), call = onDemand(raw);
   if (command === 'start') return ensureSocketHost(raw);
   if (command === 'setup') {

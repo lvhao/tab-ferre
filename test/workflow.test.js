@@ -195,6 +195,10 @@ test('R1 fixture: one workflow call collects 50 cards, records phases and never 
   assert.equal(digest.cards.length, 50);
   assert.equal(digest.reads.length, 0);
   assert.ok(digest.budget.maxNavigations >= 51);
+  assert.equal(digest.detailNavigations, 0);
+  assert.ok(digest.phases.every(phase => /^\d{4}-\d{2}-\d{2}T/.test(phase.startedAt)));
+  assert.ok(digest.phases.every(phase => Number.isInteger(phase.concurrency) && phase.concurrency >= 1));
+  assert.ok(digest.phases.every(phase => phase.concurrency === 1));
   assert.ok(digest.phases.find(phase => phase.name === 'cards').count === 50);
   assert.equal(f.bridge.calls.filter(call => call.action === 'read').length, 0);
   assert.equal(f.archive.all().filter(item => item.mode !== 'closed').length, 0);
@@ -222,6 +226,10 @@ test('G fixture: one call extracts 50 links, reads and closes seven batches of n
     `G virtual elapsed ${digest.elapsedMs}ms must stay inside the default budget`);
   assert.equal(digest.phases.reduce((total, phase) => total + phase.navigations, 0), 51);
   assert.ok(digest.phases.every(phase => typeof phase.count === 'number' && Array.isArray(phase.errors)));
+  assert.equal(digest.detailNavigations, 50);
+  assert.equal(digest.phases.find(phase => phase.type === 'open_batch').concurrency, 9);
+  assert.ok(digest.phases.every(phase => /^\d{4}-\d{2}-\d{2}T/.test(phase.startedAt)));
+  assert.ok(digest.phases.every(phase => Number.isInteger(phase.concurrency) && phase.concurrency >= 1));
   assert.equal(digest.cards.length, 50);
   assert.equal(digest.reads.length, 50);
   assert.ok(digest.reads.every(item => item.snippet.length <= 1201));
@@ -232,6 +240,189 @@ test('G fixture: one call extracts 50 links, reads and closes seven batches of n
   assert.ok(!JSON.stringify(artifact).includes('tok-'));
   assert.ok(!JSON.stringify(artifact).includes('secret-123'));
   assert.equal(artifact.steps.find(step => step.name === 'reads').durationMs >= 0, true);
+});
+
+test('P2: default batchSize shrinks to the round slots a feed leaves free', async context => {
+  const f = fixture(context);
+  const urls = Array.from({ length: 10 }, (_, index) => url(`/detail/${index}`));
+  const digest = await run(f, { steps: [
+    { type: 'open', url: url('/explore'), as: 'feed' },
+    // No batchSize: the default is one full batch, but the feed already holds one of the ten
+    // slots, so the batch is lowered to nine instead of failing the whole step on quota.
+    { type: 'open_batch', urls, referrer: url('/explore'), read: { maxChars: 1200 } }
+  ] });
+  assert.equal(digest.ok, true, JSON.stringify(digest.errors));
+  assert.equal(digest.counts.opened, 11);
+  assert.equal(digest.counts.read, 10);
+  assert.equal(digest.counts.closed, 11);
+  assert.equal(digest.navigations, 11);
+  assert.equal(digest.detailNavigations, 10);
+  assert.equal(digest.peakTabs, 10);
+  assert.equal(digest.phases.find(phase => phase.type === 'open_batch').concurrency, 9);
+  assert.equal(f.archive.all().filter(item => item.mode !== 'closed').length, 0);
+});
+
+test('P2: an open_batch that no longer fits ends as a quota partial, not a fatal step', async context => {
+  const f = fixture(context);
+  const urls = Array.from({ length: 10 }, (_, index) => url(`/note/${index}`));
+  const digest = await run(f, { steps: [
+    { type: 'open', url: url('/explore'), as: 'feed' },
+    // Without read, nine details fill the round; the tenth has nowhere to go. It is reported
+    // as QUOTA_EXCEEDED instead of aborting the step before anything opens.
+    { type: 'open_batch', urls, referrer: url('/explore') }
+  ] });
+  assert.equal(digest.ok, false);
+  assert.equal(digest.partial, true);
+  assert.equal(digest.reason, 'QUOTA_EXCEEDED');
+  assert.equal(digest.counts.opened, 10);
+  assert.equal(digest.counts.closed, 10);
+  assert.ok(digest.errors.some(item => item.code === 'QUOTA_EXCEEDED'));
+  assert.equal(f.archive.all().filter(item => item.mode !== 'closed').length, 0);
+});
+
+test('P2: the safe profile budget shrinks a default open_batch after a feed', async context => {
+  const f = fixture(context);
+  const urls = Array.from({ length: 10 }, (_, index) => url(`/note/${index}`));
+  const digest = await run(f, { safety: { profile: 'safe' }, steps: [
+    { type: 'open', url: url('/explore'), as: 'feed' },
+    // safe allows four active tabs. Without batchSize the open_batch must request only the
+    // three slots the feed leaves, not a nine-tab batch that open_many's profile pre-check
+    // rejects as a whole. The seven that no longer fit are a quota partial.
+    { type: 'open_batch', urls, referrer: url('/explore') }
+  ] });
+  assert.equal(digest.ok, false);
+  assert.equal(digest.partial, true);
+  assert.equal(digest.reason, 'QUOTA_EXCEEDED');
+  assert.equal(digest.counts.opened, 4); // feed + three details
+  assert.equal(digest.counts.closed, 4);
+  const batch = digest.phases.find(phase => phase.type === 'open_batch');
+  assert.equal(batch.opened, 3);
+  assert.equal(batch.concurrency, 3);
+  assert.ok(digest.errors.some(item => item.code === 'QUOTA_EXCEEDED'));
+  assert.equal(f.archive.all().filter(item => item.mode !== 'closed').length, 0);
+});
+
+test('P2: the balanced profile budget shrinks a default open_batch after a feed', async context => {
+  const f = fixture(context);
+  const urls = Array.from({ length: 10 }, (_, index) => url(`/note/${index}`));
+  const digest = await run(f, { safety: { profile: 'balanced' }, steps: [
+    { type: 'open', url: url('/explore'), as: 'feed' },
+    { type: 'open_batch', urls, referrer: url('/explore') }
+  ] });
+  assert.equal(digest.ok, false);
+  assert.equal(digest.partial, true);
+  assert.equal(digest.reason, 'QUOTA_EXCEEDED');
+  assert.equal(digest.counts.opened, 7); // feed + six details
+  assert.equal(digest.phases.find(phase => phase.type === 'open_batch').opened, 6);
+  assert.ok(digest.errors.some(item => item.code === 'QUOTA_EXCEEDED'));
+});
+
+test('P2: a safe default open_batch with read chunks until every detail opens', async context => {
+  const f = fixture(context);
+  const urls = Array.from({ length: 10 }, (_, index) => url(`/detail/${index}`));
+  const digest = await run(f, { safety: { profile: 'safe' }, steps: [
+    { type: 'open', url: url('/explore'), as: 'feed' },
+    // Reads close each chunk, so the profile's three free detail slots are reused; the whole
+    // list opens even though it is larger than one safe batch.
+    { type: 'open_batch', urls, referrer: url('/explore'), read: { maxChars: 500 } }
+  ] });
+  assert.equal(digest.ok, true, JSON.stringify(digest.errors));
+  assert.equal(digest.counts.opened, 11);
+  assert.equal(digest.counts.read, 10);
+  assert.equal(digest.counts.closed, 11);
+  assert.equal(digest.detailNavigations, 10);
+  assert.equal(digest.peakTabs, 4);
+  assert.equal(f.archive.all().filter(item => item.mode !== 'closed').length, 0);
+});
+
+test('P2: phase concurrency reports the largest ramp wave, not the lane pool', async context => {
+  const f = fixture(context);
+  const digest = await run(f, { steps: [
+    { type: 'open', url: url('/explore'), as: 'feed' },
+    { type: 'open_batch', urls: Array.from({ length: 5 }, (_, index) => url(`/ramp/${index}`)),
+      batchSize: 5, ramp: [2, 3], referrer: url('/explore') }
+  ] });
+  assert.equal(digest.ok, true, JSON.stringify(digest.errors));
+  assert.equal(digest.phases.find(phase => phase.type === 'open_batch').concurrency, 3);
+});
+
+test('P2: a challenge during an open_batch read keeps challenge, cooldownUntil and swept counts', async context => {
+  const f = fixture(context, {
+    bridgeOptions: { onOpen: args => /note\/2/.test(args.url)
+      ? Object.assign(new Error('Challenge page detected'), { code: 'CHALLENGE', status: 409 }) : null }
+  });
+  const digest = await run(f, { steps: [
+    { type: 'open', url: url('/explore'), as: 'feed' },
+    // note/1 opens, note/2 challenges. The sibling sweep closes the feed and note/1 before the
+    // read block runs, so close_opened reports nothing closed and the read stops at check().
+    { type: 'open_batch', urls: [url('/note/1'), url('/note/2')], batchSize: 2, referrer: url('/explore'), read: {} }
+  ] });
+  assert.equal(digest.ok, false);
+  assert.equal(digest.partial, true);
+  assert.equal(digest.reason, 'CHALLENGE');
+  assert.equal(digest.challenge, true);
+  assert.ok(digest.cooldownUntil);
+  assert.match(digest.cooldownUntil, /^\d{4}-\d{2}-\d{2}T/);
+  assert.equal(digest.counts.opened, 2);
+  // Both swept tabs are counted even though close_opened saw them as skipped.
+  assert.equal(digest.counts.closed, 2);
+  // The skipped read reports CHALLENGE, not the generic STOPPED code.
+  assert.ok(digest.errors.some(item => item.code === 'CHALLENGE'));
+  assert.ok(!digest.errors.some(item => item.code === 'STOPPED'));
+  assert.equal(f.bridge.calls.filter(call => call.action === 'read').length, 0);
+  const live = f.archive.all().filter(item => item.mode !== 'closed');
+  assert.equal(live.length, 1);
+  assert.equal(live[0].mode, 'human');
+});
+
+test('P2: a read_batch challenge sweep is counted in counts.closed', async context => {
+  const f = fixture(context, {
+    bridgeOptions: { onRead: () => Object.assign(new Error('Challenge page detected'), { code: 'CHALLENGE', status: 409 }) }
+  });
+  const digest = await run(f, { steps: [
+    { type: 'open', url: url('/explore'), as: 'feed' },
+    { type: 'open_batch', urls: [url('/detail/1'), url('/detail/2')], batchSize: 2, referrer: url('/explore'), as: 'opened' },
+    { type: 'read_batch', from: '$opened', concurrency: 1 }
+  ] });
+  assert.equal(digest.challenge, true);
+  assert.equal(digest.reason, 'CHALLENGE');
+  assert.equal(digest.counts.opened, 3);
+  // The sweep closed the feed and the still-unread sibling; the challenged tab stays human.
+  assert.equal(digest.counts.closed, 2);
+  assert.equal(f.archive.all().filter(item => item.mode === 'human').length, 1);
+});
+
+test('run artifacts can be listed, shown and cleared from the CLI', async () => {
+  const stateDir = mkdtempSync(join(tmpdir(), 'tab-ferre-runs-cli-'));
+  try {
+    const store = createRunStore({ stateDir });
+    const first = 'a'.repeat(36), second = 'b'.repeat(36);
+    store.write(first, {
+      ok: true, partial: false, reason: null, name: 'first', finishedAt: '2026-12-01T10:00:00.000Z',
+      elapsedMs: 1200, peakTabs: 3, navigations: 4, detailNavigations: 2
+    });
+    store.write(second, {
+      ok: false, partial: true, reason: 'CHALLENGE', name: 'second', finishedAt: '2026-12-02T10:00:00.000Z',
+      elapsedMs: 800, peakTabs: 2, navigations: 2, detailNavigations: 1
+    });
+    const env = { ...process.env, TAB_FERRE_HOME: stateDir };
+    const listed = JSON.parse(execFileSync(process.execPath, [cli, 'runs', 'list'], { encoding: 'utf8', env }));
+    assert.equal(listed.ok, true);
+    assert.equal(listed.count, 2);
+    assert.equal(listed.retentionDays, 7);
+    assert.equal(listed.runs[0].runId, second);
+    assert.equal(listed.runs[0].reason, 'CHALLENGE');
+    assert.equal(listed.runs[1].detailNavigations, 2);
+    const shown = JSON.parse(execFileSync(process.execPath, [cli, 'runs', 'show', first], { encoding: 'utf8', env }));
+    assert.equal(shown.name, 'first');
+    assert.throws(
+      () => execFileSync(process.execPath, [cli, 'runs', 'show', 'f'.repeat(36)], { encoding: 'utf8', stdio: 'pipe', env }),
+      /NOT_FOUND|Unknown or expired run/
+    );
+    const cleared = JSON.parse(execFileSync(process.execPath, [cli, 'runs', 'clear'], { encoding: 'utf8', env }));
+    assert.equal(cleared.deleted, 2);
+    assert.equal(store.list().length, 0);
+  } finally { rmSync(stateDir, { recursive: true, force: true }); }
 });
 
 test('a budget exhausted before a step returns partial with a reason and closes its tabs', async context => {

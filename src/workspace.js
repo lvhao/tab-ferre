@@ -426,6 +426,24 @@ export function createWorkspace({
 
   const workspace = {
     status,
+    // Internal quota seam for the workflow scheduler: how many tabs the owner's current round
+    // and the host can still hold. Batch tools keep their own all-or-nothing pre-check; this
+    // lets a workflow size an open_batch to the free slots instead of failing the whole batch.
+    quota(owner) {
+      const round = activeRound(owner);
+      const roundCap = Math.min(policy.maxTabsPerRound, safety.maxTabs);
+      const inRound = round
+        ? active().filter(item => item.owner === owner && item.roundId === round.id).length
+        : 0;
+      const ownerActive = active().filter(item => item.owner === owner).length;
+      return {
+        roundCap, inRound, roundRoom: Math.max(0, roundCap - inRound),
+        roundCreated: round ? round.created : null,
+        ownerActive,
+        globalTabs: policy.globalTabs, activeTabs: active().length,
+        globalRoom: Math.max(0, policy.globalTabs - active().length)
+      };
+    },
     safetyStatus(actor) {
       return safety.status(actor.owner);
     },
@@ -715,7 +733,7 @@ export function createWorkspace({
     const includeText = args.includeText !== false;
     const guard = typeof options.guard === 'function' ? options.guard : null;
     const startedAt = now();
-    let halt = null, challenge = false;
+    let halt = null, challenge = false, closedByChallenge = 0;
     const results = await mapLimit(ids, concurrency, async (id, index) => {
       const item = { index, session: id, ok: false, elapsedMs: 0 };
       if (halt) return { ...item, skipped: 'stopped' };
@@ -753,6 +771,8 @@ export function createWorkspace({
         if (error.code === codes.CHALLENGE) {
           challenge = true;
           // perform() already notified and ran the bounded sibling sweep for a read challenge.
+          // Its closed tabs belong to this call's accounting; closing them again is skipped.
+          closedByChallenge += Number.isInteger(error.closedTabs) ? error.closedTabs : 0;
           notifyChallenge(error, options.onChallenge);
           halt = halt || { reason: 'challenge', error: error.message, code: error.code };
         } else if (error.code === codes.HUMAN_CONTROL) {
@@ -783,6 +803,7 @@ export function createWorkspace({
       skipped: results.filter(item => item.skipped).length,
       ...(truncated ? { truncated: true } : {}),
       ...(challenge ? { challenge: true } : {}),
+      ...(closedByChallenge ? { closedByChallenge } : {}),
       ...(halt ? { stopped: true } : {}),
       ...(halt?.reason === 'guard' ? { error: halt.error, code: halt.code } : {}),
       results
@@ -906,7 +927,7 @@ export function createWorkspace({
     const pauseMs = args.batchPauseMs ?? manyDefaultPauseMs;
     const keepLive = Boolean(args.keepLive);
     const startedAt = now();
-    let windowId = round.windowId, next = 0, halt = null;
+    let windowId = round.windowId, next = 0, halt = null, closedByChallenge = 0;
     const created = [], attempts = new Array(urls.length), entries = new Array(urls.length);
     try {
       for (const [wave, size] of rampWaves(args.ramp, concurrency, urls.length).entries()) {
@@ -930,7 +951,7 @@ export function createWorkspace({
           };
           const skip = reason => {
             release();
-            entries[index] = { index, url: redactUrl(url.href), ok: false, skipped: reason };
+            entries[index] = { index, url: redactUrl(url.href), ok: false, skipped: reason, elapsedMs: 0 };
           };
           if (halt) return skip('stopped');
           if (remaining <= 0) {
@@ -1002,6 +1023,9 @@ export function createWorkspace({
               // A challenge outranks concurrent failures: the abort it triggers can make a
               // sibling open reject with OUTCOME_UNKNOWN first, and that must not mask the
               // whole-batch stop. openTab already notified the caller before its sibling sweep.
+              // The sweep closed other tabs of this round; count them so a workflow digest does
+              // not treat them as still open.
+              closedByChallenge += Number.isInteger(error.closedTabs) ? error.closedTabs : 0;
               notifyChallenge(error, options.onChallenge);
               halt = { reason: 'challenge', error: error.message, code: error.code };
             } else halt = halt || { reason: 'open_failed', error: error.message, code: error.code || codes.ACTION_FAILED };
@@ -1029,7 +1053,7 @@ export function createWorkspace({
       if (!entries[index])
         entries[index] = {
           index, url: redactUrl(urls[index].href), ok: false,
-          skipped: halt || !exhausted ? 'stopped' : 'quota'
+          skipped: halt || !exhausted ? 'stopped' : 'quota', elapsedMs: 0
         };
     let cleanupResult = { policy: cleanup, closed: 0, failed: 0 };
     if (halt && cleanup === 'close_opened') {
@@ -1097,6 +1121,7 @@ export function createWorkspace({
         stopped: true, partial: true, code: codes.QUOTA_EXCEEDED, error: quotaError
       } : {}),
       ...(halt?.reason === 'challenge' ? { challenge: true } : {}),
+      ...(closedByChallenge ? { closedByChallenge } : {}),
       cleanup: cleanupResult, sessions: entries
     };
   };
