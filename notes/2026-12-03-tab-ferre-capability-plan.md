@@ -187,7 +187,7 @@
 
 **语义：**
 
-- 对 `root` 的每个匹配元素，按 `fields` 逐个在**该元素子树内**查 selector；文本取 `innerText/textContent`，折叠空白，按 `maxChars` 截断；attr 取属性值。
+- 对 `root` 的每个匹配元素，按 `fields` 逐个在该元素**自身 + 子树**内查 selector（root 本身就是链接时也能取 href）；文本取 `innerText/textContent`，折叠空白，按 `maxChars` 截断；attr 取属性值。
 - `href` 只返回绝对 `http/https` URL，去掉 username/password；`javascript:`/`data:` 返回 null；长度上限 2048。
 - 缺字段不整行失败：该字段为 null，`missing` 数组记录字段名；`required` 只用于标记 `row.valid=false`，是否跳过由调用方决定。
 - `limit` 1–100；`fields` 1–10；`root/selector` 最长 2048；默认 `frames:"top"`。
@@ -236,7 +236,9 @@
 
 - **挑战处理：** 任一项返回 `CHALLENGE` 时，立即设置本次 run 的 `stopAll`；不再发起新的 read/open；返回 `challenge:true`，由 workflow/host 走 stop-all + cooldown。
 - **并发安全：** 每个 session 仍走自己的 queue；`read_many` 只是跨 session 并行，不改变单 session 的串行语义。
+- **加载重试：** 对 `DOCUMENT_LOADING` 只做 bounded wait/retry（200–300ms，最多 3s），不 reload；其他错误按单条失败处理。
 - **结果大小：** 10 × 2000 chars ≈ 20k chars；默认 snippet，不是 10 篇全文。
+- `ok` 是 batch 级：`true` 表示 batch 完成（允许单条失败）；`false` 只表示全局失败（CHALLENGE/QUOTA/INVALID_REQUEST）。
 
 **`close_many` 参数：** `{sessions, concurrency?, keepHuman?}`。
 
@@ -260,11 +262,15 @@
   "keepLive": false,
   "concurrency": 9,
   "ramp": [3, 6, 9],
-  "batchPauseMs": 1200
+  "batchPauseMs": 1200,
+  "safety": { "profile": "fast", "allowFast": true }
 }
 ```
 
+> 上面的 `fast` 是 G 示例；默认调用应使用 `safe`，R1 不需要 `open_many`。
+
 - `urls` 1–10；`concurrency` 1–10；`ramp` 是前几批的 batch size，后续用 `concurrency`；`batchPauseMs` 为批间停顿。
+- `safety.profile` 与 workflow 相同，默认 `safe`；`fast` 需 `allowFast:true`。`open_many` 也受 token bucket 和 §3.5 的硬上限约束。
 - `referrer` 必须是和首个目标同源的 http(s) URL；不合法则清空。
 - **所有 `urls` 必须同源**；混源直接 `INVALID_REQUEST`，避免一个 batch 跨站点共享 quota/round。
 - **高风险站点（含小红书）强制要求 referrer**：没有 referrer 时 `open_many` 直接返回 `INVALID_REQUEST`，不提供 `allowDirect` 绕过。理由：批量直开深链比“从 feed 点开”更像脚本。非高风险站点才允许无 referrer。
@@ -326,7 +332,7 @@
 - `budgetMs` 在每步前和每次 open 前检查；超时停止开新 tab，关闭本轮已开 agent tab，返回 `BUDGET_EXCEEDED` + partial。
 - **挑战：** 任一步 `CHALLENGE` → `stopAll`：先停调度，不再开新 tab；在飞 open/read 最多等 2s 结束或超时；关闭本 workflow 已开 agent tab（被挑战的 tab 留给 human）；持久化 24h cooldown；返回 `code:"CHALLENGE"`、`partial:true`、`cooldownUntil`。不重试。
 - **成功清理：** `openReadClose` 内部读完即关；workflow 结束调用 `round_end` 关闭本 workflow round 的剩余 agent tab。
-- **单条失败：** `openReadClose/readBatch` 中单条非 CHALLENGE 错误不停止其他条，返回 `failed`/`partial`；连续 3 条失败或 quota 错误则提前停止并清理。
+- **单条失败：** `openReadClose/readBatch` 中单条非 CHALLENGE 错误不停止其他条，返回 `failed`/`partial`；`openReadClose` 对单条 open 失败用 `keep_opened`，继续读已开的；连续 3 条失败或 quota 错误才提前停止并清理。
 - **宿主超时：** 同步 workflow 要求宿主 MCP tool timeout ≥60s；如果宿主在 30s 处强制 yield，使用 `async:true` 立即拿 `runId`，再 `workflow_status(runId)` 取 digest（P1，多 1–2 次往返，仍是个位数）。
 
 **返回 digest：**
@@ -369,17 +375,17 @@
 
 | profile | 详情 tab | 总 tab（含 feed） | 导航/分钟 | 批间停顿 | 50 详情预计 | 风险 | 默认 |
 | --- | ---: | ---: | ---: | ---: | ---: | --- | --- |
-| `safe` | 3 | 4 | 20 | 2–3s | ≥150s | 低–中 | **是** |
-| `balanced` | 6 | 7 | 45 | 1.5–2.5s | 80–110s | 中 | 否 |
+| `safe` | 3 | 4 | 6 | 2–3s | ≈500s | ≈基线 | **是** |
+| `balanced` | 6 | 7 | 30 | 1.5–2.5s | 100–130s | 中 | 否 |
 | `fast` | 9 | 10 | 84 | 0.8–1.5s | 35–55s | 中–高 | 否，需显式 `allowFast:true` |
 
-> 50 详情的时间按“仅详情导航”估算，不含 feed/模型；G 的 36–57s 使用 `fast`：按脚本 38s 约 80 导航/分钟，仍在 84 上限内；脚本更快的乐观端会被 token bucket 限到 84/min。`safe` 不追求 54s。
+> 50 详情的时间按“仅详情导航”估算，不含 feed/模型；G 的 36–57s 使用 `fast`：按脚本 38s 约 80 导航/分钟，仍在 84 上限内；脚本更快的乐观端会被 token bucket 限到 84/min。`safe` 按基线约 6/min，50 详情约 8–9 分钟，不追求 54s。
 
 **硬规则（不可绕过）：**
 
 - 单 workflow / 单 batch 的 active tab ≤ **10**；profile 可以更低，不能更高。
 - `navigationsPerMinute` ≤ **120** 硬上限；profile 选 84 或更低；超过直接 `INVALID_REQUEST`。
-- 速率按 token bucket：burst 容量 = profile 的详情 tab 数（safe 3 / balanced 6 / fast 9），持续补充速率 = 导航/分钟；`navigationsPerMinute` 用 60s 滑动窗口统计。`open_many` 在每次 open 前检查，必要时等待，不是“跑完再算平均”。
+- 速率按 token bucket：burst 容量 = profile 的总 tab 数（safe 4 / balanced 7 / fast 10），持续补充速率 = 导航/分钟；`navigationsPerMinute` 用 60s 滑动窗口统计。`open_many` 在每次 open 前检查，必要时等待，不是“跑完再算平均”。
 - 高风险站点 **禁止 `humanize:false`**；批量 click 只允许顺序执行（`concurrency:1`）。
 - `challengePolicy` 固定 `stop-all`；不提供“继续跑其他 tab”的选项。
 - 挑战后写 `~/.tab-ferre/safety.json`：`cooldownUntil = now + 24h`；所有 `open_many`/`workflow`/高风险 `open` 在冷却期内返回 `COOLDOWN`。
@@ -471,7 +477,7 @@
 
 **能力需求：** `extract` + `open_many` + `read_many` + `close_many` + `workflow`。
 
-**口径：** 这里的 22–36s 是按 `openReadClose` + `open_many` 估算（与 G 同打开语义，只是 5 条）；如果按附录 R2 要求“5 次真实人化 click”，则用现有单条 `click` 逐条（或 P2 的顺序 `clickBatch`），浏览器时间多约 7s，仍在这个量级，但风险按附录 R2 评估，不要把它当成 `open_many` 的低风险。
+**口径：** 这里的 22–36s 是按 `openReadClose` + `open_many`、`balanced` profile 估算（与 G 同打开语义，只是 5 条；burst 6 足够容纳 5 条人化点击）；如果按附录 R2 要求“5 次真实人化 click”，则用现有单条 `click` 逐条（或 P2 的顺序 `clickBatch`），浏览器时间多约 7s，仍在这个量级，但风险按附录 R2 评估，不要把它当成 `open_many` 的低风险。R2 不用 `safe`（6/min 会把 5 条拖到约 50s）。
 
 **预估：**
 
@@ -488,7 +494,7 @@
 | `read_many` | 必需 | — | 必需 |
 | `close_many` | 必需 | — | 必需 |
 | `workflow` | 必需 | 必需 | 必需 |
-| pacing / stop-all | `fast` | `safe` | `safe` |
+| pacing / stop-all | `fast` | `safe` | `balanced` |
 | 模型-工具往返 | 2 | 2 | 3 |
 
 | 方案 | 需要的原语 | 模型-工具往返 | 浏览器/脚本 | 端到端 | 峰值 tab |
@@ -586,8 +592,8 @@
 
 | profile | 详情导航速率 | 相对基线（50/9min≈5.5/min） | 风险判断 | 适用 |
 | --- | ---: | ---: | --- | --- |
-| `safe` | 20/min | 3.6× | 低–中 | 默认；R1 无详情不受影响 |
-| `balanced` | 45/min | 8× | 中 | 可接受 80–110s 的全文场景 |
+| `safe` | 6/min | ≈1.1× | ≈基线 | 默认；R1 无详情不受影响 |
+| `balanced` | 30/min | 5.5× | 中 | 可接受 100–130s 的全文场景 |
 | `fast` | 84/min | 15× | 中–高 | G 54s 基准；需老板批准 |
 
 > 这些是“导航次数/分钟”，不是页面内 read/snapshot；基线 9 分钟是平均，实际开批时也有 9 个 tab 的突发。能力层不能证明 84/min 安全；它只保证不超这个上限，并在挑战时停。
