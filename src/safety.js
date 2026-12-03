@@ -49,12 +49,17 @@ export function createSafety({ stateDir = home, now = () => Date.now(), sleep = 
   const stops = new Map();
   const selected = new Map();
   const buckets = new Map();
+  // Sliding 60s window of real navigations. Each entry carries its own id and owner so a
+  // refund can remove exactly the charge it was given, never whichever slot happens to be
+  // newest, and cannot touch another owner's charge.
   let navigations = [];
+  let navigationSeq = 0;
 
   const cooldownActive = () => cooldownUntil > now();
   const prune = () => {
     const cutoff = now() - 60_000;
-    if (navigations.length && navigations[0] <= cutoff) navigations = navigations.filter(at => at > cutoff);
+    if (navigations.length && navigations[0].at <= cutoff)
+      navigations = navigations.filter(item => item.at > cutoff);
   };
   const persist = value => {
     try {
@@ -124,7 +129,7 @@ export function createSafety({ stateDir = home, now = () => Date.now(), sleep = 
     const limit = Math.min(hardMaxTabs, chosen.totalTabs);
     if (!Number.isInteger(tabs) || tabs < 0) throw fail('Invalid tab count', 400, codes.INVALID_REQUEST);
     if (tabs > limit)
-      throw fail(`The ${chosen.name} profile allows at most ${limit} active tabs`, 409, codes.QUOTA_EXCEEDED);
+      throw fail(`The ${chosen.name} profile allows at most ${limit} tabs per batch`, 409, codes.QUOTA_EXCEEDED);
     return {
       profile: chosen.name,
       maxTabs: limit,
@@ -164,24 +169,36 @@ export function createSafety({ stateDir = home, now = () => Date.now(), sleep = 
   // total tab budget; the bucket refills at navigationsPerMinute. `waitMs` lets a batch wait
   // for the next token instead of failing; the interactive paths pass 0 and get RATE_LIMITED.
   // `count: 0` is a gate only (read_many): stop/cooldown/humanize/tabs are checked but no
-  // token or window slot is consumed. The 120/minute sliding window is host-wide so parallel
-  // owners cannot multiply the rate.
+  // token or window slot is consumed. `cooldownAll: true` applies the persisted cooldown to
+  // every origin, which open_many needs: plan §3.5 rejects all batches while it is active,
+  // not just high-risk ones. The 120/minute sliding window is host-wide so parallel owners
+  // cannot multiply the rate.
+  //
+  // A successful charge returns a `chargeId`; refundNavigation(owner, chargeId) removes that
+  // exact window entry (and its token) if the navigation turns out not to happen.
   //
   // The refill, window check, token consume and timestamp push all happen in one synchronous
   // section. A waiter that wakes up re-enters that section and only takes a token if it is
   // actually there, so concurrent waiters can neither overdraw the bucket nor slip past the
   // 120/minute window.
   async function guardNavigation(owner, {
-    origin, tabs = null, profile, humanize, allowFast = false, waitMs = 0, count = 1
+    origin, tabs = null, profile, humanize, allowFast = false, waitMs = 0, count = 1,
+    cooldownAll = false
   } = {}) {
     const chosen = profile === undefined
       ? profiles[selected.get(owner)] || profiles[defaultProfile]
       : profileOf(profile, { allowFast });
-    if (cooldownActive() && isHighRisk(origin)) throw cooldownFailure();
+    const cooldownGate = () => {
+      if (cooldownActive() && (cooldownAll || isHighRisk(origin))) throw cooldownFailure();
+    };
+    cooldownGate();
     if (stops.has(owner)) throw stoppedFailure();
     assertHumanized(origin, humanize);
     if (!Number.isInteger(count) || count < 0 || count > 1)
       throw fail('Invalid navigation count', 400, codes.INVALID_REQUEST);
+    // A plain open/navigate is not a batch: without an explicit profile it is bounded only by
+    // the hard cap (10). Profile total-tab budgets bind batches (open_many); C5 workflow will
+    // apply them per workflow.
     const limit = profile === undefined ? hardMaxTabs : Math.min(hardMaxTabs, chosen.totalTabs);
     if (tabs !== null && (!Number.isInteger(tabs) || tabs < 0))
       throw fail('Invalid tab count', 400, codes.INVALID_REQUEST);
@@ -197,7 +214,7 @@ export function createSafety({ stateDir = home, now = () => Date.now(), sleep = 
     for (;;) {
       // Synchronous reservation section. A long wait must not outlive a stop-all or a
       // cooldown that started while this caller was asleep.
-      if (cooldownActive() && isHighRisk(origin)) throw cooldownFailure();
+      cooldownGate();
       if (stops.has(owner)) throw stoppedFailure();
       prune();
       if (navigations.length >= hardMaxNavigationsPerMinute)
@@ -205,12 +222,14 @@ export function createSafety({ stateDir = home, now = () => Date.now(), sleep = 
       const bucket = refillBucket(owner, chosen);
       if (bucket.tokens >= 1) {
         bucket.tokens -= 1;
-        navigations.push(now());
+        const charge = { at: now(), id: ++navigationSeq, owner };
+        navigations.push(charge);
         return {
           profile: chosen.name,
           waitedMs,
           navigationsLastMinute: navigations.length,
-          tabs
+          tabs,
+          chargeId: charge.id
         };
       }
       const wait = Math.max(1, Math.ceil((1 - bucket.tokens) / perMillisecond));
@@ -226,16 +245,21 @@ export function createSafety({ stateDir = home, now = () => Date.now(), sleep = 
   }
 
   // Return a navigation reserved by guardNavigation that did not actually happen (open_many
-  // drops a claim when the quota moved while it waited for pacing). The window enforces only a
-  // count, so removing the newest slot is exact; tokens are clamped to the profile burst.
-  function refundNavigation(owner) {
+  // drops a claim when the quota moved or the guard failed). The entry is matched by its
+  // chargeId and owner, never by position: the 60s window holds other navigations, and blind
+  // removal of the newest slot could keep an older one alive and let the hard cap drift.
+  // A repeated refund, a foreign owner or an already-pruned entry is a no-op, so a caller
+  // cannot refund more than it charged.
+  function refundNavigation(owner, chargeId) {
+    const index = navigations.findIndex(item => item.id === chargeId && item.owner === owner);
+    if (index === -1) return { refunded: false, navigationsLastMinute: navigations.length };
+    navigations.splice(index, 1);
     const bucket = buckets.get(owner);
     if (bucket) {
       const chosen = profiles[bucket.profile] || profiles[defaultProfile];
       bucket.tokens = Math.min(chosen.totalTabs, bucket.tokens + 1);
     }
-    navigations.pop();
-    return { navigationsLastMinute: navigations.length };
+    return { refunded: true, navigationsLastMinute: navigations.length };
   }
 
   function selectProfile(owner, { profile = defaultProfile, allowFast = false } = {}) {

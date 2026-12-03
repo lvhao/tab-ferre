@@ -134,6 +134,46 @@ test('the 120/minute hard cap is host-wide and rejects directly', async () => {
   );
 });
 
+test('refundNavigation removes exactly the charged slot, idempotently and only for its owner', async () => {
+  const { safety, advance } = fixture();
+  const charge = await safety.guardNavigation(owner, {
+    origin: 'https://example.org', profile: 'fast', allowFast: true
+  });
+  assert.equal(typeof charge.chargeId, 'number');
+  assert.equal(safety.status().navigationsLastMinute, 1);
+
+  // One second later the rest of the window fills with 119 real navigations, so the batch
+  // charge is now the oldest entry, not the newest.
+  advance(1_000);
+  let made = 0;
+  for (let index = 0; made < 119; index++) {
+    const who = `w${index}`.padEnd(20, 'x');
+    for (let step = 0; step < 10 && made < 119; step++, made++)
+      await safety.guardNavigation(who, { origin: 'https://example.org', profile: 'fast', allowFast: true });
+  }
+  assert.equal(safety.status().navigationsLastMinute, 120);
+
+  assert.deepEqual(safety.refundNavigation(owner, charge.chargeId), {
+    refunded: true, navigationsLastMinute: 119
+  });
+  // Repeated refunds and another owner cannot return more than the one charge.
+  assert.equal(safety.refundNavigation(owner, charge.chargeId).refunded, false);
+  assert.equal(safety.refundNavigation(other, charge.chargeId).refunded, false);
+  assert.equal(safety.status().navigationsLastMinute, 119);
+
+  // At the 60s boundary the refunded t=0 slot is gone, but all 119 t=1s navigations are still
+  // inside the window: exactly one more charge fits. A pop()-based refund would have removed a
+  // t=1s entry and wrongly allowed two.
+  advance(59_000);
+  await safety.guardNavigation(other, { origin: 'https://example.org', profile: 'fast', allowFast: true });
+  await assert.rejects(
+    safety.guardNavigation('probe'.padEnd(20, 'x'), {
+      origin: 'https://example.org', profile: 'fast', allowFast: true
+    }),
+    error => error.code === 'INVALID_REQUEST' && /hard limit of 120/.test(error.message)
+  );
+});
+
 test('batch pre-flight applies the profile tab budget and the hard tab cap', () => {
   const { safety } = fixture();
   assert.equal(safety.guardBatch({ profile: 'safe', tabs: 4 }).maxTabs, 4);

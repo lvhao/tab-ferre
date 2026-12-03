@@ -804,25 +804,19 @@ export function createWorkspace({
     if (allowance > 0) ownerReserved.set(owner, seats + allowance);
     let remaining = allowance, exhausted = allowance < urls.length;
     // Every actual open — and only an actual open, quota-skipped items never reach this
-    // callback — charges one navigation to the safety token bucket first. A workflow guard,
-    // when supplied, runs after the governor and can only add stops. A guard error halts the
-    // batch; unopened items are returned as partial/skipped.
+    // callback — charges one navigation to the safety token bucket first. The workflow guard,
+    // when supplied, runs after the governor and can only add stops.
     //
     // open_many waits for pacing instead of failing on the first missing token: plan §3.5
     // requires a check before every open with a wait when necessary. The deadline covers one
     // full refill of the batch at the profile rate; the 120/minute window still rejects
-    // directly because waiting cannot make room inside a full rolling minute.
+    // directly because waiting cannot make room inside a full rolling minute. The wait loop
+    // re-checks stop-all and — because all batches are rejected during a cooldown — the
+    // cooldown for every origin, not only high-risk ones.
     const pacingWaitMs = Math.min(
       120_000,
       Math.max(5_000, Math.ceil(urls.length * 60_000 / budget.navigationsPerMinute) + 1_000)
     );
-    const guard = async ({ action, count }) => {
-      await safety.guardNavigation(owner, {
-        origin, count: action === 'open' ? count : 0,
-        ...(action === 'open' ? { waitMs: pacingWaitMs } : {})
-      });
-      if (explicitGuard) await explicitGuard({ action, count });
-    };
     const cleanup = args.cleanup || 'close_opened';
     const pauseMs = args.batchPauseMs ?? manyDefaultPauseMs;
     const keepLive = Boolean(args.keepLive);
@@ -838,7 +832,7 @@ export function createWorkspace({
         for (let offset = 0; offset < size && next < urls.length; offset++) pending.push(next++);
         await Promise.all(pending.map(async index => {
           const url = urls[index], itemStarted = now();
-          let claimed = false, charged = false;
+          let claimed = false, charged = false, chargeId;
           // A claim stays inside batchReserved/ownerReserved until the session exists, so a
           // concurrent batch cannot reuse the slot while the guard or open is in flight.
           const release = () => {
@@ -867,14 +861,28 @@ export function createWorkspace({
           }
           remaining -= 1;
           claimed = true;
-          if (guard) {
-            try { await guard({ action: 'open', count: 1 }); charged = true; }
-            catch (error) {
-              halt = halt || { reason: 'guard', error: error.message, code: error.code || codes.ACTION_FAILED };
+          // The safety charge is tracked separately from the workflow guard: once
+          // guardNavigation succeeds the token is ours, so any later failure (including the
+          // workflow guard throwing) must refund exactly that charge.
+          try {
+            const grant = await safety.guardNavigation(owner, {
+              origin, count: 1, waitMs: pacingWaitMs, cooldownAll: true
+            });
+            charged = true;
+            chargeId = grant.chargeId;
+            if (explicitGuard) await explicitGuard({ action: 'open', count: 1 });
+          } catch (error) {
+            halt = halt || { reason: 'guard', error: error.message, code: error.code || codes.ACTION_FAILED };
+            if (charged) {
+              safety.refundNavigation(owner, chargeId);
+              charged = false;
             }
           }
           if (halt) {
-            if (charged) safety.refundNavigation(owner);
+            if (charged) {
+              safety.refundNavigation(owner, chargeId);
+              charged = false;
+            }
             return skip('stopped');
           }
           // A single open may have spent the room while the guard was waiting. Re-check the
@@ -884,7 +892,10 @@ export function createWorkspace({
           if (ownedTabs() + (ownerReserved.get(owner) || 0) > profileCap ||
               active().length + batchReserved > manyMaxTabs) {
             exhausted = true;
-            if (charged) safety.refundNavigation(owner);
+            if (charged) {
+              safety.refundNavigation(owner, chargeId);
+              charged = false;
+            }
             return skip('quota');
           }
           try {
@@ -945,8 +956,15 @@ export function createWorkspace({
     const quotaStopped = exhausted && !halt;
     const opened = entries.filter(item => item.ok).length;
     // `partial` means some work landed and the rest did not. A halt with nothing opened is a
-    // whole-call rejection, not a partial result.
+    // whole-call rejection, not a partial result. Quota-exhaustion is the documented PR #8
+    // exception: it keeps partial:true even with zero opens so batch callers keep seeing a
+    // resumable quota result rather than an error.
     const partial = Boolean(halt) && opened > 0;
+    // Name the cap that actually bound the batch: the workflow's profile budget or the
+    // host-wide tab cap (the old text always claimed ten even under the safe profile).
+    const quotaError = ownerRoom <= hostRoom
+      ? `The ${budget.profile} profile allows at most ${profileCap} active tabs for this workflow`
+      : `Host batch quota reached: at most ${maxTabs} active tabs`;
     return {
       ok: !halt && !quotaStopped, count: urls.length,
       opened,
@@ -955,8 +973,7 @@ export function createWorkspace({
       concurrency, elapsedMs: now() - startedAt, roundId: round.id, round: round.name,
       ...(halt ? { stopped: true, ...(partial ? { partial: true } : {}), error: halt.error, code: halt.code } : {}),
       ...(quotaStopped ? {
-        stopped: true, partial: true, code: codes.QUOTA_EXCEEDED,
-        error: `Host batch quota reached: at most ${manyMaxTabs} active tabs`
+        stopped: true, partial: true, code: codes.QUOTA_EXCEEDED, error: quotaError
       } : {}),
       ...(halt?.reason === 'challenge' ? { challenge: true } : {}),
       cleanup: cleanupResult, sessions: entries
