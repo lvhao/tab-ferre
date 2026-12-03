@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { JSDOM } from 'jsdom';
-import { NativePage } from '../extension/native-page.js';
+import { NativePage, sanitizeUrl, sensitiveQueryParam } from '../extension/native-page.js';
 import { cdpFixture } from './cdp-fixture.js';
 
 function fixture(context, html, origin = 'https://fixture.test') {
@@ -41,6 +41,69 @@ test('snapshot include adds sanitized href/src to link and image nodes only', as
   assert.doesNotMatch(JSON.stringify(snap), /javascript:|data:text|user:/);
   assert.ok(!f.cdp.calls.some(call => /^Network\.|^Page\.navigate/.test(call.method)),
     'href/src come from the DOM without new requests or navigation');
+});
+
+test('snapshot redacts token and auth query parameters on link href and image src', async context => {
+  const f = fixture(context, `<a href="https://www.xiaohongshu.com/explore/abc?xsec_token={{SECRET_c9n2v8kq}}&xsec_source=pc_feed">Note</a>
+    <img alt="Cover" src="https://cdn.test/c.jpg?access_token={{SECRET_fw3l2xq9}}&size=large">
+    <a href="/plain?sessionid={{SECRET_q1m8zr4v}}&api_key={{SECRET_hs4t9wpb}}&q=keep">Plain</a>`);
+  const snap = await f.page.snapshot(f.identity(), true, { include:['href', 'src'] });
+  const byName = name => snap.nodes.find(node => node.name === name);
+  assert.equal(byName('Note').href,
+    'https://www.xiaohongshu.com/explore/abc?xsec_token=redacted&xsec_source=pc_feed');
+  assert.equal(byName('Cover').src, 'https://cdn.test/c.jpg?access_token=redacted&size=large');
+  assert.equal(byName('Plain').href, 'https://fixture.test/plain?sessionid=redacted&api_key=redacted&q=keep');
+  assert.doesNotMatch(JSON.stringify(snap), /tok-1|tok-2|sess-9/);
+});
+
+test('image src strips credentials and drops javascript:/data: sources', async context => {
+  const f = fixture(context, '<img alt="Cred" src="https://user:pw@cdn.test/a.png"><img alt="Script" src="javascript:alert(1)">' +
+    '<img alt="Inline" src="data:image/png;base64,AAAA">');
+  const snap = await f.page.snapshot(f.identity(), true, { include:['src'] });
+  const byName = name => snap.nodes.find(node => node.name === name);
+  assert.equal(byName('Cred').src, 'https://cdn.test/a.png');
+  assert.equal('src' in byName('Script'), false);
+  assert.equal('src' in byName('Inline'), false);
+  assert.doesNotMatch(JSON.stringify(snap), /javascript:|data:image|user:/);
+});
+
+test('snapshot include redacts across frames and delta added/changed keep the redaction', async context => {
+  const f = fixture(context, '<a href="/top?xsec_token=tok-top">Top</a>');
+  const frameEl = f.win.document.createElement('iframe');
+  f.win.document.body.append(frameEl);
+  const child = new JSDOM('<a href="https://child.test/x?access_token=tok-child">Child</a>', {
+    url:'https://fixture.test/child', runScripts:'outside-only'
+  });
+  context.after(() => child.window.close());
+  f.cdp.addFrame({
+    id:'frame-2', parentId:'frame-1', url:'https://fixture.test/child',
+    document:child.window.document, owner:frameEl
+  });
+  const first = await f.page.snapshot(f.identity(), true, { include:['href'], frames:'all' });
+  assert.equal(first.nodes.find(node => node.name === 'Top').href, 'https://fixture.test/top?xsec_token=redacted');
+  assert.equal(first.nodes.find(node => node.name === 'Child').href, 'https://child.test/x?access_token=redacted');
+  assert.doesNotMatch(JSON.stringify(first), /tok-top|tok-child/);
+  // A later snapshot changes one link and adds another; both keep the redacted form.
+  f.win.document.querySelector('a').setAttribute('href', '/top?xsec_token=tok-changed');
+  f.win.document.querySelector('main').insertAdjacentHTML('beforeend',
+    '<a href="/new?sessionid=tok-new">New</a>');
+  const second = await f.page.snapshot(f.identity(), true, { include:['href'], frames:'top' });
+  assert.equal(second.nodes.find(node => node.name === 'Top').href, 'https://fixture.test/top?xsec_token=redacted');
+  assert.equal(second.nodes.find(node => node.name === 'New').href, 'https://fixture.test/new?sessionid=redacted');
+  assert.doesNotMatch(JSON.stringify(second), /tok-changed|tok-new/);
+});
+
+test('the shared URL sanitizer is site-agnostic and redacts token-like parameter names', () => {
+  for (const name of ['xsec_token', 'access_token', 'accessToken', 'XSRF-TOKEN', 'sessionid',
+    'session_id', 'api_key', 'apiKey', 'sig', 'signature', 'client_secret', 'password', 'otp', 'jwt'])
+    assert.equal(sensitiveQueryParam(name), true, `expected ${name} to be sensitive`);
+  for (const name of ['q', 'page', 'noteId', 'xsec_source', 'timestamp', 'user_id', 'lang'])
+    assert.equal(sensitiveQueryParam(name), false, `expected ${name} to be preserved`);
+  assert.equal(sanitizeUrl('https://a.test/p?token=t&q=1'), 'https://a.test/p?token=redacted&q=1');
+  assert.equal(sanitizeUrl('https://a.test/p?q=1'), 'https://a.test/p?q=1');
+  assert.equal(sanitizeUrl('javascript:alert(1)'), null);
+  assert.equal(sanitizeUrl('data:text/html,x'), null);
+  assert.equal(sanitizeUrl('not a url'), null);
 });
 
 test('snapshot href/src stay within the 64 KiB budget and report linksTruncated', async context => {

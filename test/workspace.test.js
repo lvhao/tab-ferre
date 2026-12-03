@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createWorkspace } from '../src/workspace.js';
+import { createWorkspace, internalRaw, rawHrefsOf } from '../src/workspace.js';
 import { lifecyclePolicy } from '../src/lifecycle.js';
 
 function memoryArchive() {
@@ -21,7 +21,7 @@ function fakeBridge() {
   return {
     ws: {},
     calls,
-    snapshot(nodes) { snapshots.push({ nodes }); },
+    snapshot(nodes, extra = {}) { snapshots.push({ nodes, ...extra }); },
     async call(session, action, args = {}) {
       calls.push({ session, action, args });
       if (action === 'open') return { mode: 'agent', windowId: 1, keepLive: Boolean(args.keepLive) };
@@ -32,6 +32,13 @@ function fakeBridge() {
       if (action === 'click' && args.new_tab)
         return { newTabUrl: 'https://fixture.test/child', referrer: 'https://fixture.test/' };
       if (action === 'snapshot') return snapshots.length ? snapshots.shift() : { nodes: [] };
+      if (action === 'extract') return {
+        ok:true, count:1, truncated:false, elapsedMs:1,
+        rows:[{ index:0, href:'https://fixture.test/n/1?xsec_token=redacted', missing:[], valid:true,
+          ...(Array.isArray(args.raw) && args.raw.includes('href') && {
+            rawHrefs:{ href:'https://fixture.test/n/1?xsec_token=tok-secret' }
+          }) }]
+      };
       return { ok: true };
     }
   };
@@ -172,6 +179,26 @@ test('snapshot deltas report added, removed and changed nodes', async () => {
   assert.ok(Array.isArray(stale.nodes));
 });
 
+test('extract keeps raw hrefs off the public result and only offers them to an internal caller', async () => {
+  const { workspace, bridge, now } = fixture();
+  const opened = await workspace.open(owner, { url: 'https://fixture.test/one', name: '轮次', new_round: true }, now());
+  const fields = { href:{ selector:'a', kind:'attr', attribute:'href' } };
+  const publicResult = await workspace.perform({ owner }, opened.id, 'extract', { root:'section', fields });
+  assert.equal('raw' in bridge.calls.at(-1).args, false, 'a public extract never asks the extension for raw URLs');
+  assert.equal(publicResult.rows[0].href, 'https://fixture.test/n/1?xsec_token=redacted');
+  assert.doesNotMatch(JSON.stringify(publicResult), /tok-secret|rawHrefs/);
+  const internal = await workspace.perform({ owner }, opened.id, 'extract', {
+    root:'section', fields, [internalRaw]: true
+  });
+  assert.deepEqual(bridge.calls.at(-1).args.raw, ['href'], 'an internal extract asks for raw hrefs');
+  assert.equal(internal.rows[0].href, 'https://fixture.test/n/1?xsec_token=redacted');
+  assert.equal(rawHrefsOf(internal)[0].href, 'https://fixture.test/n/1?xsec_token=tok-secret');
+  // Raw values live only behind a symbol: neither JSON nor structuredClone can serialize them.
+  assert.doesNotMatch(JSON.stringify(internal), /tok-secret|rawHrefs/);
+  assert.doesNotMatch(JSON.stringify(structuredClone(internal)), /tok-secret/);
+  assert.equal(rawHrefsOf(publicResult), undefined);
+});
+
 test('snapshot deltas keep href on added and changed nodes but not on removed ones', async () => {
   const { workspace, bridge, now } = fixture();
   const opened = await workspace.open(owner, { url: 'https://fixture.test/one', name: '轮次', new_round: true }, now());
@@ -193,6 +220,24 @@ test('snapshot deltas keep href on added and changed nodes but not on removed on
   assert.deepEqual(delta.removed.map(node => node.ref), ['b']);
   assert.equal(delta.removed.some(node => 'href' in node), false);
   assert.equal(delta.linksTruncated, undefined);
+});
+
+test('a delta carries linksTruncated when the underlying snapshot was cut off', async () => {
+  const { workspace, bridge, now } = fixture();
+  const opened = await workspace.open(owner, { url: 'https://fixture.test/one', name: '轮次', new_round: true }, now());
+  bridge.snapshot([
+    { ref: 'a', role: 'link', name: 'One', href: 'https://fixture.test/1' }
+  ]);
+  const first = await workspace.perform({ owner }, opened.id, 'snapshot', { include: ['href'] });
+  bridge.snapshot([
+    { ref: 'a', role: 'link', name: 'One', href: 'https://fixture.test/1' },
+    { ref: 'c', role: 'link', name: 'Three', href: 'https://fixture.test/3' }
+  ], { linksTruncated: true });
+  const delta = await workspace.perform({ owner }, opened.id, 'snapshot', {
+    include: ['href'], since: first.snapshotId
+  });
+  assert.equal(delta.delta, true);
+  assert.equal(delta.linksTruncated, true);
 });
 
 test('inventory reconciliation closes sessions the extension no longer holds', async () => {

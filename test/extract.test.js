@@ -164,6 +164,90 @@ test('frames all shares one 100-row cap across frames', async context => {
   assert.equal(result.truncated, true);
 });
 
+test('extract treats plain OTP and payment inputs as sensitive, not just autocomplete', async context => {
+  const f = fixture(context, `<section class="card">
+      <input id="otp-code" placeholder="6-digit code" value="123456">
+      <input name="card_number" value="4111111111111111">
+      <input aria-label="安全码" value="999">
+      <input name="cvv" value="737">
+      <input name="coupon" value="SAVE10">
+    </section>`);
+  const result = JSON.parse(JSON.stringify(await f.page.extract(f.identity(), {
+    root:'section.card',
+    fields:{
+      otp:{ selector:'#otp-code', kind:'attr', attribute:'title' },
+      card:{ selector:'input[name=card_number]', kind:'attr', attribute:'title' },
+      cvc:{ selector:'input[name=cvv]', kind:'attr', attribute:'title' }
+    }
+  })));
+  // The sensitive node never contributes a value, even for a harmless attribute.
+  assert.deepEqual(result.rows[0].missing, ['otp', 'card', 'cvc']);
+  assert.equal(result.rows[0].otp, null);
+  assert.equal(result.rows[0].card, null);
+  const text = JSON.parse(JSON.stringify(await f.page.extract(f.identity(), {
+    root:'section.card',
+    fields:{
+      otp:{ selector:'#otp-code', kind:'text' },
+      card:{ selector:'input[name=card_number]', kind:'text' },
+      coupon:{ selector:'input[name=coupon]', kind:'attr', attribute:'title' }
+    }
+  })));
+  assert.equal(text.rows[0].otp, null);
+  assert.equal(text.rows[0].card, null);
+  assert.doesNotMatch(JSON.stringify(text), /123456|4111111111111111|737|999/);
+});
+
+test('extract redacts token and auth query parameters in href and src', async context => {
+  const f = fixture(context, `<section class="card">
+      <a class="note" href="https://www.xiaohongshu.com/explore/abc?xsec_token=tok-123&xsec_source=pc_feed">A</a>
+      <img class="pic" alt="Pic" src="/pic.png?access_token=tok-456&size=large">
+    </section>
+    <section class="card">
+      <a class="note" href="/b?sessionid=sess-789&api_key=key-000&q=keep">B</a>
+      <img class="pic" alt="Pic2" src="https://cdn.test/i.png?XSRF-TOKEN=xsrf-1">
+    </section>`);
+  const result = JSON.parse(JSON.stringify(await f.page.extract(f.identity(), {
+    root:'section.card',
+    fields:{ href:{ selector:'.note', kind:'attr', attribute:'href' }, src:{ selector:'.pic', kind:'attr', attribute:'src' } }
+  })));
+  assert.equal(result.rows[0].href,
+    'https://www.xiaohongshu.com/explore/abc?xsec_token=redacted&xsec_source=pc_feed');
+  assert.equal(result.rows[0].src, 'https://fixture.test/pic.png?access_token=redacted&size=large');
+  assert.equal(result.rows[1].href, 'https://fixture.test/b?sessionid=redacted&api_key=redacted&q=keep');
+  assert.equal(result.rows[1].src, 'https://cdn.test/i.png?XSRF-TOKEN=redacted');
+  assert.doesNotMatch(JSON.stringify(result), /tok-123|tok-456|sess-789|key-000|xsrf-1/);
+});
+
+test('redaction happens before the 2048 cut so no partial token remains', async context => {
+  const tail = `https://fixture.test/${'a'.repeat(2100)}?xsec_token=tok-late`;
+  const f = fixture(context, `<section class="card"><a class="note">x</a></section>`);
+  f.win.document.querySelector('a.note').setAttribute('href', tail);
+  const result = JSON.parse(JSON.stringify(await f.page.extract(f.identity(), {
+    root:'section.card', fields:{ href:{ selector:'.note', kind:'attr', attribute:'href' } }
+  })));
+  assert.equal(result.rows[0].href.length, 2048);
+  assert.doesNotMatch(result.rows[0].href, /tok-late/);
+});
+
+test('extract internal raw hrefs are returned only when the caller asks for them', async context => {
+  const f = fixture(context,
+    '<section class="card"><a class="note" href="/n/1?xsec_token=tok-raw">x</a></section>');
+  const plain = await f.page.extract(f.identity(), {
+    root:'section.card',
+    fields:{ href:{ selector:'.note', kind:'attr', attribute:'href' } }
+  });
+  assert.equal(plain.rows[0].href, 'https://fixture.test/n/1?xsec_token=redacted');
+  assert.equal('rawHrefs' in plain.rows[0], false);
+  assert.doesNotMatch(JSON.stringify(plain), /tok-raw/);
+  const internal = await f.page.extract(f.identity(), {
+    root:'section.card', raw:['href'],
+    fields:{ href:{ selector:'.note', kind:'attr', attribute:'href' } }
+  });
+  assert.equal(internal.rows[0].href, 'https://fixture.test/n/1?xsec_token=redacted');
+  assert.equal(internal.rows[0].rawHrefs.href, 'https://fixture.test/n/1?xsec_token=tok-raw');
+  // The raw sibling is host-only; the host strips it before any client or archive sees it.
+});
+
 test('invalid selectors fail with INVALID_SELECTOR instead of running page code', async context => {
   const f = fixture(context, '<section class="card"><span class="v">1</span></section>');
   await assert.rejects(

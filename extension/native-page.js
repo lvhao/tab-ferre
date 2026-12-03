@@ -19,17 +19,39 @@ const frameRoles = new Set(['Iframe', 'iframe', 'IframePresentational']);
 // and the snapshot is flagged instead of growing the response without a bound.
 const snapshotLinkBudget = 64 * 1024;
 
-// Absolute HTTP(S) URLs only: credentials are stripped by the page read and rejected here,
-// javascript:/data:/file: links are discarded, and the value stays within the protocol limit.
-function sanitizeUrl(value) {
+// Query parameters that carry credentials or signed access. Matching is by name segment, not
+// by site, so any *_token, accessToken, sig, api_key or session id is covered without a
+// site-specific constant.
+const sensitiveParamSegments = new Set([
+  'token', 'tokens', 'auth', 'authorization', 'authtoken', 'session', 'sessionid', 'sessiontoken',
+  'sig', 'signature', 'sign', 'key', 'apikey', 'secret', 'clientsecret', 'password', 'passwd', 'pwd',
+  'credential', 'credentials', 'otp', 'jwt', 'bearer', 'sso', 'ticket'
+]);
+const sensitiveParamSuffixes = [
+  'token', 'secret', 'password', 'passwd', 'sessionid', 'signature', 'credential', 'apikey'
+];
+export function sensitiveQueryParam(name) {
+  const camel = String(name).replace(/([a-z0-9])([A-Z])/g, '$1 $2').toLowerCase();
+  const segments = camel.split(/[^a-z0-9]+/).filter(Boolean);
+  if (segments.some(segment => sensitiveParamSegments.has(segment))) return true;
+  const joined = segments.join('');
+  return sensitiveParamSuffixes.some(suffix => joined.endsWith(suffix));
+}
+
+// The one public URL sanitizer: extract and snapshot both use it. It keeps absolute HTTP(S)
+// URLs, strips credentials, redacts token/auth query parameters and only then truncates to
+// 2048 characters, so a cut can never leave half a token behind. javascript:/data: values
+// and unparsable input become null.
+export function sanitizeUrl(value) {
   if (typeof value !== 'string' || !value.trim()) return null;
-  try {
-    const url = new URL(value);
-    if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) return null;
-    return url.href.slice(0, 2048);
-  } catch {
-    return null;
-  }
+  let url;
+  try { url = new URL(value); } catch { return null; }
+  if (!['http:', 'https:'].includes(url.protocol)) return null;
+  url.username = '';
+  url.password = '';
+  for (const name of new Set(url.searchParams.keys()))
+    if (sensitiveQueryParam(name)) url.searchParams.set(name, 'redacted');
+  return url.href.slice(0, 2048);
 }
 function normalizeSnapshotArgs(publish, options) {
   if (publish && typeof publish === 'object')
@@ -648,6 +670,8 @@ function selectorInfo(selector, kind, attribute, styles, maxLength) {
 
 // Serialized into the page, so it must stay self-contained. Caller selectors only reach the
 // DOM through querySelector/querySelectorAll; this fixed function is the only code that runs.
+// URLs are resolved but not sanitized here: the extension-side sanitizer redacts token query
+// parameters and truncates, so one implementation governs every public href/src.
 function pageExtract(request) {
   const collapse = value => String(value ?? '').replace(/\s+/g, ' ').trim();
   const boundedNumber = (value, fallback, minimum, maximum) => {
@@ -661,9 +685,15 @@ function pageExtract(request) {
     if (!node || node.nodeType !== 1 || !node.matches('input,textarea')) return false;
     const type = node.matches('input') ? String(node.getAttribute('type') || '').toLowerCase() : '';
     const autocomplete = String(node.getAttribute('autocomplete') || '').toLowerCase().split(/\s+/);
-    return type === 'password' || type === 'file' || autocomplete.some(value =>
+    if (type === 'password' || type === 'file' || autocomplete.some(value =>
       value === 'one-time-code' || value === 'current-password' || value === 'new-password' ||
-      value.startsWith('cc-'));
+      value.startsWith('cc-'))) return true;
+    // One-time codes and payment fields are often plain inputs with no autocomplete. Name,
+    // id, placeholder and labels carry the intent; match those hints for any editable node.
+    const hints = ['name', 'id', 'autocomplete', 'placeholder', 'aria-label', 'data-testid']
+      .map(attribute => String(node.getAttribute(attribute) || '')).join(' ').toLowerCase();
+    return /(?:^|[^a-z])(?:otp|one[-_ ]?time|cvv|cvc|card[-_ ]?number|security[-_ ]?code|verification[-_ ]?code|auth[-_ ]?code)(?:[^a-z]|$)/.test(hints) ||
+      /验证码|短信验证|支付密码|卡号|安全码/.test
   };
   const absoluteUrl = raw => {
     try {
@@ -671,11 +701,14 @@ function pageExtract(request) {
       if (!['http:', 'https:'].includes(url.protocol)) return null;
       url.username = '';
       url.password = '';
-      return url.href.slice(0, 2048);
+      return url.href.slice(0, 4096);
     } catch {
       return null;
     }
   };
+  // A field marked raw keeps the URL as written for internal callers (workflow detail opens);
+  // only fields the caller explicitly asks for are raw, and the public result stays redacted.
+  const raw = new Set(Array.isArray(request.raw) ? request.raw.map(String) : []);
   const root = String(request.root || '');
   if (!selectable(root)) return { invalidSelector: root };
   const fields = {};
@@ -703,10 +736,10 @@ function pageExtract(request) {
         if (field.kind === 'attr') {
           const attribute = String(field.attribute || '').toLowerCase();
           if (['href', 'src', 'alt', 'title', 'aria-label'].includes(attribute)) {
-            const raw = node.getAttribute(attribute);
-            if (raw !== null && raw !== '') {
+            const attributeValue = node.getAttribute(attribute);
+            if (attributeValue !== null && attributeValue !== '') {
               value = attribute === 'href' || attribute === 'src'
-                ? absoluteUrl(raw) : collapse(raw).slice(0, maxChars) || null;
+                ? absoluteUrl(attributeValue) : collapse(attributeValue).slice(0, maxChars) || null;
             }
           }
         } else {
@@ -716,6 +749,18 @@ function pageExtract(request) {
       }
       row[name] = value;
       if (value === null) missing.push(name);
+    }
+    if (raw.size) {
+      // Internal-only sibling values; NativePage strips them before the public result leaves
+      // the extension, so they never reach MCP, CLI, digest, artifacts or logs.
+      const internal = {};
+      for (const name of raw) {
+        if (!names.includes(name) || fields[name].kind !== 'attr' ||
+            !['href', 'src'].includes(String(fields[name].attribute).toLowerCase()) ||
+            typeof row[name] !== 'string') continue;
+        internal[name] = row[name];
+      }
+      if (Object.keys(internal).length) row.rawHrefs = internal;
     }
     row.missing = missing;
     row.valid = required.every(name => row[name] !== null);
@@ -1348,6 +1393,30 @@ export class NativePage {
       rows.push(...extracted);
     }
     await this.#verify(identity);
+    return this.#publicExtract(rows, truncated, started, request.fields);
+  }
+  // Every public href/src field leaves the extension redacted. When the host asked for raw
+  // fields, the unredacted values ride along under rawHrefs; the host strips them before the
+  // result reaches any client, digest, artifact or log, so a workflow can open a detail page
+  // without the token ever being serialized as a public value.
+  #publicExtract(rows, truncated, started, fields = {}) {
+    const urlFields = Object.entries(fields)
+      .filter(([, field]) => field && field.kind === 'attr' &&
+        ['href', 'src'].includes(String(field.attribute).toLowerCase()))
+      .map(([name]) => name);
+    for (const row of rows) {
+      for (const name of urlFields) {
+        if (typeof row[name] === 'string') row[name] = sanitizeUrl(row[name]);
+      }
+      const internal = row.rawHrefs;
+      if (!internal || typeof internal !== 'object') continue;
+      // A raw value that the public sanitizer would drop (javascript:, data:, credentials-only)
+      // is not offered internally either, so internal callers cannot bypass the protocol rule.
+      for (const [name, value] of Object.entries(internal)) {
+        if (typeof value !== 'string' || !/^https?:/i.test(value) || sanitizeUrl(value) === null)
+          internal[name] = null;
+      }
+    }
     return { ok: true, count: rows.length, truncated, rows, elapsedMs: Date.now() - started };
   }
   async status(identity) {

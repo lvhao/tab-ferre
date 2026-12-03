@@ -14,6 +14,24 @@ const roundText = value => {
 const roundKey = (owner, roundId) =>
   createHash('sha256').update(owner).update('\0').update(roundId).digest('base64url').slice(0, 22);
 const compactNode = ({ ref, role, name, depth, frame }) => ({ ref, role, name, depth, frame });
+// Raw detail URLs for internal callers such as a workflow's openReadClose. The extension only
+// returns them when a trusted action asks with the internal flag; the host strips them before
+// any client, archive or log sees the result.
+const rawHrefs = Symbol.for('tab-ferre.rawHrefs');
+export const internalRaw = Symbol.for('tab-ferre.internalRaw');
+// A workflow reads detail URLs only through this accessor. Nothing serializes the raw values:
+// JSON.stringify and structuredClone drop symbol-keyed properties, so a digest, artifact or log
+// written from the public result can never contain a token.
+export function rawHrefsOf(result) {
+  return result && typeof result === 'object' ? result[rawHrefs] : undefined;
+}
+function takeRawHrefs(result) {
+  if (!result || typeof result !== 'object') return undefined;
+  const rows = Array.isArray(result.rows) ? result.rows : [];
+  const raws = rows.map(row => row?.rawHrefs).filter(item => item && typeof item === 'object');
+  for (const row of rows) if (row && typeof row === 'object') delete row.rawHrefs;
+  return raws.length ? raws : undefined;
+}
 // Refs identify the same element across snapshots while its role and semantic name hold. A
 // second snapshot can therefore report only what actually changed instead of repeating 600
 // nodes into the agent's context.
@@ -303,7 +321,20 @@ export function createWorkspace({ archive, bridge, policy, now = () => Date.now(
       session.lastUsed = now();
       if (!Object.hasOwn(inputs, action))
         throw fail('Action not allowed', 403, codes.FORBIDDEN);
-      validateAction(action, args);
+      // The raw-URL flag is internal only: it is set by this process for a workflow call, never
+      // read from a client-supplied argument, so an external caller cannot request raw tokens.
+      const internal = Boolean(args && args[internalRaw]);
+      const callArgs = internal ? Object.fromEntries(Object.entries(args).filter(([key]) => key !== internalRaw)) : args;
+      // Validate the client-visible shape first; `raw` is a host-only field the extension reads
+      // and is added after validation so it can never be requested through a public schema.
+      validateAction(action, callArgs);
+      if (internal && action === 'extract') {
+        const rawFields = Object.entries(callArgs.fields || {})
+          .filter(([, field]) => field && field.kind === 'attr' && ['href', 'src'].includes(field.attribute))
+          .map(([name]) => name);
+        if (rawFields.length) callArgs.raw = rawFields;
+      }
+      args = callArgs;
       if (action === 'navigate' && webUrl(args.url).origin !== session.origin)
         throw fail('Navigation outside the session origin', 400, codes.ORIGIN_MISMATCH);
       if (session.mode === 'closed')
@@ -351,6 +382,10 @@ export function createWorkspace({ archive, bridge, policy, now = () => Date.now(
           } else result = full;
         }
         if (action === 'keep_live') session.keepLive = Boolean(result.keepLive);
+        if (action === 'extract') {
+          const raws = takeRawHrefs(result);
+          if (raws) Object.defineProperty(result, rawHrefs, { value: raws, enumerable: false });
+        }
         if (action === 'set') session.settings = { ...(session.settings || {}), ...(result.settings || {}) };
         if (action === 'console') session.console = args.clear ? [] : (result.console || []);
         if (action === 'errors') session.errors = args.clear ? [] : (result.errors || []);
