@@ -42,7 +42,7 @@
 
 **每步超时：** normal 10s、heavy（open/snapshot/screenshot/pdf）18s、wait 14s、input 2.5s；client socket 单次 host 调用 26s（`commandMs 20s + 6s`）。`run` 本身不受 26s 限制，因为每一步是独立 host 调用；但外层 agent/MCP 客户端可能另有 tool timeout，设计时不能依赖“run 可以跑几分钟”。
 
-**结论：** `run` 能省“同一 tab 内短序列”的往返，不能省 50 个详情页的跨 tab 往返。
+**结论：** `run` 能省“同一 tab 内短序列”的**模型-工具往返**，把 9 分钟压到单 tab 顺序的 90–110s 量级；但每个 step 仍是一次 host 调用，150 次浏览器动作没有变少，也不能跨 tab 并行。它不是 G。
 
 ### 1.3 `for_each`
 
@@ -58,6 +58,8 @@
 | 子 tab | 不能切到 `click new_tab` 创建的子 tab | `src/batch.js:128` |
 
 **结论：** `for_each` 适合“同一页面列表 + 共享详情面板”（例如点一条职位、右侧详情面板异步刷新、再 `get` 固定 selector）。小红书卡片点击后是新的详情文档/子 tab，旧 ref 会失效，且没有子 session 句柄，所以 `for_each` 不能完成“开 50 个详情并读”。
+
+> 一个更小的 stopgap 是把 `get` 也加入 `selectorActions`，让 `for_each` 能读当前 item 的 href/text；但它只能读被匹配的那个节点（通常是标题链接），读不到同卡的作者/点赞/评论等兄弟字段，仍需要 `extract` 做卡片级结构化。这个 stopgap 可做，但不足以替代 `extract`。
 
 ### 1.4 Tab / round 配额
 
@@ -85,6 +87,7 @@
 - 内部 `openTab` 支持 `referrer/keepLive`（`src/workspace.js:190-206`），但只被 `click new_tab` 使用；普通 `open` 不能带同源 referrer。
 - `click new_tab` 会计算当前页 URL 作为 referrer，返回 `newTab` summary；这是一次真实导航，但无法在同一个 `run` 里继续操作子 tab。
 - `close` 一次一个 session；`round_end` 关闭整个 round，不能“只关这一批 9 个”。
+- 单 tab `navigate` 可以顺序打开详情，但会离开 feed；back 后 refs/DOM 是否可复用取决于 SPA/bfcache，不能作为稳定流水线；即使稳定，也是 90–110s 的顺序路径。
 
 ### 1.7 风控与节流
 
@@ -122,6 +125,8 @@
 
 **结论：** agent 日常走 MCP 更省往返；CLI 用于基准和自动化。两者目前都无法把 50 详情链路降到个位数，因为底层缺多 session 原语。新增能力应同时暴露给 MCP 和 CLI。
 
+另一个容易误判的点：`run` 把 N 个 step 收进一次 tool call，省的是模型生成/结果回填；host 仍然按 step 逐次调用 extension。即使假设 `run` 能在同一 tab 顺序完成 50 次 click→read→back（小红书 SPA 下 refs 未必稳定），150 次 host 往返还在，墙钟下限也是 90–110s；跨 tab 则根本不支持。只有 `read_many`/`open_many`/`workflow` 把 host 侧也批量化，才会同时减少模型往返和 host 往返，进入 ≤54s 区间。
+
 ## 2. 设计原则
 
 1. **增量、向后兼容。** 不改现有 44 个 tool 的语义；`run`/`for_each` 原样保留。新能力用新 tool/新 action。
@@ -145,6 +150,7 @@
 | P0 | pacing / stop-all / cooldown | 速率上限、并发硬上限、挑战全局熔断、24h 冷却 | host + MCP/CLI | 是 |
 | P1 | `snapshot` href/src | link/img 节点直接带 sanitized href/src | extension + host + MCP/CLI | 是 |
 | P1 | observability | workflow 分阶段耗时/计数/并发/峰值 tab | host + MCP/CLI | 是 |
+| P1 | `workflow_status` | 宿主 tool timeout <60s 时，用 runId 异步取 digest | host + MCP/CLI | 可选 |
 | P2 | `click_many` | 批量点击，**只允许顺序人化**，不允许并行 | host + MCP/CLI | 可选 |
 | 不做 | 任意 JS / 内部 API / 网络捕获 / 站点专用选择器 | — | — | 否 |
 
@@ -181,6 +187,7 @@
 - `limit` 1–100；`fields` 1–10；`root/selector` 最长 2048；默认 `frames:"top"`。
 - 返回 `{ok, count, truncated, rows, elapsedMs}`；每行 `{index, ...fields, missing, valid}`。
 - **不做任意 JS**：extension 内是固定函数，selector 只传给 `querySelector/querySelectorAll`；非法 selector 返回 `INVALID_SELECTOR`，不执行页面脚本。
+- **敏感字段不提取**：`password/OTP/payment/file` 输入一律返回 null；`attr` 只允许 `href/src/alt/title/aria-label`，不允许 `value/on*/style`，避免把密码、token、内联事件带出来。
 
 **为什么是 P0：** 小红书 50 条卡片需要 title/author/likes/comments/href 五类字段；现状要 200+ 次 `get`。`extract` 一次页面内循环完成，且不产生新请求。
 
@@ -204,6 +211,7 @@
 
 - `sessions` 1–10；`concurrency` 1–10，默认 `min(9, sessions.length)`；`maxChars` 1–100000，默认 2000；`includeText` 默认 true。
 - 单次总输出 ≤100k chars；超过时按输入顺序截断并置 `truncated:true`，避免一次 batch 把模型上下文打爆。
+- 返回的 `url` 默认 redact query 中的 token/认证参数；需要原始 URL 时由调用方从自己的输入里保留，不靠 read 结果回传。
 - 每项独立 `read`；一个失败不影响其他项（`failFast=false` 默认）。返回按输入顺序排列：
 
 ```json
@@ -256,7 +264,7 @@
 - **高风险站点（含小红书）默认要求 referrer**：没有 referrer 时 `open_many` 返回 `INVALID_REQUEST`；只有显式 `allowDirect:true` 才允许直开，并记录为风险操作。理由：批量直开深链比“从 feed 点开”更像脚本。
 - **quota 原子检查：** 先检查目标 round 的 active tabs + urls.length ≤ `maxTabsPerRound`，且全局 active + urls.length ≤ `globalTabs`；不足时在打开前返回 `QUOTA_EXCEEDED`，不先开一半。
 - **部分失败：** 打开失败时默认 `cleanup:"close_opened"`，关闭本批已开的 tab，返回已开/失败列表；workflow 内部固定使用这个策略。
-- 返回 `{ok, sessions:[{index,id,url,ok,error?}], opened, failed, elapsedMs}`。
+- 返回 `{ok, sessions:[{index,id,url,ok,error?}], opened, failed, elapsedMs}`；`url` 默认 redact token/认证参数。
 
 **运行时：** host + MCP/CLI；extension 已有 `open` 的 `referrer/keepLive` 支持（`src/workspace.js:204-206`），不需要新 extension action。
 
@@ -265,6 +273,8 @@
 **目标：** 一次调用完成“打开 feed → 滚动 → 提取 → 分批开详情 → 并行读 → 关闭 → 返回 digest”，模型只做 1 次工具调用 + 1 次总结。
 
 **参数骨架：**
+
+> 下面是伪代码：`fields` 展开为 §3.1 的字段表，`...` 表示省略；不是可直接执行的 JSON 示例。
 
 ```json
 {
@@ -327,8 +337,9 @@
   ],
   "counts": { "cards": 50, "details": 50, "read": 50, "closed": 50, "failed": 0 },
   "peakTabs": 10,
-  "navigations": 50,
-  "navigationsPerMinute": 78,
+  "navigations": 51,
+  "detailNavigations": 50,
+  "navigationsPerMinute": 80,
   "challenge": false,
   "cooldownUntil": null,
   "partial": false,
@@ -356,13 +367,13 @@
 | `balanced` | 6 | 7 | 45 | 1.5–2.5s | 80–110s | 中 | 否 |
 | `fast` | 9 | 10 | 90 | 0.8–1.5s | 35–55s | 中–高 | 否，需显式 `allowFast:true` |
 
-> 50 详情的时间按“仅详情导航”估算，不含 feed/模型；G 的 36–57s 使用 `fast`（实际约 65–78 导航/分钟），仍低于 90 上限。`safe` 不追求 54s。
+> 50 详情的时间按“仅详情导航”估算，不含 feed/模型；G 的 36–57s 使用 `fast`：按脚本 38s 约 80 导航/分钟，仍在 90 上限内；脚本更快的乐观端会被 token bucket 限到 90/min。`safe` 不追求 54s。
 
 **硬规则（不可绕过）：**
 
 - 单 workflow / 单 batch 的 active tab ≤ **10**；profile 可以更低，不能更高。
 - `navigationsPerMinute` ≤ **120** 硬上限；profile 选 90 或更低；超过直接 `INVALID_REQUEST`。
-- 速率按滚动 60s 窗口计算；`open_many` 在每次 open 前检查，必要时等待，不是“跑完再算平均”。
+- 速率按 token bucket：burst 容量 = profile 的详情 tab 数（safe 3 / balanced 6 / fast 9），持续补充速率 = 导航/分钟；`navigationsPerMinute` 用 60s 滑动窗口统计。`open_many` 在每次 open 前检查，必要时等待，不是“跑完再算平均”。
 - 高风险站点 **禁止 `humanize:false`**；批量 click 只允许顺序执行（`concurrency:1`）。
 - `challengePolicy` 固定 `stop-all`；不提供“继续跑其他 tab”的选项。
 - 挑战后写 `~/.tab-ferre/safety.json`：`cooldownUntil = now + 24h`；所有 `open_many`/`workflow`/高风险 `open` 在冷却期内返回 `COOLDOWN`。
@@ -393,6 +404,7 @@
 - 每个 phase：`type/name/startedAt/durationMs/count/concurrency/peakTabs/navigations/errors`。
 - 总体：`elapsedMs/budgetMs/peakTabs/navigations/navigationsPerMinute/challenge/cooldownUntil/partial/artifact`。
 - 批量工具（read_many/close_many/open_many）也返回 `elapsedMs/concurrency/每个 item 的 elapsedMs`。
+- `navigations` 计所有 `open/click new_tab/navigate/reload`（含 feed 打开）；`detailNavigations` 只计详情页导航。
 
 **落盘：** `~/.tab-ferre/runs/<runId>.json`，默认 7 天；`runId` 只含随机 UUID，不含站点/账号。`tab-ferre runs list/show` 可选，不阻塞 v1。
 
@@ -428,7 +440,7 @@
 
 - 浏览器/脚本：29–47s（沿用 2026-12-02 的分段预算）。
 - 模型：1 次 workflow 调用 + 1 次总结，7–10s。
-- 端到端：36–57s，base 46s；`fast` profile 才能覆盖这个区间。
+- 端到端观察区间：36–57s，base 46s；`fast` profile 才能覆盖。验收要求脚本 ≤42s、模型 7–10s，端到端 ≤54s；29–47s 的悲观端用于观察，不要求跑满。
 - 模型-工具往返：**2 次**（workflow + 总结），不是 150+。
 - 前提：宿主允许单次 MCP tool call ≥60s；否则用 `async + workflow_status`，往返 3–4 次，仍是个位数。
 
@@ -456,10 +468,20 @@
 **预估：**
 
 - 浏览器/脚本：15–26s（卡片 9–14s + 5 篇详情约 6–12s）。
-- 模型：卡片 workflow + 选择 + 详情 workflow + 总结 = **3 次往返**，7–12s。
+- 模型：卡片 workflow + 选择 + 详情 workflow + 总结 = **3 次往返**，7–10s。
 - 端到端：22–36s；5 次详情导航；峰值 2 tab；风险低于 G。
 
 ### 4.4 往返对比
+
+| 原语 | G 全文 | R1 卡片级 | R2 精选 5 条 |
+| --- | --- | --- | --- |
+| `extract` | 必需 | 必需 | 必需 |
+| `open_many` | 必需 | — | 必需 |
+| `read_many` | 必需 | — | 必需 |
+| `close_many` | 必需 | — | 必需 |
+| `workflow` | 必需 | 必需 | 必需 |
+| pacing / stop-all | `fast` | `safe` | `safe` |
+| 模型-工具往返 | 2 | 2 | 3 |
 
 | 方案 | 需要的原语 | 模型-工具往返 | 浏览器/脚本 | 端到端 | 峰值 tab |
 | --- | --- | ---: | ---: | ---: | ---: |
@@ -478,7 +500,7 @@
 **Fixture（每个 PR）：**
 
 - 本地 50 卡：30 首屏 + 4 + 21 虚拟列表；详情页 300–500ms 后出正文/评论。
-- G：50/50 详情；`elapsedMs` p50 ≤42s、max ≤54s（模型另计 7–10s）；`peakTabs` ≤10；`navigations`=50；无挑战。
+- G：50/50 详情；脚本 `elapsedMs` p50 ≤38s、max ≤42s；加模型 7–10s 后 e2e ≤54s；`peakTabs` ≤10；详情导航 50（加 feed 打开共 51）；无挑战。
 - R1：50/50 卡；0 详情导航；脚本 p50 ≤14s；e2e ≤24s。
 - R2：50 卡 + 5 详情；e2e ≤36s；峰值 ≤2 tab。
 - 失败 fixture：第 3 个详情返回 CHALLENGE → stop-all、关闭其余 agent tab、返回 partial、写 cooldown；不重试。
@@ -508,8 +530,8 @@
 | --- | --- | --- | --- |
 | extension | `extension/native-page.js`、`managed-tabs.js`、`command.js` | `extract` action、snapshot href/src、挑战错误透传 | 是 |
 | host | `src/workspace.js`、`src/rpc.js`、新增 `src/workflow.js`、`src/safety.js` | open_many/read_many/close_many、workflow、pacing/cooldown、digest | 是 |
-| MCP | `src/mcp.js` | 新 tool：`extract/read_many/close_many/open_many/workflow/safety` | 是 |
-| CLI | `bin/tab-ferre.js` | 新命令：`extract/read-many/close-many/open-many/workflow/safety` | 是 |
+| MCP | `src/mcp.js` | 新 tool：`extract/read_many/close_many/open_many/workflow/workflow_status/safety`；`core` profile 加入前五个 | 是 |
+| CLI | `bin/tab-ferre.js` | 新命令：`extract/read-many/close-many/open-many/workflow/workflow-status/safety` | 是 |
 | 文档/技能 | `docs/reference.md`、`skill/GUIDE.md`、`skills/tab-ferre.yaml` | 新原语用法、何时用 run/for_each/workflow | 是 |
 | 测试 | `test/*` | 单测 + fixture + 协议 + stop-all/cooldown | 是 |
 | 运行时版本 | `package.json`、`extension/manifest.json` | 0.3.0 / protocol 2 | 是 |
