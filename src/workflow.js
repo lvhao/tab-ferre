@@ -280,7 +280,7 @@ const summaryOf = result => {
 
 const redactText = value => String(value ?? '')
   .replace(/https?:\/\/[^\s"'<>]+/gi, match => redactUrl(match))
-  .replace(/([?&#](?:xsec_token|access_token|token|auth|authorization|sessionid|api_key|key|sig|signature)=)[^&\s"'<>]+/gi, '$1redacted');
+  .replace(/\b(xsec_token|access_token|token|auth|authorization|sessionid|api_key|key|sig|signature|secret)\s*=\s*[^&\s"'<>]+/gi, '$1=redacted');
 const redactDeep = (value, depth = 0) => {
   if (depth > 8) return null;
   if (typeof value === 'string') return redactText(value);
@@ -302,7 +302,7 @@ const countFor = result => {
   if (!result || typeof result !== 'object') return 0;
   if (Array.isArray(result.rows)) return result.count ?? result.rows.length;
   if (Array.isArray(result.sessions)) return result.count ?? result.sessions.length;
-  if (Array.isArray(result.results)) return result.count ?? result.results.length;
+  if (Array.isArray(result.results)) return result.results.filter(item => item.ok).length;
   if (typeof result.closed === 'number') return result.closed;
   if (typeof result.count === 'number') return result.count;
   if (typeof result.waitedMs === 'number') return 1;
@@ -399,8 +399,14 @@ export function createWorkflow({
     active.set(runId, entry);
     pending++;
     const controller = new AbortController();
+    let externalCancel = false;
+    const cancelRun = () => {
+      externalCancel = true;
+      controller.abort();
+    };
     entry.controller = controller;
-    const onAbort = () => controller.abort();
+    entry.cancel = cancelRun;
+    const onAbort = () => cancelRun();
     signal?.addEventListener?.('abort', onAbort, { once: true });
     const digest = {
       ok: false, runId, elapsedMs: 0, budgetMs: definition.budgetMs,
@@ -415,8 +421,9 @@ export function createWorkflow({
     const stepResults = new Map();
     let fatal = null, halted = null;
     const rememberReason = reason => {
-      if (reason && !digest.reasons.includes(reason)) digest.reasons.push(reason);
-      halted = halted || reason;
+      if (!reason || halted) return;
+      halted = reason;
+      if (!digest.reasons.includes(reason)) digest.reasons.push(reason);
     };
     const abort = reason => {
       if (!halted) {
@@ -444,8 +451,14 @@ export function createWorkflow({
     };
     let stepStartedAt = 0;
     const check = (stepTimeout) => {
-      if (halted || controller.signal.aborted) {
-        const reason = halted || (controller.signal.aborted ? 'CANCELLED' : 'STOPPED');
+      if (halted) {
+        const error = fail(`Workflow stopped: ${halted}`, 409, codes.STOPPED);
+        error.workflowReason = halted;
+        throw error;
+      }
+      if (controller.signal.aborted) {
+        const reason = externalCancel ? 'CANCELLED' : 'STOPPED';
+        rememberReason(reason);
         const error = fail(`Workflow stopped: ${reason}`, 409, codes.STOPPED);
         error.workflowReason = reason;
         throw error;
@@ -464,13 +477,14 @@ export function createWorkflow({
         throw error;
       }
     };
-    const guard = async ({ action, count }) => {
+    const guard = async () => {
       check();
+      // open_many charges one navigation per real open through its own guardNavigation; this
+      // seam is a gate only (count 0), so a workflow open is charged exactly once.
       await safety.guardNavigation(ownerId, {
         origin: definition.origin || definition.steps[0]?.url || 'https://fixture.test',
         profile: definition.profile, allowFast: definition.allowFast,
-        count, cooldownAll: true, waitMs: Math.max(0, budgetMs - (now() - startedAt)),
-        signal: controller.signal
+        count: 0, cooldownAll: true, signal: controller.signal
       });
       check();
     };
@@ -508,14 +522,14 @@ export function createWorkflow({
             // open_many already enforces the profile's total-tab budget; single `open` steps
             // go through the same pre-flight so consecutive opens cannot exceed safe's four.
             const activeTabs = workspace.list({ owner: ownerId })
-              .filter(item => !item.closedReason).length;
+              .filter(item => item.mode !== 'closed').length;
             safety.guardBatch({
               owner: ownerId, origin: url.origin, profile: definition.profile,
               allowFast: definition.allowFast, tabs: activeTabs + 1
             });
             const opened = await workspace.open(ownerId, {
               url: url.href, ...(step.name ? { name: step.name } : {}), new_round: true
-            }, startedAt);
+            }, startedAt, { signal: controller.signal });
             if (!opened?.id) throw fail('Open did not return a session id', 409, codes.UNKNOWN_SESSION);
             digest.navigations++;
             digest.counts.opened++;
@@ -527,7 +541,7 @@ export function createWorkflow({
             const session = resolve(step.session);
             result = await workspace.perform({ owner: ownerId }, session, 'scroll', {
               dy: step.dy ?? 0, dx: step.dx ?? 0
-            });
+            }, { signal: controller.signal });
             if (step.waitMs) await pause(step.waitMs, timeoutMs);
           } else if (step.type === 'extract') {
             const session = resolve(step.session);
@@ -539,13 +553,13 @@ export function createWorkflow({
                 root: step.root, fields: step.fields, limit,
                 ...(step.frames ? { frames: step.frames } : {}),
                 ...(step.required ? { required: step.required } : {})
-              }, { internalRaw: true });
+              }, { internalRaw: true, signal: controller.signal });
               rows.push(...(extracted.rows || []));
               const raw = rawHrefsOf(extracted);
               if (raw) raws.push(...raw);
               if (rows.length >= limit || !(extracted.rows || []).length) break;
               check();
-              await workspace.perform({ owner: ownerId }, session, 'scroll', { dy: 1200 });
+              await workspace.perform({ owner: ownerId }, session, 'scroll', { dy: 1200 }, { signal: controller.signal });
               await pause(400, timeoutMs);
             }
             // Keep each row's host-only raw hrefs aligned through truncation and dedupe, then
@@ -600,7 +614,7 @@ export function createWorkflow({
                 ...(step.ramp ? { ramp: step.ramp } : {}),
                 batchPauseMs: step.batchPauseMs ?? 0,
                 cleanup: 'close_opened'
-              }, now(), { guard });
+              }, now(), { guard, signal: controller.signal });
               digest.navigations += opened.opened || 0;
               digest.counts.opened += opened.opened || 0;
               digest.counts.failed += opened.failed || 0;
@@ -612,7 +626,7 @@ export function createWorkflow({
                   sessions: okSessions.map(item => item.id),
                   ...(step.concurrency ? { concurrency: step.concurrency } : {}),
                   ...(step.read || {})
-                }, { guard });
+                }, { guard, signal: controller.signal });
                 digest.counts.read += read.results.filter(item => item.ok).length;
                 digest.counts.failed += read.errors || 0;
                 for (const item of read.results) {
@@ -639,8 +653,8 @@ export function createWorkflow({
                   digest.challenge = true;
                   rememberReason('CHALLENGE');
                   digest.cooldownUntil = safety.status(ownerId).cooldownUntil;
-                } else if (controller.signal.aborted) {
-                  // An abort during the last read still makes the run partial.
+                } else if (externalCancel) {
+                  // An external cancel during the last read still makes the run partial.
                   rememberReason('CANCELLED');
                   digest.errors.push({ step: index + 1, type: step.type, ...errorOf(abortError()) });
                 }
@@ -669,7 +683,7 @@ export function createWorkflow({
               sessions: ids,
               ...(step.concurrency ? { concurrency: step.concurrency } : {}),
               ...(step.read || {})
-            }, { guard });
+            }, { guard, signal: controller.signal });
             digest.counts.read += read.results.filter(item => item.ok).length;
             digest.counts.failed += read.errors || 0;
             if (read.challenge) {
@@ -677,10 +691,10 @@ export function createWorkflow({
               rememberReason('CHALLENGE');
               digest.cooldownUntil = safety.status(ownerId).cooldownUntil;
             }
-            if (read.stopped || read.code || controller.signal.aborted) {
+            if (read.stopped || read.code || externalCancel) {
               // read_many's per-item guard sees the cancel/stop; propagate it into the digest
               // and close the tabs this batch was reading so a cancel cannot leak them.
-              rememberReason(controller.signal.aborted ? 'CANCELLED' : (read.code || 'STOPPED'));
+              rememberReason(externalCancel ? 'CANCELLED' : (read.code || 'STOPPED'));
               digest.errors.push({ step: index + 1, type: 'read_batch', ...errorOf({ message: read.error || read.code || 'read stopped', code: read.code }) });
               const closed = await workspace.closeMany({ owner: ownerId }, { sessions: ids });
               digest.counts.closed += closed.closed || 0;
@@ -713,6 +727,11 @@ export function createWorkflow({
           }));
           steps.push({ index: index + 1, type: step.type, name: label, ok: true, durationMs: now() - stepStart.at });
           digest.counts.steps++;
+          if (externalCancel && !halted) {
+            rememberReason('CANCELLED');
+            fatal = abortError();
+            break;
+          }
         } catch (error) {
           if (error.code === codes.CHALLENGE) {
             digest.challenge = true;
@@ -724,7 +743,7 @@ export function createWorkflow({
             if (error.code === 'BUDGET_EXCEEDED') {
               digest.errors.push({ step: index + 1, type: step.type, ...errorOf(error) });
             }
-          } else if (error.code === codes.STOPPED && controller.signal.aborted) rememberReason('CANCELLED');
+          } else if (externalCancel) rememberReason('CANCELLED');
           else if (error.code === codes.STOPPED) rememberReason('STOPPED');
           else if (error.code === codes.CHALLENGE) rememberReason('CHALLENGE');
           else rememberReason(error.code || 'FAILED');
@@ -794,7 +813,7 @@ export function createWorkflow({
     if (!entry) return { ok: false, error: `Unknown workflow run: ${runId || 'missing'}`, code: codes.NOT_FOUND };
     if (entry.state === 'running') {
       if (cancel) {
-        entry.controller?.abort();
+        entry.cancel?.();
         return { ok: true, state: 'cancelling', runId };
       }
       return { ok: true, state: 'running', runId, startedAt: entry.startedAt };

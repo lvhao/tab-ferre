@@ -24,7 +24,7 @@ export function client(owner) {
   const timeoutMs = lifecyclePolicy().commandMs + 6000;
   // A synchronous workflow may legitimately run up to its 120s budget; the per-action host
   // timeout is longer only for that action. Async callers get an immediate runId instead.
-  const timeoutFor = action => action === 'workflow' ? 126_000 : timeoutMs;
+  const timeoutFor = action => action === 'workflow' ? 150_000 : timeoutMs;
   const once = (action, session, args = {}) => new Promise((resolve, reject) => {
     const socket = connect(hostSocketPath);
     let settled = false;

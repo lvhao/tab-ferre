@@ -43,7 +43,7 @@ function memoryArchive() {
 // both a redacted href and a private raw href (the same contract as the extension), `read`
 // returns a long body that the digest must reduce to a snippet, and `scroll` advances the
 // virtual page. Optional hooks inject CHALLENGE or slow navigation waits.
-function fakeBridge({ onOpen, onRead, onExtract, rowHref } = {}) {
+function fakeBridge({ onOpen, onRead, onExtract, rowHref, readText } = {}) {
   const calls = [], pages = new Map();
   return {
     ws: {}, calls, pages,
@@ -73,7 +73,7 @@ function fakeBridge({ onOpen, onRead, onExtract, rowHref } = {}) {
         if (onRead?.(id, args)) throw onRead(id, args);
         return {
           title: `Detail ${id.slice(0, 6)}`, url: url(`/detail/${id.slice(0, 6)}`, 'secret-123'),
-          text: 'A'.repeat(5000), readyState: 'complete', truncated: true
+          text: readText ?? 'A'.repeat(5000), readyState: 'complete', truncated: true
         };
       }
       if (action === 'close') return { mode: 'closed' };
@@ -84,7 +84,7 @@ function fakeBridge({ onOpen, onRead, onExtract, rowHref } = {}) {
   };
 }
 
-function fixture(context, { bridgeOptions = {}, env = {}, signal = null, onSleep } = {}) {
+function fixture(context, { bridgeOptions = {}, env = {}, signal = null, onSleep, virtualPause = false } = {}) {
   const stateDir = mkdtempSync(join(tmpdir(), 'tab-ferre-workflow-'));
   context.after(() => rmSync(stateDir, { recursive: true, force: true }));
   let current = 1_000_000;
@@ -107,6 +107,7 @@ function fixture(context, { bridgeOptions = {}, env = {}, signal = null, onSleep
     workspace, safety, stateDir, now: () => current, signal, ownerForRun: () => owner,
     sleep: async (ms, options) => {
       if (options?.signal?.aborted) throw Object.assign(new Error('aborted'), { name: 'AbortError' });
+      if (virtualPause) { current += ms; return; }
       await new Promise((resolve, reject) => {
         const timer = setTimeout(resolve, 0);
         options?.signal?.addEventListener?.('abort', () => { clearTimeout(timer); reject(new Error('aborted')); }, { once: true });
@@ -194,9 +195,12 @@ test('G fixture: one call extracts 50 links, reads and closes seven batches of n
   assert.equal(digest.counts.read, 50);
   assert.equal(digest.counts.closed, 50);
   assert.equal(digest.navigations, 51);
+  assert.equal(f.safety.status(owner).navigationsLastMinute, 51);
   assert.equal(digest.peakTabs, 10);
   assert.equal(digest.partial, false);
   assert.equal(digest.budgetMs, defaultBudgetMs);
+  assert.ok(digest.elapsedMs > 0 && digest.elapsedMs < defaultBudgetMs,
+    `G virtual elapsed ${digest.elapsedMs}ms must stay inside the default budget`);
   assert.equal(digest.phases.reduce((total, phase) => total + phase.navigations, 0), 51);
   assert.ok(digest.phases.every(phase => typeof phase.count === 'number' && Array.isArray(phase.errors)));
   assert.equal(digest.cards.length, 50);
@@ -218,7 +222,9 @@ test('a budget exhausted before a step returns partial with a reason and closes 
   });
   const digest = await run(f, { budgetMs: 1000, steps: [
     { type: 'open', url: url('/explore'), as: 'feed' },
-    { type: 'open_batch', urls: Array.from({ length: 9 }, (_, i) => url(`/note/${i}`)), batchSize: 9, referrer: url('/explore') }
+    { type: 'open_batch', urls: Array.from({ length: 9 }, (_, i) => url(`/note/${i}`)), batchSize: 9, referrer: url('/explore'), as: 'opened' },
+    { type: 'close_batch', from: '$opened', as: 'closed' },
+    { type: 'open_batch', urls: [url('/note/extra')], batchSize: 1, referrer: url('/explore') }
   ] });
   assert.equal(digest.ok, false);
   assert.equal(digest.partial, true);
@@ -240,6 +246,7 @@ test('a challenge in a batch sets stop-all, returns partial and writes a cooldow
   assert.equal(digest.partial, true);
   assert.equal(digest.challenge, true);
   assert.equal(digest.reason, 'CHALLENGE');
+  assert.deepEqual(digest.reasons, ['CHALLENGE']);
   assert.ok(digest.cooldownUntil);
   assert.equal(f.safety.status().cooldownActive, true);
   // The challenged tab is intentionally handed off to the human, not closed.
@@ -390,12 +397,15 @@ test('P0-3: cancelling during read_batch returns partial and closes the read tab
   const digest = await run(f, { steps: [
     { type: 'open', url: url('/explore'), as: 'feed' },
     { type: 'open_batch', urls: [url('/detail/1'), url('/detail/2'), url('/detail/3')], batchSize: 3, referrer: url('/explore'), as: 'opened' },
-    { type: 'read_batch', from: '$opened', concurrency: 1 }
+    { type: 'read_batch', from: '$opened', concurrency: 1 },
+    { type: 'open', url: url('/after-cancel') }
   ] });
   assert.equal(digest.ok, false);
   assert.equal(digest.partial, true);
   assert.equal(digest.reason, 'CANCELLED');
   assert.ok(digest.reasons.includes('CANCELLED'));
+  assert.equal(f.bridge.calls.filter(call => call.action === 'open' && call.args.url.includes('/after-cancel')).length, 0);
+  assert.equal(digest.phases.find(phase => phase.type === 'read_batch').count, digest.counts.read);
   assert.ok(f.archive.all().filter(item => item.mode !== 'closed').length === 0);
 });
 
@@ -457,4 +467,104 @@ test('P1-8: workflow_status cancel stops a running workflow', async context => {
   assert.equal(status.state, 'done');
   assert.equal(status.reason, 'CANCELLED');
   assert.ok(status.reasons.includes('CANCELLED'));
+});
+
+test('P0: workflow guard does not double-charge open_batch navigations', async context => {
+  const f = fixture(context);
+  const digest = await run(f, { steps: [
+    { type: 'open', url: url('/explore'), as: 'feed' },
+    { type: 'open_batch', urls: [url('/note/1'), url('/note/2'), url('/note/3')], batchSize: 3, referrer: url('/explore') }
+  ] });
+  assert.equal(digest.ok, true, JSON.stringify(digest.errors));
+  assert.equal(digest.navigations, 4);
+  assert.equal(f.safety.status(owner).navigationsLastMinute, 4);
+  assert.equal(f.bridge.calls.filter(call => call.action === 'open').length, 4);
+});
+
+test('P1-5: close_batch keeps the active-tab budget accurate for a following open', async context => {
+  const f = fixture(context, { virtualPause: true });
+  const digest = await run(f, { safety: { profile: 'safe' }, steps: [
+    { type: 'open', url: url('/explore'), as: 'feed' },
+    { type: 'open_batch', urls: [url('/note/1'), url('/note/2'), url('/note/3')], batchSize: 3, referrer: url('/explore'), as: 'opened' },
+    { type: 'close_batch', from: '$opened', as: 'closed' },
+    { type: 'pause', ms: 10000 },
+    { type: 'open', url: url('/after-close') }
+  ] });
+  assert.equal(digest.ok, true, JSON.stringify(digest.errors));
+  assert.equal(digest.phases.find(phase => phase.type === 'close_batch').count, 3);
+  assert.equal(digest.counts.closed, 5);
+  assert.equal(digest.counts.opened, 5);
+  assert.equal(f.archive.all().filter(item => item.mode !== 'closed').length, 0);
+});
+
+test('P0: cancelling during the final successful open still reports CANCELLED', async context => {
+  const controller = new AbortController();
+  const f = fixture(context, {
+    signal: controller.signal,
+    bridgeOptions: { onOpen: () => { controller.abort(); } }
+  });
+  const digest = await run(f, { steps: [{ type: 'open', url: url('/cancel-open-done') }] });
+  assert.equal(digest.ok, false);
+  assert.equal(digest.partial, true);
+  assert.equal(digest.reason, 'CANCELLED');
+  assert.ok(digest.reasons.includes('CANCELLED'));
+  assert.equal(f.archive.all().filter(item => item.mode !== 'closed').length, 0);
+});
+
+test('P0-2: bare sensitive keys are redacted in errors, read snippets and artifacts', async context => {
+  const errorToken = '{{SECRET_h4kd2m9q}}', readToken = '{{SECRET_p8vx3n5r}}';
+  const failing = fixture(context, {
+    bridgeOptions: { onOpen: args => /note\/1/.test(args.url)
+      ? Object.assign(new Error(`blocked xsec_token=${errorToken}`), { code: 'ACTION_FAILED', status: 409 })
+      : null }
+  });
+  const failed = await run(failing, { steps: [
+    { type: 'open', url: url('/explore'), as: 'feed' },
+    { type: 'open_batch', urls: [url('/note/1')], batchSize: 1, referrer: url('/explore') }
+  ] });
+  assert.equal(failed.ok, false);
+  assert.ok(!JSON.stringify(failed).includes(errorToken));
+  assert.ok(!readFileSync(failed.artifact, 'utf8').includes(errorToken));
+
+  const reading = fixture(context, {
+    bridgeOptions: { readText: `plain xsec_token=${readToken} end` }
+  });
+  const read = await run(reading, { steps: [
+    { type: 'open', url: url('/explore'), as: 'feed' },
+    { type: 'open_batch', urls: [url('/detail/1')], batchSize: 1, referrer: url('/explore'), read: {} }
+  ] });
+  assert.equal(read.ok, true, JSON.stringify(read.errors));
+  assert.ok(!JSON.stringify(read).includes(readToken));
+  assert.ok(!readFileSync(read.artifact, 'utf8').includes(readToken));
+  assert.match(read.reads[0].snippet, /xsec_token=redacted/);
+});
+
+test('P1-7: an internal budget abort does not also report CANCELLED', async context => {
+  let f;
+  f = fixture(context, { onSleep: () => f.advance(2000) });
+  const digest = await run(f, { budgetMs: 1000, steps: [
+    { type: 'open', url: url('/explore'), as: 'feed' },
+    { type: 'open_batch', urls: Array.from({ length: 9 }, (_, i) => url(`/note/${i}`)), batchSize: 9, referrer: url('/explore'), as: 'opened' },
+    { type: 'close_batch', from: '$opened', as: 'closed' },
+    { type: 'open_batch', urls: [url('/note/extra')], batchSize: 1, referrer: url('/explore') }
+  ] });
+  assert.equal(digest.reason, 'BUDGET_EXCEEDED');
+  assert.deepEqual(digest.reasons, ['BUDGET_EXCEEDED']);
+});
+
+test('P0: cancelling during the last wave of open_batch still reports CANCELLED', async context => {
+  const controller = new AbortController();
+  const f = fixture(context, {
+    signal: controller.signal,
+    bridgeOptions: { onOpen: args => { if (/note\/2/.test(args.url)) controller.abort(); } }
+  });
+  const digest = await run(f, { steps: [
+    { type: 'open', url: url('/explore'), as: 'feed' },
+    { type: 'open_batch', urls: [url('/note/1'), url('/note/2')], batchSize: 2, referrer: url('/explore') }
+  ] });
+  assert.equal(digest.ok, false);
+  assert.equal(digest.partial, true);
+  assert.equal(digest.reason, 'CANCELLED');
+  assert.deepEqual(digest.reasons, ['CANCELLED']);
+  assert.equal(f.archive.all().filter(item => item.mode !== 'closed').length, 0);
 });

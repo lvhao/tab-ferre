@@ -304,7 +304,7 @@ export function createWorkspace({
   }
   // The first tab of a round and a same-origin child share one creation path: quota, the
   // session record, the bridge call and failure bookkeeping stay in one place.
-  async function openTab({ owner, round, url, name, keepLive = false, referrer, windowId, onSession }) {
+  async function openTab({ owner, round, url, name, keepLive = false, referrer, windowId, onSession, signal }) {
     // The workflow hard cap (10) also bounds the per-round quota, so raising
     // TAB_FERRE_MAX_TABS_PER_ROUND cannot lift it.
     const roundLimit = Math.min(policy.maxTabsPerRound, safety.maxTabs);
@@ -326,7 +326,7 @@ export function createWorkspace({
       const opened = await bridge.call(session.id, 'open', {
         url: url.href, group: roundKey(owner, round.id), title: round.name,
         window: windowId, ...(referrer ? { referrer } : {}), ...(keepLive ? { keepLive: true } : {})
-      });
+      }, signal ? { signal } : undefined);
       if (session.mode === 'opening') session.mode = opened?.mode || 'agent';
       if (opened?.keepLive !== undefined) session.keepLive = Boolean(opened.keepLive);
       if (Number.isInteger(opened?.windowId)) session.roundWindowId = opened.windowId;
@@ -386,7 +386,7 @@ export function createWorkspace({
         ...(include('errors') ? { errors: session.errors || [] } : {})
       };
     },
-    async open(owner, args, started) {
+    async open(owner, args, started, options = {}) {
       validate({
         url: inputs.navigate.url,
         name: { type: 'string', maxLength: 24, optional: true },
@@ -399,7 +399,7 @@ export function createWorkspace({
       const tabs = currentRound && !replaces
         ? active().filter(item => item.owner === owner && item.roundId === currentRound.id).length + 1
         : 1;
-      await safety.guardNavigation(owner, { origin: url.href, tabs });
+      await safety.guardNavigation(owner, { origin: url.href, tabs, signal: options.signal });
       let round = currentRound, fresh = false;
       // A concurrent sibling that started before this round existed joins it; a later request
       // that explicitly starts a new round supersedes it.
@@ -413,7 +413,8 @@ export function createWorkspace({
         fresh = true;
       }
       return summary(await openTab({
-        owner, round, url, name: fresh ? round.name : url.host, windowId: round.windowId
+        owner, round, url, name: fresh ? round.name : url.host, windowId: round.windowId,
+        signal: options.signal
       }));
     },
     async endRound(owner, args = {}) {
@@ -489,7 +490,7 @@ export function createWorkspace({
             : null;
           await safety.guardNavigation(session.owner, { origin: session.origin, tabs });
         }
-        let result = await bridge.call(id, action, args);
+        let result = await bridge.call(id, action, args, options.signal ? { signal: options.signal } : undefined);
         if (action === 'click' && args.new_tab) {
           const target = webUrl(result.newTabUrl);
           if (target.origin !== session.origin) throw fail('New-tab link leaves the session origin', 409, codes.ORIGIN_MISMATCH);
@@ -618,9 +619,9 @@ export function createWorkspace({
     requested ?? Math.min(9, length)
   ));
 
-  const readWithLoadingRetry = async (actor, id) => {
+  const readWithLoadingRetry = async (actor, id, options = {}) => {
     for (let attempt = 0; ; attempt++) {
-      try { return await workspace.perform(actor, id, 'read', {}); }
+      try { return await workspace.perform(actor, id, 'read', {}, options); }
       catch (error) {
         if (error.code !== codes.DOCUMENT_LOADING || attempt >= manyLoadingRetries) throw error;
         await sleep(manyLoadingRetryMs);
@@ -660,7 +661,7 @@ export function createWorkspace({
           halt = halt || { reason: 'guard', error: error.message, code: error.code || codes.ACTION_FAILED };
           return { ...item, skipped: 'stopped', elapsedMs: now() - itemStarted };
         }
-        const read = await readWithLoadingRetry(actor, id);
+        const read = await readWithLoadingRetry(actor, id, options);
         const text = typeof read?.text === 'string' ? read.text : '';
         return {
           ...item, ok: true,
@@ -905,7 +906,7 @@ export function createWorkspace({
           try {
             const session = await openTab({
               owner, round, url, name: fresh ? round.name : url.host,
-              keepLive, referrer, windowId,
+              keepLive, referrer, windowId, signal: options.signal,
               onSession: item => {
                 created.push(item);
                 attempts[index] = item;
