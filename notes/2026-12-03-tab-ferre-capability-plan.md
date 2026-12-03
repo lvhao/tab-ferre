@@ -371,14 +371,14 @@
 | --- | ---: | ---: | ---: | ---: | ---: | --- | --- |
 | `safe` | 3 | 4 | 20 | 2–3s | ≥150s | 低–中 | **是** |
 | `balanced` | 6 | 7 | 45 | 1.5–2.5s | 80–110s | 中 | 否 |
-| `fast` | 9 | 10 | 90 | 0.8–1.5s | 35–55s | 中–高 | 否，需显式 `allowFast:true` |
+| `fast` | 9 | 10 | 84 | 0.8–1.5s | 35–55s | 中–高 | 否，需显式 `allowFast:true` |
 
-> 50 详情的时间按“仅详情导航”估算，不含 feed/模型；G 的 36–57s 使用 `fast`：按脚本 38s 约 80 导航/分钟，仍在 90 上限内；脚本更快的乐观端会被 token bucket 限到 90/min。`safe` 不追求 54s。
+> 50 详情的时间按“仅详情导航”估算，不含 feed/模型；G 的 36–57s 使用 `fast`：按脚本 38s 约 80 导航/分钟，仍在 84 上限内；脚本更快的乐观端会被 token bucket 限到 84/min。`safe` 不追求 54s。
 
 **硬规则（不可绕过）：**
 
 - 单 workflow / 单 batch 的 active tab ≤ **10**；profile 可以更低，不能更高。
-- `navigationsPerMinute` ≤ **120** 硬上限；profile 选 90 或更低；超过直接 `INVALID_REQUEST`。
+- `navigationsPerMinute` ≤ **120** 硬上限；profile 选 84 或更低；超过直接 `INVALID_REQUEST`。
 - 速率按 token bucket：burst 容量 = profile 的详情 tab 数（safe 3 / balanced 6 / fast 9），持续补充速率 = 导航/分钟；`navigationsPerMinute` 用 60s 滑动窗口统计。`open_many` 在每次 open 前检查，必要时等待，不是“跑完再算平均”。
 - 高风险站点 **禁止 `humanize:false`**；批量 click 只允许顺序执行（`concurrency:1`）。
 - `challengePolicy` 固定 `stop-all`；不提供“继续跑其他 tab”的选项。
@@ -544,6 +544,8 @@
 | 测试 | `test/*` | 单测 + fixture + 协议 + stop-all/cooldown | 是 |
 | 运行时版本 | `package.json`、`extension/manifest.json` | 0.3.0 / protocol 2 | 是 |
 
+**测试矩阵：** action/schema 一致性；`extract` fixture（50 卡、缺字段、href 清洗、敏感字段）；`read_many/close_many/open_many` 10-tab + 单错隔离；workflow G/R1/R2；challenge stop-all + cooldown + budget partial；protocol 2 握手；MCP/CLI 同语义；现有 203 项回归。
+
 ### 5.3 向后兼容
 
 - 现有 44 个 MCP tool 和 `run/for_each` 语义不变；旧 skill 继续可用。
@@ -586,9 +588,9 @@
 | --- | ---: | ---: | --- | --- |
 | `safe` | 20/min | 3.6× | 低–中 | 默认；R1 无详情不受影响 |
 | `balanced` | 45/min | 8× | 中 | 可接受 80–110s 的全文场景 |
-| `fast` | 90/min | 16× | 中–高 | G 54s 基准；需老板批准 |
+| `fast` | 84/min | 15× | 中–高 | G 54s 基准；需老板批准 |
 
-> 这些是“导航次数/分钟”，不是页面内 read/snapshot；基线 9 分钟是平均，实际开批时也有 9 个 tab 的突发。能力层不能证明 90/min 安全；它只保证不超这个上限，并在挑战时停。
+> 这些是“导航次数/分钟”，不是页面内 read/snapshot；基线 9 分钟是平均，实际开批时也有 9 个 tab 的突发。能力层不能证明 84/min 安全；它只保证不超这个上限，并在挑战时停。
 
 ### 6.3 禁止绕过
 
@@ -641,7 +643,7 @@
 
 1. **是否接受“能力层”作为 0.3.0 的方向**：新增 `extract`、batch、workflow、pacing/cooldown，而不是继续做小红书专用外部脚本。
 2. **是否接受 0.3.0 的运行时改动和协议 2**：需要同时升级 extension + 本地程序；0.2.0 在当前 PR 不动。
-3. **G 基准是否允许 `fast` profile**：90 nav/min、9 tab、人化输入，风险中–高；需要老板在场的一次验收。
+3. **G 基准是否允许 `fast` profile**：84 nav/min、9 tab、人化输入，风险中–高；需要老板在场的一次验收。
 4. **`workflow` 的边界**：固定步骤 + 简单变量，不做任意 JS/表达式；是否同意这个“有界 DSL”。
 5. **`click_many` 是否要**：建议不做并行，最多顺序人化；小红书不需要。
 6. **artifact 保留与隐私**：7 天、默认 redact token、仅本地；是否需要更短/可配置。
