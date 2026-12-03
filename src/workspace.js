@@ -7,6 +7,7 @@ import {
   manyMaxConcurrency, manyMaxTabs, manyMaxTotalChars, mapLimit, openManyProperties, rampWaves,
   readManyProperties, redactUrl, sameOriginReferrer
 } from './many.js';
+import { createSafety } from './safety.js';
 
 const summary = ({ id, origin, name, mode, created, roundId, roundName, roundEnded, closedReason, axAt }) =>
   ({ id, origin, name, mode, created, axAt: axAt || 0,
@@ -86,14 +87,18 @@ function snapshotDelta(previous, current, snapshotId) {
 // maps requests onto this interface; tests can drive it with a fake bridge and session store.
 export function createWorkspace({
   archive, bridge, policy, now = () => Date.now(),
-  sleep = delay => new Promise(resolve => setTimeout(resolve, delay))
+  sleep = delay => new Promise(resolve => setTimeout(resolve, delay)),
+  safety = createSafety({ now })
 }) {
   const busy = new Set(), ending = new Set(), leases = new Map();
   let reaping = false;
   // Host-wide open_many budget. Active tabs of every owner count toward it, and
   // `batchReserved` holds slots a batch has claimed but not yet backed with a session, so
-  // concurrent batches cannot both spend the same free slot.
+  // concurrent batches cannot both spend the same free slot. `ownerReserved` mirrors that
+  // bookkeeping per workflow so the selected profile's total tab budget also binds
+  // concurrent and consecutive batches of the same owner.
   let batchReserved = 0;
+  const ownerReserved = new Map();
 
   const sessions = () => archive.all();
   const active = () => sessions().filter(item => item.mode !== 'closed');
@@ -224,11 +229,87 @@ export function createWorkspace({
     }
     return { closed, kept, failed };
   }
+  // Tabs that were busy when a challenge hit. They cannot be closed mid-action, so they stay
+  // queued and are closed as soon as their action ends (perform's finally) or a sweep runs.
+  // Stop-all must not leak a workflow tab just because it happened to be in flight.
+  const challengeCloses = new Set();
+  let drainingChallenges = null;
+  function drainChallengeCloses() {
+    if (drainingChallenges) return drainingChallenges;
+    drainingChallenges = (async () => {
+      for (const id of [...challengeCloses]) {
+        const item = archive.get(id);
+        if (!item || item.mode === 'closed' || !['agent', 'opening'].includes(item.mode)) {
+          challengeCloses.delete(id);
+          continue;
+        }
+        if (busy.has(id)) continue;
+        if (await closeSession(item, 'challenge-stop')) challengeCloses.delete(id);
+      }
+    })().catch(() => {}).finally(() => { drainingChallenges = null; });
+    return drainingChallenges;
+  }
+  // A CHALLENGE is a whole-workflow stop, not a single-tab failure: no further automation
+  // for this owner, the challenged tab stays with the human, the workflow round's other
+  // agent tabs close, and a 24h cooldown is persisted. The error keeps its CHALLENGE code and
+  // gains partial/cooldown fields so a later workflow can return them in its digest.
+  async function stopAfterChallenge(session, error) {
+    if (error.safetyHandled) return;
+    error.safetyHandled = true;
+    const info = safety.challenge({ owner: session.owner, session: session.id, origin: session.origin });
+    try {
+      // An open failure can still have created the tab (the extension hands a challenged tab
+      // off itself), so an "opening" record gets the same handoff attempt as an agent one.
+      if (['agent', 'opening'].includes(session.mode) && bridge.ws) {
+        const handed = await Promise.race([
+          bridge.call(session.id, 'handoff').catch(() => null),
+          new Promise(resolve => { const timer = setTimeout(() => resolve(null), 2000); timer.unref?.(); })
+        ]);
+        if (handed?.mode) {
+          session.mode = handed.mode;
+          archive.log(session, 'challenge-handoff', handed.mode);
+        }
+      }
+    } catch {
+      archive.log(session, 'challenge-handoff', 'failed');
+    }
+    let closed = 0;
+    for (const item of archive.all()) {
+      if (item.id === session.id || item.roundId !== session.roundId) continue;
+      if (!['agent', 'opening'].includes(item.mode)) continue;
+      if (busy.has(item.id)) {
+        challengeCloses.add(item.id);
+        continue;
+      }
+      if (await closeSession(item, 'challenge-stop')) closed++;
+      // A transient close failure (offline bridge, another in-flight close) must not leak the
+      // tab: keep it queued for the next drain or sweep.
+      else if (['agent', 'opening'].includes(item.mode)) challengeCloses.add(item.id);
+    }
+    error.partial = true;
+    error.stopped = true;
+    error.cooldownUntil = info.cooldownUntil;
+    error.closedTabs = closed;
+    error.details = {
+      ...(error.details || {}),
+      reason: 'challenge',
+      cooldownUntil: info.cooldownUntil,
+      remainingMs: Math.max(0, Date.parse(info.cooldownUntil) - now()),
+      stopped: true,
+      queuedTabs: challengeCloses.size,
+      closedTabs: closed
+    };
+    if (!error.message.includes('safety stop-all'))
+      error.message = `${error.message}; safety stop-all active, cooldown until ${info.cooldownUntil}`;
+  }
   // The first tab of a round and a same-origin child share one creation path: quota, the
   // session record, the bridge call and failure bookkeeping stay in one place.
   async function openTab({ owner, round, url, name, keepLive = false, referrer, windowId, onSession }) {
-    if (active().filter(item => item.owner === owner && item.roundId === round.id).length >= policy.maxTabsPerRound)
-      throw fail(`This round already has ${policy.maxTabsPerRound} active tabs; close one or end the round`, 409, codes.QUOTA_EXCEEDED);
+    // The workflow hard cap (10) also bounds the per-round quota, so raising
+    // TAB_FERRE_MAX_TABS_PER_ROUND cannot lift it.
+    const roundLimit = Math.min(policy.maxTabsPerRound, safety.maxTabs);
+    if (active().filter(item => item.owner === owner && item.roundId === round.id).length >= roundLimit)
+      throw fail(`This round already has ${roundLimit} active tabs; close one or end the round`, 409, codes.QUOTA_EXCEEDED);
     if (active().length >= policy.globalTabs)
       throw fail('Close an existing session first', 409, codes.QUOTA_EXCEEDED);
     const session = {
@@ -252,6 +333,10 @@ export function createWorkspace({
       archive.log(session, 'open');
       return session;
     } catch (error) {
+      // A challenge during open must still hand the tab off (the extension may have created
+      // it), so run the stop-all handler while the record is still "opening". Only then apply
+      // the usual rejection rule.
+      if (error.code === codes.CHALLENGE) await stopAfterChallenge(session, error);
       // A definite rejection (any 4xx) closes the record. A timeout or disconnect may still
       // have opened the tab, so keep it "opening" for inventory reconciliation and round-end
       // cleanup.
@@ -269,6 +354,12 @@ export function createWorkspace({
 
   const workspace = {
     status,
+    safetyStatus(actor) {
+      return safety.status(actor.owner);
+    },
+    safetyClear(actor, args = {}) {
+      return safety.clear({ confirm: args.confirm });
+    },
     heartbeat(owner) {
       leases.set(owner, now());
       return { leased: true };
@@ -303,7 +394,13 @@ export function createWorkspace({
       }, args);
       const url = webUrl(args.url);
       if (!bridge.ws) throw fail('Extension offline', 503, codes.EXTENSION_OFFLINE);
-      let round = activeRound(owner), fresh = false;
+      const currentRound = activeRound(owner);
+      const replaces = Boolean(args.new_round && currentRound && currentRound.created < started);
+      const tabs = currentRound && !replaces
+        ? active().filter(item => item.owner === owner && item.roundId === currentRound.id).length + 1
+        : 1;
+      await safety.guardNavigation(owner, { origin: url.href, tabs });
+      let round = currentRound, fresh = false;
       // A concurrent sibling that started before this round existed joins it; a later request
       // that explicitly starts a new round supersedes it.
       if (args.new_round && round && round.created < started) {
@@ -322,7 +419,10 @@ export function createWorkspace({
     async endRound(owner, args = {}) {
       validate({}, args);
       const rounds = liveRounds(owner);
-      if (!rounds.length) return { closed: 0, kept: 0, failed: 0 };
+      if (!rounds.length) {
+        safety.resume(owner);
+        return { closed: 0, kept: 0, failed: 0 };
+      }
       if (!bridge.ws) throw fail('Extension offline', 503, codes.EXTENSION_OFFLINE);
       const totals = { closed: 0, kept: 0, failed: 0 };
       for (const round of rounds) {
@@ -331,11 +431,15 @@ export function createWorkspace({
         totals.kept += result.kept;
         totals.failed += result.failed;
       }
+      // Ending the workflow lifts its stop-all; the persisted cooldown still gates high-risk
+      // hosts. A failed cleanup keeps the stop in place.
+      if (!totals.failed) safety.resume(owner);
       return totals;
     },
     async release(owner) {
       leases.delete(owner);
       const result = await endOwned(owner, 'released');
+      safety.resume(owner);
       return { closed: result.closed, failed: result.failed };
     },
     async perform(actor, id, action, args) {
@@ -358,6 +462,10 @@ export function createWorkspace({
       }
       if (action === 'navigate' && webUrl(args.url).origin !== session.origin)
         throw fail('Navigation outside the session origin', 400, codes.ORIGIN_MISMATCH);
+      // A challenge stop blocks automation for this owner; close/handoff stay available so
+      // the agent can clean up. Humanization cannot be switched off on high-risk sites.
+      safety.assertNotStopped(session.owner, action);
+      safety.assertHumanized(session.origin, args.humanize);
       if (session.mode === 'closed')
         throw fail('Session is closed; open a new tab', 404, codes.NO_SUCH_TAB);
       if (session.mode === 'opening')
@@ -372,6 +480,14 @@ export function createWorkspace({
       const exclusive = action !== 'handoff';
       if (exclusive) busy.add(id);
       try {
+        // open, navigate, reload and a new-tab click are the navigation paths: they consume
+        // pacing. back/forward stay out of the count (they only replay history).
+        if (action === 'navigate' || action === 'reload' || (action === 'click' && args.new_tab)) {
+          const tabs = action === 'click' && args.new_tab
+            ? active().filter(item => item.roundId === session.roundId && item.mode !== 'closed').length + 1
+            : null;
+          await safety.guardNavigation(session.owner, { origin: session.origin, tabs });
+        }
         let result = await bridge.call(id, action, args);
         if (action === 'click' && args.new_tab) {
           const target = webUrl(result.newTabUrl);
@@ -415,9 +531,14 @@ export function createWorkspace({
         return result;
       } catch (error) {
         archive.log(session, action, 'failed');
+        if (error.code === codes.CHALLENGE) await stopAfterChallenge(session, error);
         throw error;
       } finally {
-        if (exclusive) busy.delete(id);
+        if (exclusive) {
+          busy.delete(id);
+          // A challenge may have queued this tab for closure while it was in flight.
+          if (challengeCloses.size) void drainChallengeCloses().catch(() => {});
+        }
       }
     },
     bridgeEvent(event) {
@@ -445,6 +566,8 @@ export function createWorkspace({
       if (reaping) return;
       reaping = true;
       try {
+        // Drain challenge-queued tabs even if no further action releases them.
+        if (challengeCloses.size) await drainChallengeCloses();
         const current = now();
         for (const [owner, seen] of leases) {
           if (current - seen <= policy.leaseMs) continue;
@@ -528,6 +651,14 @@ export function createWorkspace({
         const session = sessionFor(actor, id);
         // A batch never reads from a page the user holds.
         if (session.mode === 'human') return { ...item, skipped: 'human', elapsedMs: now() - itemStarted };
+        // Safety gate for reads: stop-all and a high-risk cooldown stop scheduling without
+        // charging a navigation token (count 0). Closing is never gated.
+        try {
+          await safety.guardNavigation(actor.owner, { origin: session.origin, count: 0 });
+        } catch (error) {
+          halt = halt || { reason: 'guard', error: error.message, code: error.code || codes.ACTION_FAILED };
+          return { ...item, skipped: 'stopped', elapsedMs: now() - itemStarted };
+        }
         const read = await readWithLoadingRetry(actor, id);
         const text = typeof read?.text === 'string' ? read.text : '';
         return {
@@ -626,12 +757,21 @@ export function createWorkspace({
     if (!referrer && isHighRisk(origin))
       throw fail('This site requires a same-origin referrer for open_many', 400, codes.INVALID_REQUEST);
     if (!bridge.ws) throw fail('Extension offline', 503, codes.EXTENSION_OFFLINE);
+    // Whole-batch safety gate, before any quota is reserved: profile validity, cooldown and
+    // stop-all reject the batch as a unit. This runs even when a workflow supplies its own
+    // guard, so the internal seam can add checks but never bypass the governor. `maxTabs`
+    // from the result is the profile's total tab budget (safe 4 / balanced 7 / fast 10) and
+    // caps the seats below, including seats claimed by concurrent batches.
+    const explicitGuard = typeof options.guard === 'function' ? options.guard : null;
+    const budget = safety.guardBatch({ owner, origin, tabs: urls.length });
     const concurrency = batchConcurrency(args.concurrency, urls.length, options);
     const maxTabs = Math.max(1, Math.min(
       manyMaxTabs, Number.isInteger(options.maxTabs) ? options.maxTabs : manyMaxTabs
     ));
     if (urls.length > maxTabs)
       throw fail(`This batch can open at most ${maxTabs} tabs`, 409, codes.QUOTA_EXCEEDED);
+    // Profiles may ask for less than the hard cap but never more.
+    const profileCap = Math.max(1, Math.min(maxTabs, budget.maxTabs));
     let round = activeRound(owner), fresh = false;
     if (args.newRound && round && round.created < started) {
       const ended = await closeRound(round.id, 'superseded');
@@ -652,12 +792,31 @@ export function createWorkspace({
     // The host-wide batch budget is shared by every concurrent open_many call: active tabs of
     // all owners count, and so do slots other batches have claimed. Reading the counters and
     // adding our reservation happen without an await in between, so two calls cannot both
-    // claim the same free slot. Whatever does not fit is returned as a partial result.
-    const capacity = Math.max(0, Math.min(maxTabs, manyMaxTabs - active().length - batchReserved));
-    const allowance = Math.min(urls.length, capacity);
+    // claim the same free slot. The owner-scoped budget does the same for the profile's total
+    // tab count: existing tabs of this workflow plus seats its other in-flight batches hold
+    // must stay inside profileCap. Whatever does not fit is returned as a partial result.
+    const seats = ownerReserved.get(owner) || 0;
+    const ownedTabs = () => active().filter(item => item.owner === owner).length;
+    const ownerRoom = Math.max(0, profileCap - ownedTabs() - seats);
+    const hostRoom = Math.max(0, Math.min(maxTabs, manyMaxTabs - active().length - batchReserved));
+    const allowance = Math.min(urls.length, ownerRoom, hostRoom);
     batchReserved += allowance;
+    if (allowance > 0) ownerReserved.set(owner, seats + allowance);
     let remaining = allowance, exhausted = allowance < urls.length;
-    const guard = typeof options.guard === 'function' ? options.guard : null;
+    // Every actual open — and only an actual open, quota-skipped items never reach this
+    // callback — charges one navigation to the safety token bucket first. The workflow guard,
+    // when supplied, runs after the governor and can only add stops.
+    //
+    // open_many waits for pacing instead of failing on the first missing token: plan §3.5
+    // requires a check before every open with a wait when necessary. The deadline covers one
+    // full refill of the batch at the profile rate; the 120/minute window still rejects
+    // directly because waiting cannot make room inside a full rolling minute. The wait loop
+    // re-checks stop-all and — because all batches are rejected during a cooldown — the
+    // cooldown for every origin, not only high-risk ones.
+    const pacingWaitMs = Math.min(
+      120_000,
+      Math.max(5_000, Math.ceil(urls.length * 60_000 / budget.navigationsPerMinute) + 1_000)
+    );
     const cleanup = args.cleanup || 'close_opened';
     const pauseMs = args.batchPauseMs ?? manyDefaultPauseMs;
     const keepLive = Boolean(args.keepLive);
@@ -673,13 +832,16 @@ export function createWorkspace({
         for (let offset = 0; offset < size && next < urls.length; offset++) pending.push(next++);
         await Promise.all(pending.map(async index => {
           const url = urls[index], itemStarted = now();
-          let claimed = false;
-          // A claim stays inside batchReserved until the session exists, so a concurrent batch
-          // cannot reuse the slot while the guard or open is in flight.
+          let claimed = false, charged = false, chargeId;
+          // A claim stays inside batchReserved/ownerReserved until the session exists, so a
+          // concurrent batch cannot reuse the slot while the guard or open is in flight.
           const release = () => {
             if (!claimed) return;
             claimed = false;
             batchReserved -= 1;
+            const left = (ownerReserved.get(owner) || 1) - 1;
+            if (left > 0) ownerReserved.set(owner, left);
+            else ownerReserved.delete(owner);
           };
           const skip = reason => {
             release();
@@ -692,23 +854,48 @@ export function createWorkspace({
           }
           // Quota is checked before the guard: an item that will not open must not charge a
           // per-navigation rate limiter.
-          if (active().length + batchReserved > manyMaxTabs) {
+          if (ownedTabs() + (ownerReserved.get(owner) || 0) > profileCap ||
+              active().length + batchReserved > manyMaxTabs) {
             exhausted = true;
             return skip('quota');
           }
           remaining -= 1;
           claimed = true;
-          if (guard) {
-            try { await guard({ action: 'open', count: 1 }); }
-            catch (error) {
-              halt = halt || { reason: 'guard', error: error.message, code: error.code || codes.ACTION_FAILED };
+          // The safety charge is tracked separately from the workflow guard: once
+          // guardNavigation succeeds the token is ours, so any later failure (including the
+          // workflow guard throwing) must refund exactly that charge.
+          try {
+            const grant = await safety.guardNavigation(owner, {
+              origin, count: 1, waitMs: pacingWaitMs, cooldownAll: true
+            });
+            charged = true;
+            chargeId = grant.chargeId;
+            if (explicitGuard) await explicitGuard({ action: 'open', count: 1 });
+          } catch (error) {
+            halt = halt || { reason: 'guard', error: error.message, code: error.code || codes.ACTION_FAILED };
+            if (charged) {
+              safety.refundNavigation(owner, chargeId);
+              charged = false;
             }
           }
-          if (halt) return skip('stopped');
+          if (halt) {
+            if (charged) {
+              safety.refundNavigation(owner, chargeId);
+              charged = false;
+            }
+            return skip('stopped');
+          }
           // A single open may have spent the room while the guard was waiting. Re-check the
-          // shared budget without an await and drop this claim instead of opening an 11th tab.
-          if (active().length + batchReserved > manyMaxTabs) {
+          // shared budgets without an await and drop this claim instead of opening a tab the
+          // profile/host cannot hold. The token charged above is returned: no navigation
+          // happened, so the window must not count it.
+          if (ownedTabs() + (ownerReserved.get(owner) || 0) > profileCap ||
+              active().length + batchReserved > manyMaxTabs) {
             exhausted = true;
+            if (charged) {
+              safety.refundNavigation(owner, chargeId);
+              charged = false;
+            }
             return skip('quota');
           }
           try {
@@ -742,6 +929,9 @@ export function createWorkspace({
       // Give back the slots this call reserved but never handed to an open.
       if (remaining > 0) {
         batchReserved -= remaining;
+        const left = (ownerReserved.get(owner) || remaining) - remaining;
+        if (left > 0) ownerReserved.set(owner, left);
+        else ownerReserved.delete(owner);
         remaining = 0;
       }
     }
@@ -764,16 +954,26 @@ export function createWorkspace({
       };
     }
     const quotaStopped = exhausted && !halt;
+    const opened = entries.filter(item => item.ok).length;
+    // `partial` means some work landed and the rest did not. A halt with nothing opened is a
+    // whole-call rejection, not a partial result. Quota-exhaustion is the documented PR #8
+    // exception: it keeps partial:true even with zero opens so batch callers keep seeing a
+    // resumable quota result rather than an error.
+    const partial = Boolean(halt) && opened > 0;
+    // Name the cap that actually bound the batch: the workflow's profile budget or the
+    // host-wide tab cap (the old text always claimed ten even under the safe profile).
+    const quotaError = ownerRoom <= hostRoom
+      ? `The ${budget.profile} profile allows at most ${profileCap} active tabs for this workflow`
+      : `Host batch quota reached: at most ${maxTabs} active tabs`;
     return {
       ok: !halt && !quotaStopped, count: urls.length,
-      opened: entries.filter(item => item.ok).length,
+      opened,
       failed: entries.filter(item => !item.ok && !item.skipped).length,
       skipped: entries.filter(item => item.skipped).length,
       concurrency, elapsedMs: now() - startedAt, roundId: round.id, round: round.name,
-      ...(halt ? { stopped: true, error: halt.error, code: halt.code } : {}),
+      ...(halt ? { stopped: true, ...(partial ? { partial: true } : {}), error: halt.error, code: halt.code } : {}),
       ...(quotaStopped ? {
-        stopped: true, partial: true, code: codes.QUOTA_EXCEEDED,
-        error: `Host batch quota reached: at most ${manyMaxTabs} active tabs`
+        stopped: true, partial: true, code: codes.QUOTA_EXCEEDED, error: quotaError
       } : {}),
       ...(halt?.reason === 'challenge' ? { challenge: true } : {}),
       cleanup: cleanupResult, sessions: entries

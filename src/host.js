@@ -10,6 +10,7 @@ import { createFrameDecoder, encodeFrame } from './framing.js';
 import { lifecyclePolicy } from './lifecycle.js';
 import { NativeBridge } from './native-bridge.js';
 import { createRpc } from './rpc.js';
+import { createSafety } from './safety.js';
 import { buildId } from './runtime.js';
 import { createWorkspace } from './workspace.js';
 import { scheduleUpdates } from './update.js';
@@ -42,7 +43,7 @@ export async function nativeHost({
     catch (error) { log(`native write failed: ${error.message}`); }
   };
   const bridge = new NativeBridge(event => workspace?.bridgeEvent(event), { timeoutMs: policy.commandMs, send: sendNative });
-  workspace = createWorkspace({ archive, bridge, policy, now });
+  workspace = createWorkspace({ archive, bridge, policy, now, safety: createSafety({ now }) });
   const rpc = createRpc({ workspace });
   const status = () => ({
     online: true, ...workspace.status(), pid: process.pid, root, build,
@@ -94,7 +95,10 @@ export async function nativeHost({
           reply({ value });
         } finally { pending--; }
       } catch (error) {
-        reply({ error: error.message, code: error.code || codes.ACTION_FAILED, status: error.status || 500 });
+        reply({
+          error: error.message, code: error.code || codes.ACTION_FAILED, status: error.status || 500,
+          ...(error.details ? { details: error.details } : {})
+        });
       }
     });
     socket.on('data', chunk => {

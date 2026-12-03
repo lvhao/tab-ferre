@@ -44,6 +44,7 @@ A lightweight MCP plugin that ferries agent commands to concurrent browser tabs.
   tab-ferre console|errors SESSION [--clear]
   tab-ferre set SESSION viewport|device|geo|offline|media|headers|credentials ARGS...
   tab-ferre handoff SESSION | close [SESSION] | round-end
+  tab-ferre safety status | safety clear --confirm
   tab-ferre run SESSION FILE|- [--snapshot]
   tab-ferre read-many SESSION... [--concurrency N] [--max-chars N] [--no-text] [--fail-fast]
   tab-ferre close-many SESSION... [--concurrency N] [--no-keep-human]
@@ -231,6 +232,14 @@ async function main() {
   }
   if (command === 'close' && args.length === 0) return call('release');
   if (command === 'round-end') return call('round_end');
+  if (command === 'safety') {
+    const { positional, values } = options(args, ['confirm']);
+    if (positional.length !== 1 || !['status', 'clear'].includes(positional[0]))
+      throw new Error('Expected safety status|clear');
+    if (positional[0] === 'clear' && !values.confirm)
+      throw new Error('safety clear requires --confirm');
+    return call('safety', null, { action: positional[0], ...(values.confirm ? { confirm: true } : {}) });
+  }
   if (command === 'skill' && args[0] === 'list') return (await import('../src/skills.js')).listSkills();
   if (command === 'skill' && args[0] === 'run' && args.length === 3)
     return (await import('../src/skills.js')).runSkill(call, args[2], args[1]);
@@ -469,7 +478,15 @@ try {
   if (result !== undefined) console.log(typeof result === 'string' ? result : JSON.stringify(result, null, 2));
 } catch (error) {
   if (args.includes('--json') || args.includes('--json=true'))
-    console.log(JSON.stringify({ ok: false, state: 'failed', code: error.code || 'INSTALL_FAILED', error: error.message }));
-  else console.error(`tab-ferre: ${error.code ? `[${error.code}] ` : ''}${error.message}`);
+    console.log(JSON.stringify({
+      ok: false, state: 'failed', code: error.code || 'INSTALL_FAILED', error: error.message,
+      ...(error.details !== undefined ? { details: error.details } : {})
+    }));
+  else {
+    console.error(`tab-ferre: ${error.code ? `[${error.code}] ` : ''}${error.message}`);
+    // Keep the structured safety fields visible without changing the one-line error format.
+    if (error.details !== undefined)
+      console.error(JSON.stringify({ code: error.code || 'ACTION_FAILED', details: error.details }));
+  }
   process.exitCode = 1;
 }

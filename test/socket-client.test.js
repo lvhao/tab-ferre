@@ -50,6 +50,24 @@ test('host errors keep their stable code and status', async () => {
   } finally { await close(server); }
 });
 
+test('host error details survive the socket for safety fields', async () => {
+  const details = {
+    reason: 'challenge',
+    cooldownUntil: '2026-12-04T00:00:00.000Z',
+    remainingMs: 3_600_000
+  };
+  const server = await listen((message, socket) => {
+    socket.write(encodeFrame({
+      id: message.id, error: 'Safety cooldown is active', code: 'COOLDOWN', status: 429, details
+    }));
+  });
+  try {
+    await assert.rejects(client(owner)('open', null, { url: 'https://www.xiaohongshu.com' }), error =>
+      error.code === 'COOLDOWN' && error.status === 429 &&
+      error.details.reason === 'challenge' && error.details.remainingMs === 3_600_000);
+  } finally { await close(server); }
+});
+
 test('an offline host maps to DAEMON_OFFLINE so open can launch Chrome', async () => {
   await assert.rejects(client(owner)('status'), error => error.code === 'DAEMON_OFFLINE');
 });
