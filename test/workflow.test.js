@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createSafety } from '../src/safety.js';
+import { redactDeep } from '../src/redact.js';
 import {
   createWorkflow, normalizeWorkflow, createRunStore, runRetentionMs, defaultBudgetMs
 } from '../src/workflow.js';
@@ -1990,4 +1991,155 @@ test('H1: non-string read.text and read.url fail closed in reads[] and in step s
   assert.equal(Object.hasOwn(read.reads[3], 'text'), false);
   assert.equal(read.reads[2].ok, true);
   assert.equal(read.reads[3].index, 3);
+});
+
+// ---------------------------------------------------------------------------------------------
+// C9-B: schema-adapter depth protection (plan §5 C9-B, AC-12). `project` now carries a depth
+// and a cycle set, so a nested schema chain (`read.read…`) past `redactMaxDepth` fails closed
+// to `redacted` instead of returning the original subtree or overflowing the stack. The
+// semantics match `redactDeep` exactly: 12 wrappers keep the shape and redact the leaf fields;
+// the 13th wrapper's value becomes the bare `redacted` string.
+// ---------------------------------------------------------------------------------------------
+// Build `{read: {read: … leaf}}` with `n` wrappers around the leaf.
+const wrapRead = (leaf, n) => {
+  let value = leaf;
+  for (let index = 0; index < n; index += 1) value = { read: value };
+  return value;
+};
+// Walk a `read` chain and report the number of hops and the final value, so an off-by-one is
+// visible in the assertion message rather than hidden behind a deepEqual on the whole tree.
+const readChain = value => {
+  let node = value, hops = 0;
+  while (node && typeof node === 'object' && Object.hasOwn(node, 'read')) {
+    node = node.read;
+    hops += 1;
+  }
+  return { hops, end: node };
+};
+
+test('AC-12: reads[] keeps 12 nested reads and redacts the leaf; the 13th read fails closed', context => {
+  const leafToken = seed('depth', 'T3x');
+  const leaf = { title: `t token=${leafToken}`, text: `body token=${leafToken}`, ok: true };
+  const { read } = readLegacy(context, 'e5'.repeat(18), {
+    ok: true, reads: [wrapRead(leaf, 12), wrapRead(leaf, 13)]
+  });
+  assert.ok(read, 'a deep artifact stays readable');
+  scan(read, [leafToken]);
+
+  const twelve = readChain(read.reads[0]);
+  assert.equal(twelve.hops, 12);
+  // Same shape as `redactDeep`: the structure survives and the leaf fields are redacted.
+  assert.equal(twelve.end.text, 'redacted');
+  assert.equal(twelve.end.title, 'redacted');
+  assert.equal(twelve.end.ok, 'redacted');
+
+  const thirteen = readChain(read.reads[1]);
+  assert.equal(thirteen.hops, 13);
+  // The 13th `read` value is the placeholder itself: no object survives past the cap.
+  assert.equal(thirteen.end, 'redacted');
+});
+
+test('AC-12: 20 nested reads in reads[] no longer survive raw; the 13th read is redacted', context => {
+  const leafToken = seed('depth20', 'T3y');
+  const leaf = { title: `t token=${leafToken}`, text: `body token=${leafToken}`, ok: true };
+  const { read } = readLegacy(context, 'f5'.repeat(18), { ok: true, reads: [wrapRead(leaf, 20)] });
+  assert.ok(read);
+  scan(read, [leafToken]);
+  const chain = readChain(read.reads[0]);
+  assert.equal(chain.hops, 13, 'the chain is cut at the 13th read');
+  assert.equal(chain.end, 'redacted');
+});
+
+test('AC-12: a 20000-deep reads[] artifact reads as an object (no throw, no null) cut at layer 13', context => {
+  const depth = 20000;
+  const stateDir = mkdtempSync(join(tmpdir(), 'tab-ferre-depth-'));
+  context.after(() => rmSync(stateDir, { recursive: true, force: true }));
+  const runId = 'a5'.repeat(18);
+  const path = join(stateDir, 'runs', `${runId}.json`);
+  mkdirSync(join(stateDir, 'runs'), { recursive: true, mode: 0o700 });
+  // Hand-write the JSON: building the same object in memory and stringifying it would itself
+  // overflow the stack, and the point is that a hostile file on disk cannot crash the read.
+  writeFileSync(path, `{"ok":true,"reads":[${'{"read":'.repeat(depth)}{"text":"LEAK-ME","ok":true}${'}'.repeat(depth)}]}`, { mode: 0o600 });
+  let read;
+  assert.doesNotThrow(() => { read = createRunStore({ stateDir }).read(runId); });
+  assert.notEqual(read, null, 'a too-deep artifact is not silently dropped');
+  assert.equal(typeof read, 'object');
+  assert.ok(Array.isArray(read.reads));
+  const chain = readChain(read.reads[0]);
+  assert.equal(chain.hops, 13);
+  assert.equal(chain.end, 'redacted');
+  assert.ok(!JSON.stringify(read.reads[0]).includes('LEAK-ME'));
+});
+
+// A session item is itself a schema root at depth 0, so its `read` chain starts one layer in.
+// The reference is `redactDeep` on the same session object: the adapter must produce exactly
+// that shape, which is what "same as redactDeep" means for a nested session.
+test('AC-12: steps[].result.sessions[].read chain matches redactDeep item for item', context => {
+  const leafToken = seed('depthstep', 'T3z');
+  const leaf = { title: `t token=${leafToken}`, text: `body token=${leafToken}`, ok: true };
+  const session = (n) => ({ index: 0, id: 'd'.repeat(36), ok: true, read: wrapRead(leaf, n) });
+  const input = [session(11), session(12), session(20)];
+  const { read } = readLegacy(context, 'b5'.repeat(18), {
+    ok: true,
+    steps: [{ index: 1, type: 'open_batch', name: 'b', ok: true, result: { ok: true, sessions: input } }]
+  });
+  assert.ok(read);
+  scan(read, [leafToken]);
+  const stored = read.steps[0].result.sessions;
+  for (let index = 0; index < input.length; index += 1) {
+    assert.deepEqual(stored[index], redactDeep(input[index]), `session ${index} diverges from redactDeep`);
+  }
+  // The boundary is concrete: 11 wrappers keep the leaf shape with redacted fields, 12 cut.
+  const eleven = readChain(stored[0].read);
+  assert.deepEqual([eleven.hops, eleven.end.text, eleven.end.ok], [11, 'redacted', 'redacted']);
+  const twelve = readChain(stored[1].read);
+  assert.deepEqual([twelve.hops, twelve.end], [12, 'redacted']);
+  const twenty = readChain(stored[2].read);
+  assert.deepEqual([twenty.hops, twenty.end], [12, 'redacted']);
+});
+
+test('AC-12: the same object in two sibling positions is kept, not mistaken for a cycle', context => {
+  const stateDir = mkdtempSync(join(tmpdir(), 'tab-ferre-depth-'));
+  context.after(() => rmSync(stateDir, { recursive: true, force: true }));
+  const store = createRunStore({ stateDir });
+  const shared = { index: 0, title: 'shared card', missing: [], valid: true };
+  const read = store.read((() => {
+    const runId = 'c5'.repeat(18);
+    store.write(runId, { ok: true, cards: [shared, shared], reads: [shared, shared] });
+    return runId;
+  })());
+  assert.ok(read);
+  // `seen` adds on entry and deletes before returning, so both siblings are projected in full.
+  assert.deepEqual(read.cards.map(card => card.title), ['shared card', 'shared card']);
+  assert.deepEqual(read.reads.map(item => item.title), ['shared card', 'shared card']);
+});
+
+test('AC-12: a true cycle inside an artifact fails closed to redacted', context => {
+  const stateDir = mkdtempSync(join(tmpdir(), 'tab-ferre-depth-'));
+  context.after(() => rmSync(stateDir, { recursive: true, force: true }));
+  const store = createRunStore({ stateDir });
+  const runId = 'd5'.repeat(18);
+  const cycle = { title: 'cyclic', text: 'LEAK-ME', ok: true };
+  cycle.read = cycle;
+  assert.doesNotThrow(() => store.write(runId, { ok: true, reads: [cycle] }));
+  const read = store.read(runId);
+  assert.ok(read);
+  assert.equal(read.reads[0].title, 'cyclic');
+  assert.equal(read.reads[0].read, 'redacted');
+});
+
+test('AC-12: a deep artifact is idempotent through write and read', context => {
+  const stateDir = mkdtempSync(join(tmpdir(), 'tab-ferre-depth-'));
+  context.after(() => rmSync(stateDir, { recursive: true, force: true }));
+  const store = createRunStore({ stateDir });
+  const runId = 'e6'.repeat(18);
+  const leaf = { title: 't', text: 'body', ok: true };
+  const value = { ok: true, reads: [wrapRead(leaf, 20), wrapRead(leaf, 12)] };
+  store.write(runId, value);
+  const written = JSON.parse(readFileSync(join(stateDir, 'runs', `${runId}.json`), 'utf8'));
+  const reread = store.read(runId);
+  // The write already redacted; a read must return the same shape rather than cutting again.
+  assert.deepEqual(reread, written);
+  assert.deepEqual(readChain(reread.reads[0]), { hops: 13, end: 'redacted' });
+  assert.equal(readChain(reread.reads[1]).end.text, 'redacted');
 });
