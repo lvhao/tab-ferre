@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -533,17 +533,22 @@ test('the digest caps read bodies to snippets and the artifact redacts every tok
   assert.match(JSON.stringify(artifact), /xsec_token=redacted/);
 });
 
-test('run artifacts expire after seven days', async () => {
+test('run artifacts expire after seven days and stay 0600 in a 0700 directory', async () => {
   const realNow = Date.now();
   const stateDir = mkdtempSync(join(tmpdir(), 'tab-ferre-runs-'));
   try {
-    let current = 1_000_000;
     const store = createRunStore({ stateDir });
-    const path = store.write('a'.repeat(36), { ok: true });
-    assert.ok(readFileSync(path, 'utf8').includes('"ok"'));
+    const token = ['res1', 'T3B'].join('');
+    const path = store.write('a'.repeat(36), {
+      ok: true, reads: [{ index: 0, url: url('/d', token), snippet: `token=${token}`, ok: true }]
+    });
+    const { statSync, utimesSync } = await import('node:fs');
+    assert.equal(statSync(path).mode & 0o777, 0o600);
+    assert.equal(statSync(join(stateDir, 'runs')).mode & 0o777, 0o700);
+    // RES1: the write is already redacted, so the artifact never held the seed on disk.
+    assert.ok(!readFileSync(path, 'utf8').includes(token));
     // Artifact retention follows file mtime; the harness uses a virtual clock, so simulate an
     // artifact created seven days ago the same way a real host would see it.
-    const { utimesSync } = await import('node:fs');
     const old = (realNow - runRetentionMs - 1) / 1000;
     utimesSync(path, old, old);
     assert.equal(store.read('a'.repeat(36)), null);
@@ -1335,4 +1340,479 @@ test('P2: batchSize defaults to one full batch, not to concurrency', async conte
   const opened = f.bridge.calls.filter(call => call.action === 'open').map(call => call.args.url);
   assert.ok(!opened.some(target => /note\/2/.test(target)));
   assert.ok(!opened.some(target => /note\/3/.test(target)));
+});
+
+// ---------------------------------------------------------------------------------------------
+// T3: workflow digest / artifact / run store redaction (plan §4 AC-11/12/15/16/19, §5.2
+// N4/N5/RES1/RES4/C2/S1/S5, §5.3 seeds 11/18/19). Seeds are assembled at runtime so this file
+// never contains a literal token-shaped string.
+// ---------------------------------------------------------------------------------------------
+const seed = (...parts) => parts.join('');
+const scan = (value, seeds) => {
+  const serialized = JSON.stringify(value);
+  for (const item of seeds) {
+    const at = serialized.indexOf(item);
+    assert.ok(at < 0, `seed ${item} leaked: ${serialized.slice(Math.max(0, at - 200), at + 120)}`);
+  }
+};
+const readSteps = (limit, read = { maxChars: 1200 }) => [
+  { type: 'open', url: url('/explore'), as: 'feed' },
+  { type: 'extract', session: '$feed', root: 'section.card', limit, fields, as: 'cards' },
+  { type: 'open_batch', from: '$cards', field: 'href', batchSize: limit, referrer: url('/explore'), read }
+];
+// Hand-write a run artifact (the shape an older build or a person could have left) and read it
+// back through the store, which must re-redact it without touching the file.
+const readLegacy = (context, runId, value) => {
+  const stateDir = mkdtempSync(join(tmpdir(), 'tab-ferre-legacy-'));
+  context.after(() => rmSync(stateDir, { recursive: true, force: true }));
+  mkdirSync(join(stateDir, 'runs'), { recursive: true, mode: 0o700 });
+  const path = join(stateDir, 'runs', `${runId}.json`);
+  writeFileSync(path, JSON.stringify(value), { mode: 0o600 });
+  const before = readFileSync(path, 'utf8');
+  return { read: createRunStore({ stateDir }).read(runId), path, before };
+};
+
+// AC-11 + AC-16 + AC-19 + S5 in one run: cards and read bodies carry seeds, a read fails with a
+// URL seed, and the read body also carries every non-credential field AC-16 must preserve.
+test('AC-11/16/19/S5: one digest run keeps codes/counts, redacts every seed and preserves ordinary fields', async context => {
+  const card = seed('card', 'T3a'), body = seed('read', 'T3b'), fail = seed('readfail', 'T3d');
+  const kept = ['statusCode=200', 'status_code=200', 'coupon_code=SAVE10', 'country_code=CN',
+    'sortKey=name', 'sort_key=name', 'sessionCount=3', 'session_count=3', 'keep=1', 'design=ok',
+    'author=alice', 'monkey=business', 'hasSecret=true', 'tokenCount=3', 'tokenType=opaque',
+    'tokenExpiry=2026-12-05T00:00:00Z', 'secretCount=0', 'secretDetected=false', 'cookieCount=2',
+    'authStatus=ok', 'sessionExpiresAt=2026-12-05T00:00:00Z'];
+  let reads = 0;
+  const f = fixture(context, {
+    bridgeOptions: {
+      rowHref: n => url(`/note/${n}`, `${card}-${n}`),
+      readText: `body token=${body} ${kept.join(' ')}`,
+      onRead: () => (++reads === 2
+        ? Object.assign(new Error(`read blocked at ${url('/detail/2', fail)}`), {
+          code: 'ACTION_FAILED', status: 409, details: { authorization: `Bearer ${fail}` }
+        })
+        : null)
+    }
+  });
+  const digest = await run(f, { steps: readSteps(3) });
+  // The injected read failure makes the run partial; redaction does not change that outcome.
+  assert.equal(digest.ok, false);
+  assert.equal(digest.partial, true);
+  assert.ok(digest.errors.every(item => typeof item.code === 'string'));
+  scan(digest, [card, body, fail]);
+  const artifact = JSON.parse(readFileSync(digest.artifact, 'utf8'));
+  scan(artifact, [card, body, fail]);
+  // Cards keep index/missing/valid; title/href are data.
+  assert.equal(digest.cards.length, 3);
+  assert.ok(digest.cards.every(item => Number.isInteger(item.index) && item.valid === true));
+  // Reads keep index/ok/code; the snippet is redacted before it is bounded.
+  assert.equal(digest.reads.length, 3);
+  assert.ok(digest.reads.every(item => Number.isInteger(item.index) && typeof item.ok === 'boolean'));
+  assert.ok(digest.reads.every(item => item.snippet.length <= 1201));
+  assert.match(digest.reads[0].snippet, /token=redacted/);
+  for (const item of kept) {
+    assert.ok(digest.reads[0].snippet.includes(item), `${item} was over-redacted in the snippet`);
+    assert.ok(readFileSync(digest.artifact, 'utf8').includes(item), `${item} was over-redacted in the artifact`);
+  }
+  assert.equal(digest.counts.extracted, 3);
+  assert.equal(digest.counts.opened, 4); // the feed plus three detail opens
+  assert.equal(digest.counts.read, 2); // the second read failed
+  // AC-19: the artifact keeps every key and array length; only string values change.
+  assert.deepEqual(Object.keys(artifact).sort(), [
+    'artifact', 'budget', 'budgetMs', 'cards', 'challenge', 'cooldownUntil', 'counts',
+    'detailNavigations', 'elapsedMs', 'errors', 'finishedAt', 'name', 'navigations',
+    'navigationsPerMinute', 'ok', 'partial', 'peakTabs', 'phases', 'profile', 'reads', 'reason',
+    'reasons', 'runId', 'steps'
+  ].sort());
+  assert.deepEqual([artifact.cards.length, artifact.steps.length, artifact.phases.length], [3, 3, 3]);
+  const batch = artifact.steps.find(step => step.name === 'open_batch-3').result;
+  assert.equal(batch.sessions.length, 3);
+  assert.deepEqual(Object.keys(batch.sessions[0]).sort(),
+    ['elapsedMs', 'id', 'index', 'ok', 'read', 'url'].sort());
+});
+
+test('AC-11: batch open and close failures keep their code and redact URL tokens', async context => {
+  const openToken = seed('ob', 'T3e'), closeToken = seed('cl', 'T3h');
+  let detailId;
+  const f = fixture(context, {
+    bridgeOptions: {
+      onOpen: (args, id) => {
+        if (/note\/2/.test(args.url))
+          return Object.assign(new Error(`open blocked at ${url('/note/2', openToken)}`), { code: 'ACTION_FAILED', status: 409 });
+        if (!/explore/.test(args.url)) detailId = id;
+        return null;
+      },
+      onClose: id => (id === detailId ? new Error(`close blocked at ${url('/detail/x', closeToken)}`) : { mode: 'closed' })
+    }
+  });
+  const digest = await run(f, { steps: [
+    { type: 'open', url: url('/explore'), as: 'feed' },
+    { type: 'open_batch', urls: [url('/note/1'), url('/note/2')], batchSize: 2, referrer: url('/explore'), as: 'opened' },
+    { type: 'close_batch', from: '$opened' }
+  ] });
+  const openError = digest.errors.find(item => item.type === 'open_batch' && !item.phase);
+  assert.ok(openError, JSON.stringify(digest.errors));
+  assert.equal(openError.code, 'ACTION_FAILED');
+  assert.ok(openError.failures.every(item => item.code === 'ACTION_FAILED'));
+  // Phase errors mirror the step error and stay redacted too.
+  assert.ok(digest.phases.find(item => item.type === 'open_batch').errors.length > 0);
+  const closeFailure = digest.errors.flatMap(item => item.failures || []).find(item => /close blocked/.test(item.error || ''));
+  assert.ok(closeFailure, JSON.stringify(digest.errors));
+  assert.equal(closeFailure.code, 'ACTION_FAILED');
+  assert.ok(!JSON.stringify(digest).includes(openToken));
+  assert.ok(!JSON.stringify(digest).includes(closeToken));
+  assert.ok(!readFileSync(digest.artifact, 'utf8').includes(closeToken));
+});
+
+test('AC-12: the artifact redacts read bodies, keeps protocol codes, and a details.code is data', async context => {
+  const readToken = seed('artr', 'T3l'), openToken = seed('dc', 'T3n');
+  // Run 1: every open succeeds, so the artifact carries a real bounded read body.
+  const reading = fixture(context, {
+    bridgeOptions: { rowHref: n => url(`/note/${n}`, `${readToken}-${n}`), readText: `keep=this body token=${readToken}` }
+  });
+  const artifact = JSON.parse(readFileSync((await run(reading, { steps: readSteps(1, { maxChars: 2000 }) })).artifact, 'utf8'));
+  scan(artifact, [readToken]);
+  const result = artifact.steps.find(step => step.type === 'open_batch').result;
+  // The body is redacted then re-bound to its original length, so the placeholder itself may
+  // be cut (`token=redacte`); what must never survive is the seed or a half-token prefix.
+  assert.match(result.sessions[0].read.text, /token=redact/);
+  assert.match(result.sessions[0].read.text, /keep=this/);
+  for (const key of ['index', 'id', 'ok', 'url', 'read']) assert.ok(key in result.sessions[0], key);
+  for (const key of ['title', 'url', 'text', 'readyState', 'truncated']) assert.ok(key in result.sessions[0].read, key);
+
+  // Run 2: a failing `open` keeps the producer's full envelope (code, hasSecret, details), where
+  // the two `code` meanings meet; the envelope code survives, the details.code is data.
+  const failing = fixture(context, {
+    bridgeOptions: { onOpen: () => Object.assign(new Error(`open blocked at ${url('/explore', openToken)}`), {
+      code: 'ACTION_FAILED', hasSecret: true,
+      details: { token: openToken, nested: { access_token: openToken }, authorization: `Bearer ${openToken}`, code: openToken, note: 'ok' }
+    }) }
+  });
+  const failed = await run(failing, { steps: [{ type: 'open', url: url('/explore'), as: 'feed' }] });
+  const stored = JSON.parse(readFileSync(failed.artifact, 'utf8'));
+  scan(stored, [openToken]);
+  const envelope = stored.errors.find(item => item.type === 'open');
+  assert.deepEqual([envelope.code, envelope.hasSecret, envelope.details.code], ['ACTION_FAILED', true, 'redacted']);
+  assert.equal(envelope.details.token, 'redacted');
+  assert.equal(envelope.details.nested.access_token, 'redacted');
+  assert.equal(envelope.details.authorization, 'redacted');
+  assert.equal(envelope.details.note, 'ok');
+  assert.equal(stored.steps.find(item => item.name === 'feed').code, 'ACTION_FAILED');
+});
+
+test('RES4 + AC-15: store.read redacts a hand-written artifact without touching it, and truncation follows redaction', () => {
+  const stateDir = mkdtempSync(join(tmpdir(), 'tab-ferre-runs-legacy-'));
+  try {
+    const store = createRunStore({ stateDir });
+    const runId = 'c'.repeat(36);
+    const value = seed('legacy', 'T3o');
+    const legacy = {
+      ok: false, partial: true, name: 'legacy', code: 'ACTION_FAILED', hasSecret: true,
+      errors: [{ step: 1, type: 'open_batch', code: 'ACTION_FAILED', error: `failed at ${url('/x', value)}` }],
+      cards: [{ index: 0, title: `card token=${value}`, href: url('/note/1', value), missing: [], valid: true }],
+      reads: [{ index: 0, title: `token=${value}`, url: url('/d', value), snippet: `token=${value}`, ok: true }],
+      steps: [{ index: 1, type: 'open_batch', name: 'b', ok: false, result: {
+        ok: false, code: 'ACTION_FAILED',
+        sessions: [{ index: 0, id: 'd'.repeat(36), ok: true, url: url('/d', value),
+          read: { title: `token=${value}`, url: url('/d', value), text: `token=${value}`, truncated: false } }],
+        failures: [{ session: 'e'.repeat(36), error: `close at ${url('/c', value)}`, code: 'ACTION_FAILED' }]
+      } }]
+    };
+    const path = join(stateDir, 'runs', `${runId}.json`);
+    mkdirSync(join(stateDir, 'runs'), { recursive: true, mode: 0o700 });
+    writeFileSync(path, JSON.stringify(legacy, null, 2), { mode: 0o600 });
+    const before = readFileSync(path, 'utf8');
+    const read = store.read(runId);
+    assert.ok(read, 'the legacy artifact is readable');
+    scan(read, [value]);
+    for (const text of [read.cards[0].title, read.reads[0].title, read.reads[0].snippet,
+      read.steps[0].result.sessions[0].read.text]) assert.match(text, /token=redacted/);
+    // Protocol fields are untouched.
+    assert.deepEqual([read.code, read.hasSecret, read.errors[0].code, read.steps[0].result.failures[0].code],
+      ['ACTION_FAILED', true, 'ACTION_FAILED', 'ACTION_FAILED']);
+    // Reading is a view: the file on disk keeps its original bytes.
+    assert.equal(readFileSync(path, 'utf8'), before);
+
+    // AC-15: a 600-char error and a 2040-char URL are redacted before they are cut.
+    const token = seed('trunc', 'T3p');
+    const message = `${'a'.repeat(450)} token=${token} ${'b'.repeat(200)}`;
+    const long = `https://fixture.test/x?note=${'a'.repeat(2000)}&access_token=${token}`;
+    const written = JSON.parse(readFileSync(store.write('f'.repeat(36), { ok: false,
+      reads: [{ index: 0, url: long, snippet: '', ok: true }],
+      errors: [{ step: 1, code: 'ACTION_FAILED', error: message }] }), 'utf8'));
+    assert.equal(written.errors[0].error.length, 500);
+    assert.ok(!written.errors[0].error.includes(token));
+    assert.equal(written.errors[0].code, 'ACTION_FAILED');
+    assert.match(written.reads[0].url, /access_token=redacted/);
+    assert.ok(!written.reads[0].url.includes(token));
+  } finally { rmSync(stateDir, { recursive: true, force: true }); }
+});
+
+test('C2: two concurrent workflows write separate artifacts, each without the other seed', async context => {
+  const first = seed('c2a', 'T3u'), second = seed('c2b', 'T3v');
+  const make = (token) => fixture(context, { bridgeOptions: {
+    rowHref: n => url(`/note/${n}`, `${token}-${n}`), readText: `body token=${token}` } });
+  const [a, b] = await Promise.all([run(make(first), { steps: readSteps(2) }), run(make(second), { steps: readSteps(2) })]);
+  assert.notEqual(a.runId, b.runId);
+  const artA = readFileSync(a.artifact, 'utf8'), artB = readFileSync(b.artifact, 'utf8');
+  assert.ok(!artA.includes(first) && !artB.includes(second));
+  // No cross-write: each artifact contains only its own (redacted) run.
+  assert.ok(artA.includes(a.runId) && artB.includes(b.runId));
+  assert.ok(!artA.includes(b.runId) && !artB.includes(a.runId));
+});
+
+// B1: the digest error envelope has the S4 schema. A producer `details`/`hasSecret` must not
+// widen it: the digest drops `details` and keeps the producer's `hasSecret` and `code`, while
+// the artifact keeps the same envelope with `details` data-mode.
+test('B1: digest errors keep code/hasSecret but never add details; the artifact keeps details redacted', async context => {
+  const token = seed('b1', 'T3x');
+  const f = fixture(context, {
+    bridgeOptions: { onOpen: () => Object.assign(new Error(`open blocked at ${url('/explore', token)}`), {
+      code: 'ACTION_FAILED', hasSecret: true,
+      details: { token, nested: { access_token: token }, code: token, note: 'ok' }
+    }) }
+  });
+  const digest = await run(f, { steps: [{ type: 'open', url: url('/explore'), as: 'feed' }] });
+  scan(digest, [token]);
+  const error = digest.errors.find(item => item.type === 'open');
+  assert.deepEqual(Object.keys(error).sort(), ['code', 'error', 'hasSecret', 'step', 'type']);
+  assert.deepEqual([error.code, error.hasSecret], ['ACTION_FAILED', true]);
+  // A phase error list is the same digest schema.
+  for (const phase of digest.phases) for (const item of phase.errors || [])
+    assert.equal(Object.hasOwn(item, 'details'), false);
+  // The artifact is the full envelope: `details` survives with its sensitive values redacted.
+  const stored = JSON.parse(readFileSync(digest.artifact, 'utf8'));
+  scan(stored, [token]);
+  const envelope = stored.errors.find(item => item.type === 'open');
+  assert.equal(envelope.details.code, 'redacted');
+  assert.equal(envelope.details.token, 'redacted');
+  assert.equal(envelope.details.nested.access_token, 'redacted');
+  assert.equal(envelope.details.note, 'ok');
+  assert.deepEqual([envelope.code, envelope.hasSecret], ['ACTION_FAILED', true]);
+
+  // `workflow_status` after a restart reads the artifact from disk, so it must apply the same
+  // digest view: the artifact keeps `details`, the status reply is a digest and must not.
+  const reopened = createWorkflow({
+    workspace: f.workspace, safety: f.safety, stateDir: f.stateDir,
+    now: f.now, ownerForRun: () => owner
+  });
+  const status = reopened.status(digest.runId);
+  assert.equal(status.state, 'done');
+  scan(status, [token]);
+  const readBack = status.errors.find(item => item.type === 'open');
+  assert.deepEqual(Object.keys(readBack).sort(), ['code', 'error', 'hasSecret', 'step', 'type']);
+  assert.deepEqual([readBack.code, readBack.hasSecret], ['ACTION_FAILED', true]);
+  for (const phase of status.phases) for (const item of phase.errors || [])
+    assert.equal(Object.hasOwn(item, 'details'), false, 'status phases must not carry details');
+});
+
+// B2: `readMany`'s top-level error is a producer error too. A guard message carrying the page
+// URL must be redacted in the digest, not only in the artifact written later.
+test('B2: a readMany top-level error with a URL token is redacted in the digest', async context => {
+  const token = seed('b2', 'T3y');
+  const f = fixture(context, { bridgeOptions: { rowHref: n => url(`/note/${n}`, `card-${n}`) } });
+  const original = f.workspace.readMany;
+  f.workspace.readMany = async (actor, args) => ({
+    ok: false, count: args.sessions.length, concurrency: 1, elapsedMs: 1, errors: args.sessions.length,
+    stopped: true, code: 'ACTION_FAILED',
+    error: `read halted at ${url('/detail/x', token)}`,
+    results: args.sessions.map((id, index) => ({
+      index, session: id, ok: false, code: 'ACTION_FAILED', elapsedMs: 1,
+      error: `item at ${url('/detail/y', token)}`
+    }))
+  });
+  try {
+    const digest = await run(f, { steps: [
+      { type: 'open', url: url('/explore'), as: 'feed' },
+      { type: 'extract', session: '$feed', root: 'section.card', limit: 1, fields, as: 'cards' },
+      { type: 'open_batch', from: '$cards', field: 'href', batchSize: 1, referrer: url('/explore'), read: { maxChars: 200 } }
+    ] });
+    scan(digest, [token]);
+    const readError = digest.errors.find(item => item.type === 'open_batch' && item.phase === 'read');
+    assert.ok(readError, JSON.stringify(digest.errors));
+    assert.match(readError.error, /xsec_token=redacted/);
+    assert.ok(!readError.error.includes(token));
+    assert.equal(readError.code, 'ACTION_FAILED');
+    assert.ok(readError.failures.every(item => item.code === 'ACTION_FAILED' && !item.error.includes(token)));
+  } finally { f.workspace.readMany = original; }
+});
+
+// B3: an unknown field is still key-aware. Extract fields are user-named, so `token`,
+// `access_token` and `code` are data in cards/rows; an old artifact may also carry them on
+// reads/errors/phases/root.
+test('B3: sensitive keys in cards, rows and an old artifact are redacted by key, not only by value', async context => {
+  const token = seed('b3', 'T3z');
+  const customFields = {
+    href: { selector: 'a.title', kind: 'attr', attribute: 'href' },
+    token: { selector: '.t', kind: 'text' },
+    access_token: { selector: '.t', kind: 'text' },
+    code: { selector: '.t', kind: 'text' },
+    title: { selector: 'a.title', kind: 'text' }
+  };
+  const f = fixture(context, { bridgeOptions: { rowHref: n => url(`/note/${n}`, `card-${n}`) } });
+  const extract = f.workspace.perform;
+  f.workspace.perform = async (actor, session, action, args, options) => {
+    const result = await extract(actor, session, action, args, options);
+    if (action !== 'extract') return result;
+    return { ...result, rows: result.rows.map(row => ({ ...row, token, access_token: token, code: token })) };
+  };
+  try {
+    const digest = await run(f, { steps: [
+      { type: 'open', url: url('/explore'), as: 'feed' },
+      { type: 'extract', session: '$feed', root: 'section.card', limit: 1, fields: customFields, as: 'cards' },
+      { type: 'open_batch', from: '$cards', field: 'href', batchSize: 1, referrer: url('/explore') }
+    ] });
+    scan(digest, [token]);
+    const card = digest.cards[0];
+    assert.deepEqual([card.token, card.access_token, card.code], ['redacted', 'redacted', 'redacted']);
+    assert.equal(card.valid, true);
+    const artifact = JSON.parse(readFileSync(digest.artifact, 'utf8'));
+    scan(artifact, [token]);
+    const row = artifact.steps.find(step => step.type === 'extract').result.rows[0];
+    assert.deepEqual([row.token, row.access_token, row.code], ['redacted', 'redacted', 'redacted']);
+  } finally { f.workspace.perform = extract; }
+
+  // Old artifact: unknown sensitive keys on the read side are redacted too, and `reads[].code`
+  // stays a protocol field (§3.2.11) while its unknown sensitive keys do not.
+  const { read } = readLegacy(context, 'a1'.repeat(18), {
+    ok: true, token,
+    cards: [{ index: 0, valid: true, token, access_token: token, code: token }],
+    reads: [{ index: 0, ok: true, token, access_token: token, code: 'ACTION_FAILED' }],
+    errors: [{ step: 1, type: 'open', code: 'ACTION_FAILED', token, access_token: token }],
+    phases: [{ name: 'p', token, errors: [{ code: 'ACTION_FAILED', token, access_token: token }] }],
+    steps: [{ index: 1, type: 'extract', ok: true, result: { rows: [{ index: 0, token, access_token: token }] } }]
+  });
+  assert.ok(read, 'the legacy artifact is readable');
+  scan(read, [token]);
+  assert.deepEqual([read.token, read.cards[0].token, read.cards[0].access_token, read.cards[0].code],
+    ['redacted', 'redacted', 'redacted', 'redacted']);
+  assert.deepEqual([read.reads[0].token, read.reads[0].access_token, read.reads[0].code],
+    ['redacted', 'redacted', 'ACTION_FAILED']);
+  assert.deepEqual([read.errors[0].token, read.errors[0].access_token], ['redacted', 'redacted']);
+  assert.deepEqual([read.phases[0].token, read.phases[0].errors[0].token], ['redacted', 'redacted']);
+  assert.deepEqual([read.steps[0].result.rows[0].token, read.steps[0].result.rows[0].access_token],
+    ['redacted', 'redacted']);
+});
+
+// B4: a field named after an Object.prototype member must be copied as an ordinary own
+// property — never invoked as a handler, never dropped, never mutating a prototype.
+test('B4: prototype-named fields are safe in a live workflow and in an old artifact', async context => {
+  const f = fixture(context, { bridgeOptions: { rowHref: n => url(`/note/${n}`, `card-${n}`) } });
+  const extract = f.workspace.perform;
+  f.workspace.perform = async (actor, session, action, args, options) => {
+    const result = await extract(actor, session, action, args, options);
+    if (action !== 'extract') return result;
+    // These come from the page, not the workflow's field table, and must survive verbatim.
+    return { ...result, rows: result.rows.map(row => ({
+      ...row, toString: 'PAGE-TEXT', valueOf: 'PAGE-VALUE', hasOwnProperty: 'PAGE-OWN'
+    })) };
+  };
+  try {
+    const digest = await run(f, { steps: [
+      { type: 'open', url: url('/explore'), as: 'feed' },
+      { type: 'extract', session: '$feed', root: 'section.card', limit: 1, fields, as: 'cards' }
+    ] });
+    assert.equal(digest.ok, true, JSON.stringify(digest.errors));
+    const card = digest.cards[0];
+    assert.deepEqual([card.toString, card.valueOf, card.hasOwnProperty],
+      ['PAGE-TEXT', 'PAGE-VALUE', 'PAGE-OWN']);
+    assert.equal(Object.getPrototypeOf(card), Object.prototype);
+    assert.equal(({}).polluted, undefined);
+  } finally { f.workspace.perform = extract; }
+
+  const seedValue = seed('b4', 'T3w');
+  // A computed `__proto__` key is an own data property; a literal one would set the object's
+  // prototype and never reach JSON, which is the bug this fixture has to exercise.
+  const { read } = readLegacy(context, 'b4'.repeat(18), {
+    ok: true,
+    cards: [{ index: 0, valid: true, ['__proto__']: { polluted: 'YES' }, constructor: seedValue, toString: 'PAGE-TEXT' }],
+    errors: [{ step: 1, code: 'ACTION_FAILED', valueOf: 'PAGE-VALUE', hasOwnProperty: 'PAGE-OWN' }]
+  });
+  // The whole artifact must stay readable: a prototype key may not throw out of the adapter.
+  assert.ok(read, 'an artifact with prototype-named fields is readable');
+  assert.equal(({}).polluted, undefined);
+  assert.equal(Object.getPrototypeOf(read.cards[0]), Object.prototype);
+  assert.ok(Object.hasOwn(read.cards[0], '__proto__'));
+  assert.equal(read.cards[0].toString, 'PAGE-TEXT');
+  assert.equal(read.errors[0].valueOf, 'PAGE-VALUE');
+  assert.equal(read.errors[0].hasOwnProperty, 'PAGE-OWN');
+});
+
+// B5: the artifact read body is truncated first, then redacted, then re-bound to the truncated
+// length. A short body may not grow, and a body at the budget may not exceed it. This stubs
+// `readMany` to return a raw page body, because the real T2 `readMany` redacts and truncates
+// before the workflow sees the text — the live path would never exercise `artifactText`.
+test('B5: artifact read.text never grows past its truncated length', async context => {
+  const f = fixture(context, { bridgeOptions: { rowHref: n => url(`/note/${n}`, `card-${n}`) } });
+  const original = f.workspace.readMany;
+  try {
+    for (const [size, maxChars] of [[101, 200], [200, 200], [5000, 200]]) {
+      // The space gives `token` a key boundary; glued to the filler it is one long identifier.
+      const raw = `${'D'.repeat(size - 8)} token=a`;
+      f.workspace.readMany = async (actor, args) => ({
+        ok: true, count: args.sessions.length, concurrency: 1, elapsedMs: 1, errors: 0,
+        results: args.sessions.map((id, index) => ({
+          index, session: id, ok: true, elapsedMs: 1,
+          title: 'T', url: url('/detail/x'), text: raw, readyState: 'complete', truncated: false
+        }))
+      });
+      const digest = await run(f, { steps: readSteps(1, { maxChars }) });
+      const stored = JSON.parse(readFileSync(digest.artifact, 'utf8'))
+        .steps.find(step => step.type === 'open_batch').result.sessions[0].read.text;
+      // 101/200 keep their raw length; 5000 is capped at maxChars. Never larger than either.
+      assert.equal(stored.length, Math.min(size, maxChars), `${size}-char raw body became ${stored.length}`);
+      assert.ok(!stored.includes('token=a'), `${size}-char body kept the raw token`);
+    }
+  } finally { f.workspace.readMany = original; }
+});
+
+// Hardening: `rawHrefs`/`_raws` are raw-URL isolation keys and must never leave the workflow,
+// even when an old or hand-written artifact still carries them.
+test('hardening: rawHrefs and _raws are dropped from an old artifact', context => {
+  const token = seed('raw', 'T3q');
+  const { read } = readLegacy(context, 'c5'.repeat(18), {
+    ok: true, _raws: { x: token },
+    cards: [{ index: 0, valid: true, rawHrefs: { href: url('/x', token) }, _raws: { x: token } }]
+  });
+  assert.ok(read);
+  scan(read, [token]);
+  assert.equal(Object.hasOwn(read, '_raws'), false);
+  assert.equal(Object.hasOwn(read.cards[0], 'rawHrefs'), false);
+  assert.equal(Object.hasOwn(read.cards[0], '_raws'), false);
+});
+
+// H1: a malformed old artifact may carry a non-string read.text/read.url. The schema for both
+// is a string, so the whole value fails closed instead of being guessed as data: `redactDeep`
+// only redacts sensitive keys and would leak a bare high-entropy value under `{ nested: ... }`.
+// `null` and a missing key keep their missing semantics.
+test('H1: non-string read.text and read.url fail closed in reads[] and in step sessions', context => {
+  const top = seed('h1top', 'T3q'), step = seed('h1step', 'T3r'), normal = seed('h1str', 'T3s');
+  const { read } = readLegacy(context, 'd5'.repeat(18), {
+    ok: true,
+    reads: [
+      { index: 0, ok: true, text: { nested: top }, url: { nested: top } },
+      { index: 1, ok: true, text: `token=${normal}`, url: url('/d', normal) },
+      { index: 2, ok: true, text: null },
+      { index: 3, ok: true }
+    ],
+    steps: [{ index: 1, type: 'open_batch', name: 'b', ok: true, result: { ok: true, sessions: [
+      { index: 0, id: 'd'.repeat(36), ok: true, url: url('/d'),
+        read: { title: 'T', url: { nested: step }, text: { nested: step }, truncated: false } }
+    ] } }]
+  });
+  assert.ok(read, 'a malformed artifact with non-string read fields stays readable');
+  scan(read, [top, step, normal]);
+  // Whole value fails closed: no object shape survives to be guessed.
+  assert.equal(read.reads[0].text, 'redacted');
+  assert.equal(read.reads[0].url, 'redacted');
+  assert.equal(read.steps[0].result.sessions[0].read.text, 'redacted');
+  assert.equal(read.steps[0].result.sessions[0].read.url, 'redacted');
+  // The normal string path is unchanged: redact, then keep the protocol fields.
+  assert.match(read.reads[1].text, /token=redacted/);
+  assert.match(read.reads[1].url, /^https:\/\/fixture\.test\/d\?xsec_token=redact/);
+  // `null` and missing stay missing instead of becoming a redaction placeholder.
+  assert.equal(read.reads[2].text, null);
+  assert.equal(Object.hasOwn(read.reads[2], 'url'), false);
+  assert.equal(Object.hasOwn(read.reads[3], 'text'), false);
+  assert.equal(read.reads[2].ok, true);
+  assert.equal(read.reads[3].index, 3);
 });
