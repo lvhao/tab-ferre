@@ -4,7 +4,7 @@ import { connect, createServer } from 'node:net';
 import { join } from 'node:path';
 import { setTimeout as wait } from 'node:timers/promises';
 import { Archive } from './archive.js';
-import { home, hostSocketPath, protocolVersion, root } from './config.js';
+import { home, hostSocketPath, packageVersion, protocolVersion, root } from './config.js';
 import { codes, fail } from './errors.js';
 import { createFrameDecoder, encodeFrame } from './framing.js';
 import { lifecyclePolicy } from './lifecycle.js';
@@ -59,6 +59,9 @@ export async function nativeHost({
   const rpc = createRpc({ workspace, workflow });
   const status = () => ({
     online: true, ...workspace.status(), pid: process.pid, root, build,
+    // The host's own version and protocol, so a client that is refused can still see what it
+    // was talking to. `status` is the only action allowed across a protocol mismatch.
+    hostVersion: packageVersion, hostProtocol: protocolVersion,
     node: process.execPath, transport: 'native', pending, maintenance: Boolean(reservation())
   });
   function reservation() {
@@ -76,8 +79,16 @@ export async function nativeHost({
       const reply = body => { try { socket.write(encodeFrame({ id, ...body })); } catch {} };
       try {
         if (message.action === 'status') return reply({ value: status() });
-        if ((message.protocol ?? 1) !== protocolVersion)
-          throw fail('Client and host protocols differ; ask the agent to update TabFerre', 503, codes.VERSION_MISMATCH);
+        // Releases before negotiation was added sent no protocol; they are protocol 1, which a
+        // protocol-2 host must refuse. Only `status` above crosses this gate.
+        const protocol = message.protocol ?? 1;
+        if (protocol !== protocolVersion) {
+          const error = fail('Client and host protocols differ; ask the agent to update TabFerre', 503, codes.VERSION_MISMATCH);
+          // Integers only: a missing protocol is the legacy 1 the gate compared against, and a
+          // hostile value is reported as null rather than echoed as text.
+          error.details = { expected: protocolVersion, received: Number.isInteger(protocol) ? protocol : null };
+          throw error;
+        }
         if (typeof message.owner !== 'string' || !ownerPattern.test(message.owner))
           throw fail('Missing client identity', 403, codes.FORBIDDEN);
         if (message.action === 'maintenance') {

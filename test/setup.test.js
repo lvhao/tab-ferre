@@ -33,7 +33,7 @@ test('agent setup installs and smoke-checks the real runtime, then returns exact
     const manifest = JSON.parse(readFileSync(join(directory, 'NativeMessagingHosts', 'com.tabferre.host.json')));
     assert.deepEqual(manifest.allowed_origins, [`chrome-extension://${id}/`]);
     const { stdout } = await exec(result.mcp.command, [result.mcp.args[0], 'verify-runtime'], { timeout: 15000 });
-    assert.equal(JSON.parse(stdout).protocol, 1);
+    assert.equal(JSON.parse(stdout).protocol, 2);
 
     const before = readFileSync(join(result.runtime, 'runtime.json'), 'utf8');
     const busy = async action => {

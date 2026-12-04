@@ -28,8 +28,14 @@ export class NativeBridge {
       // Releases before negotiation was added used protocol 1 implicitly.
       const protocol = message.protocol ?? 1;
       if (protocol !== protocolVersion) {
-        this.error = { code: codes.VERSION_MISMATCH, message: 'Extension and host protocols differ; update TabFerre' };
-        this.send({ type: 'incompatible', ...this.error, protocol: protocolVersion });
+        this.error = {
+          code: codes.VERSION_MISMATCH, message: 'Extension and host protocols differ; update TabFerre',
+          // `protocol` is the host's protocol; `received` is the peer's, or null when it was
+          // missing or not an integer. Both ride on `status.extensionError` so a refused pair
+          // is diagnosable. A hostile value is never echoed.
+          protocol: protocolVersion, received: Number.isInteger(message.protocol) ? message.protocol : null
+        };
+        this.send({ type: 'incompatible', ...this.error });
         return;
       }
       this.ws = { native: true };

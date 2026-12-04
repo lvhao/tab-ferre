@@ -1,6 +1,6 @@
 {
   "name": "tab-ferre",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Let your agent work in the Chrome you already use — and step in only where a human is needed.",
   "type": "module",
   "keywords": [
@@ -37,7 +37,7 @@
     "win32"
   ],
   "tabFerre": {
-    "protocol": 1
+    "protocol": 2
   },
   "scripts": {
     "setup": "node bin/tab-ferre.js setup",

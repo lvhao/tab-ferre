@@ -24,6 +24,10 @@ const handlers = {
     item.url ? `打开 ${item.url}，点击「添加到 Chrome」并确认权限。` : '在 Chrome 应用商店安装 TabFerre 扩展。'
   ],
   RELOAD_UNPACKED_EXTENSION: () => ['在 chrome://extensions 重新加载 TabFerre，让更新的扩展文件生效。'],
+  UPDATE_STORE_EXTENSION: item => [
+    item.url ? `打开 ${item.url}，更新 TabFerre 扩展（或在 chrome://extensions 点「更新」）。` : '在 Chrome 应用商店更新 TabFerre 扩展。',
+    '扩展与本地程序的协议版本不一致，必须更新扩展后才能继续。'
+  ],
   HOST_RECONNECTING: () => ['等待 Chrome 重新连接本机服务，然后重新运行 setup 或 doctor 确认。']
 };
 

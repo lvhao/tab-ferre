@@ -464,6 +464,10 @@ steps:
 - **对话框与诊断**：`alert` 与 `beforeunload` 自动接受以避免阻塞；`confirm` 和 `prompt` 可通过 `dialog` 检查、接受或取消。console 与未捕获错误保留有界历史。网络请求体、HAR、trace 和 profiler 不属于核心浏览接口。
 - **数据留存**：macOS/Linux 上状态根目录 `~/.tab-ferre` 为 `0700`，凭据、状态与截图文件为 `0600`；Windows 上这些文件继承用户配置目录的 ACL。动作日志不保存填入的参数，但**标题和 AX 名称本身可能包含敏感信息**。每会话保留最近 300 条动作；活动会话默认全局上限为 20（随每轮上限推导），已关闭归档最多保留 20 个。不会把动作日志上传到远程服务。清理某一归档：先关闭标签，再删除 `sessions/` 下对应 ID 的目录。
 - **断线与恢复**：扩展断线或 debugger 分离时退回人工控制，不自动重放命令；重连后使用扩展持有的标签映射对账。单条命令超时只让该命令失败，不会断开扩展连接；扩展在服务重启或网络中断后自动重连。离线时 `inspect` 可能返回最近状态。Chrome 重启使会话内绑定失效，服务不会认领通过历史记录恢复的普通标签。不要在控制台调试标签的同时让 Agent 操作。
+- **协议门**：host 与扩展协商协议号（当前 `2`）。host 从 `package.json` 的 `tabFerre.protocol` 读取（`src/config.js`）；扩展唯一的字面量在 `extension/protocol.js`，测试断言两者相等。同一协议内发行版本号可以不同。任何混用都会被明确拒绝：0.2.0 扩展（协议 1）会收到 `incompatible {code: "VERSION_MISMATCH", protocol: 2, received: 1}` 且永远收不到 `ready`；0.2.0 客户端除 `status` 外的每个 action 都返回 `503 VERSION_MISMATCH` 与 `details {expected: 2, received: 1}`。`status` 仍会应答，并新增 `hostVersion`/`hostProtocol` 与 `extensionProtocol` 并列，被拒的一方能看到双方版本。被拒后扩展保持离线、不忙轮询；重载（开发版）或更新（商店版）扩展后才会重新握手。
+- **跨协议升级**：自动更新不会跨协议（`src/update.js` 拒绝协议不同的 release）。升级方式是运行 `npx -y tab-ferre@latest setup --json`：0.3.0 安装器通过一次性的 protocol-1 `maintenance` 预留停掉 0.2.0 host（begin、commit、abort 全程复用协议 1；不涉及其他 action，也不放宽 host），激活新运行时，然后返回 `state: "needs_human"` 与 `RELOAD_UNPACKED_EXTENSION`（开发版）或 `UPDATE_STORE_EXTENSION`（商店版），因为仍在运行的旧扩展会被拒绝。重载扩展后再运行 `doctor`。该回退在 0.4.0 移除。
+- **无状态迁移**：0.2.0 的 `sessions/*/state.json` 原样加载（字段集一致，新增字段可选）；inventory 对账把旧记录转为 `closed`，不重写任何文件。0.2.0 没有 `runs/` artifact。重载扩展会清空 Chrome 的会话标签绑定，因此升级前打开的会话都会变 `closed`，需要重新 `open`。
+- **回滚边界**：保留的 `runtime.previous` 只回滚本地程序，不回滚已经重载到 0.3.0 的扩展。若 0.3.0 启动失败、launcher 恢复 0.2.0，而人已加载 0.3.0 扩展，同样会被协议门拒绝；恢复方式是再跑一次 0.2.0 的 `setup` 重写扩展文件并重载。`doctor` 会同时显示两边协议。
 - **部署**：`TAB_FERRE_HOME` 可覆盖状态目录。host 不使用网络端口，每个 host 同时只接受一个扩展连接。使用日常普通窗口；不支持隐身模式。Arc、Brave 和其他 Chromium 分支未经认证。Windows 上的 native host 注册在当前用户 `HKCU` 下，覆盖 Chrome、Edge、Brave 和 Chromium，使用 `.cmd` launcher，不需要管理员权限。不要用于批量抓取或绕过站点风控。
 
 ## 常见问题
@@ -475,9 +479,10 @@ steps:
 | 扩展未连接，或提示需要更新连接信息 | 运行 status、doctor 检查，也可交给 Agent 处理。确认正确 Chrome 配置文件中已安装并启用扩展；开发版可重新加载，仍失败时运行 setup 修复 native host。只启用一个 TabFerre 扩展实例。 |
 | 安装提示 `UPDATE_BUSY` | 等其他安装结束或当前浏览器任务完成后重试，不强制关闭其他 Agent 或人工接管的标签。 |
 | 升级旧版提示 `HOST_MIGRATION_REQUIRED` | 任务结束后退出 Chrome，在 Chrome 关闭时运行 setup，完成后再打开 Chrome 验证。 |
+| setup 或 doctor 提示 `VERSION_MISMATCH`，或 setup 要求重载/更新扩展 | 扩展与本地程序协议不一致。开发版在 `chrome://extensions` 重新加载，商店版更新扩展，然后重跑 `doctor`。`status` 同时显示 `hostProtocol` 与 `extensionProtocol`，`doctor` 的 `extension-protocol` 项会给出双方协议号。无法就地升级的旧 host 会返回 `HOST_MIGRATION_REQUIRED`。 |
 | 需要彻底移除 TabFerre | 运行 `tab-ferre uninstall`；有活动任务时先结束任务。完成后在 `chrome://extensions` 移除扩展并重启 Chrome；全局安装再运行 `npm uninstall -g tab-ferre`。 |
 | Node 版本不足或安装时记录的路径失效 | 手动准备符合要求的 Node，或交给 Agent 处理，再运行 setup 更新 host 与 MCP 的绝对路径；当前不会自动升级系统 Node。 |
-| 不确定哪里没配好 | 运行 `tab-ferre doctor`，按未通过项给出的命令处理；它会检查 Node、构建、扩展连接、扩展文件、native host 和 skill。 |
+| 不确定哪里没配好 | 运行 `tab-ferre doctor`，按未通过项给出的命令处理；它会检查 Node、构建、扩展连接、扩展协议、扩展文件、native host 和 skill。 |
 | Chrome 限制了网页访问 | 在 Chrome 的扩展详情中将「网站访问权限」设为「在所有网站上」。 |
 | 服务无法启动 | 查看 `~/.tab-ferre/host.log`；自定义状态目录时看该目录下的同名文件。 |
 | 为什么直接 `read` 的正文没有 redact？ | redact 覆盖 host 生成的数据（批量 snippet、digest、artifact、错误与日志）。直接 `read` 返回的是你要求读取的页面本身，可能含敏感信息，请按不可信数据处理。 |
@@ -489,7 +494,7 @@ steps:
 
 能力层与这些模块并列：`src/many.js` 负责批量上限、ramp 和 `mapLimit`；`src/redact.js` 负责所有出口共用的凭据规则；`src/safety.js` 负责档位、pacing token bucket、host 全局 120/分钟窗口、stop-all 和持久化 24 小时冷却；`src/workflow.js` 负责声明式 DSL、运行 digest 和 `runs/` artifact 存储；`src/workspace.js` 在原有单会话路径之上提供 `readMany`/`closeMany`/`openMany`。`scripts/bench.js` 是本地 R1/G fixture 基准（`npm run bench`）：它让生产 workflow、safety、workspace 模块跑在内存 bridge 上，不触网、不启动 Chrome；计时反映调度、pacing、批处理和 digest 成本（页面延迟为模拟值），不代表真实站点耗时。
 
-安装与更新由 `src/setup.js`、`src/update.js` 编排，`src/runtime.js` 负责暂存、切换和恢复运行时，`src/install-state.js` 负责安装锁。JSON 读取和私有文件的原子写入统一在 `src/files.js`；稳定启动器 `src/native-launcher.cjs` 保持独立，以便在运行时无法加载时恢复旧版。Node 端协议号由 `src/config.js` 从 `package.json` 的 `tabFerre.protocol` 读取；扩展协议通过测试检查一致性。
+安装与更新由 `src/setup.js`、`src/update.js` 编排，`src/runtime.js` 负责暂存、切换和恢复运行时，`src/install-state.js` 负责安装锁。JSON 读取和私有文件的原子写入统一在 `src/files.js`；稳定启动器 `src/native-launcher.cjs` 保持独立，以便在运行时无法加载时恢复旧版。协议号有两个来源，由测试保持相等：host 端 `src/config.js` 从 `package.json` 的 `tabFerre.protocol` 读取，扩展端 `extension/protocol.js` 是唯一字面量。`src/client.js` 只在 `maintenance` 上接受 `{protocol}` 覆盖，供安装器在跨协议升级时停掉 0.2.0 host。
 
 扩展侧 `extension/managed-tabs.js` 统一拥有后台标签的串行操作、等待、驱动生命周期、文档校验、控件隐藏恢复和控制权切换；`command.js` 拥有单次执行的时限、浏览器调用失效和有界清理，`input.js` 统一焦点输入与元素输入的键码、IME 分段、节奏和单事件时限；`connection.js` 负责通过 native messaging 自动连接与消息传递，`worker.js` 是扩展启动入口。命令超时后先退出旧执行、清理输入窗口和观察控件，再交给下一条命令；已经发送到 Chrome 的动作仍可能执行，需重新观察。等待只重试文档加载中的观察，验证码、文档变化等错误立即传播。验证码交接保留标签的串行队列位置，使用独立且有界的命令预算；调试连接释放或页面控制权切换失败时，明确报告交接未确认。动作清单集中在 `src/actions.js`，MCP 工具、Skill 允许清单和扩展动作集合由 `test/actions.test.js` 校验一致。标签状态通过 module 的操作与清单 interface 观察，内部集合和 CDP 编排不向调用方开放。
 

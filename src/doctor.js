@@ -74,12 +74,24 @@ export async function doctor({
       extensionOk ? undefined : '打开 Chrome，在 chrome://extensions 重新加载 TabFerre；确认扩展装在当前 Chrome 配置文件'));
   }
 
-  if (native?.mode === 'store') {
-    const compatible = !status?.extensionProtocol || status.extensionProtocol === protocolVersion;
-    checks.push(check('extension-protocol', compatible,
-      compatible ? '商店版扩展按协议兼容性检查，发布版本号可以不同' : '扩展与本地程序的协议不兼容',
-      compatible ? undefined : '让 Agent 更新扩展与本地程序'));
-  } else {
+  // Check the protocol in both modes. A version-mismatch error is a failure even though
+  // `extensionProtocol` is null (the host never recorded a compatible peer); a host with no
+  // extension at all is "unknown", not a failure. Detail always names both sides.
+  const protocolMismatch = status?.extensionError?.code === 'VERSION_MISMATCH';
+  const connectedProtocol = status?.extensionProtocol;
+  const protocolKnown = protocolMismatch || Number.isInteger(connectedProtocol);
+  const protocolOk = protocolKnown && !protocolMismatch && connectedProtocol === protocolVersion;
+  const received = protocolMismatch ? status.extensionError?.received ?? null : connectedProtocol;
+  const expectedProtocol = Number.isInteger(status?.hostProtocol) ? status.hostProtocol : protocolVersion;
+  checks.push(check('extension-protocol', protocolKnown ? protocolOk : true,
+    protocolKnown
+      ? protocolOk
+        ? `扩展协议 ${connectedProtocol}，本地程序协议 ${expectedProtocol}`
+        : `扩展协议 ${received ?? '未知'}，本地程序协议 ${expectedProtocol}`
+      : '扩展未连接，协议未知',
+    protocolKnown && !protocolOk ? '让 Agent 更新扩展与本地程序；解压开发版需在 chrome://extensions 重新加载' : undefined));
+
+  if (native?.mode !== 'store') {
     const stale = extensionFiles.filter(name => digest(join(source, 'extension', name)) !== digest(join(extensionDir, name)));
     checks.push(check('extension-files', stale.length === 0,
       stale.length ? `扩展目录有 ${stale.length} 个文件与源码不一致：${stale.slice(0, 4).join('、')}${stale.length > 4 ? '…' : ''}` : '扩展文件与本机源码一致',

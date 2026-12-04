@@ -75,12 +75,58 @@ test('store installs check the installed build and protocol without requiring un
     const result = await doctor({
       homeDir, extensionDir, call: async () => ({
         online: true, pid: 42, build: 'installed-build', extension: true,
-        extensionVersion: '8.0.0', extensionProtocol: 1
+        extensionVersion: '8.0.0', extensionProtocol: 2, hostProtocol: 2
       })
     });
     assert.equal(result.ok, true, JSON.stringify(result.checks));
     assert.equal(result.checks.some(item => item.name === 'extension-files'), false);
     assert.equal(result.checks.find(item => item.name === 'extension-protocol').ok, true);
+  } finally { rmSync(homeDir, { recursive: true, force: true }); }
+});
+
+test('a version mismatch fails extension-protocol in both modes with expected/received', async () => {
+  const { homeDir, extensionDir } = fixture();
+  try {
+    const mismatch = {
+      online: true, pid: 42, build: buildId(), transport: 'native',
+      extension: false, extensionVersion: null, extensionProtocol: null,
+      hostVersion: '0.3.0', hostProtocol: 2,
+      extensionError: { code: 'VERSION_MISMATCH', message: 'Extension and host protocols differ', received: 1 }
+    };
+    // Unpacked mode.
+    const unpacked = await doctor({ call: async () => mismatch, homeDir, extensionDir });
+    const check = unpacked.checks.find(item => item.name === 'extension-protocol');
+    assert.equal(check.ok, false);
+    assert.match(check.detail, /1/);
+    assert.match(check.detail, /2/);
+    assert.equal(unpacked.ok, false);
+
+    // Store mode: the same check must exist and fail, not be skipped.
+    const markerPath = join(homeDir, 'native.json');
+    const native = JSON.parse(readFileSync(markerPath));
+    writeFileSync(markerPath, JSON.stringify({ ...native, mode: 'store' }));
+    const store = await doctor({ call: async () => mismatch, homeDir, extensionDir });
+    const storeCheck = store.checks.find(item => item.name === 'extension-protocol');
+    assert.ok(storeCheck, 'store mode still checks the protocol');
+    assert.equal(storeCheck.ok, false);
+    assert.match(storeCheck.detail, /1/);
+    assert.match(storeCheck.detail, /2/);
+  } finally { rmSync(homeDir, { recursive: true, force: true }); }
+});
+
+test('doctor does not fail extension-protocol when the extension is simply not connected', async () => {
+  const { homeDir, extensionDir } = fixture();
+  try {
+    const disconnected = {
+      online: true, pid: 42, build: buildId(), transport: 'native',
+      extension: false, extensionVersion: null, extensionProtocol: null,
+      hostVersion: '0.3.0', hostProtocol: 2,
+      extensionError: { code: 'EXTENSION_OFFLINE', message: 'Extension disconnected' }
+    };
+    const result = await doctor({ call: async () => disconnected, homeDir, extensionDir });
+    const check = result.checks.find(item => item.name === 'extension-protocol');
+    assert.equal(check.ok, true);
+    assert.match(check.detail, /未知/);
   } finally { rmSync(homeDir, { recursive: true, force: true }); }
 });
 

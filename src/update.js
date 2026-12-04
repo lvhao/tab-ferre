@@ -38,6 +38,8 @@ export async function latestRelease({ fetcher = fetch } = {}) {
   const metadata = await response.json();
   if (metadata.name !== 'tab-ferre' || !versionPattern.test(metadata.version))
     throw new Error('npm registry returned an invalid TabFerre release');
+  // A release without a protocol field predates negotiation and is protocol 1; on protocol 2
+  // it is refused, so the automatic updater never crosses a protocol boundary on its own.
   if ((metadata.tabFerre?.protocol ?? 1) !== protocolVersion)
     throw Object.assign(new Error('This release needs a new protocol; ask the agent to upgrade the extension and local program together'), {
       code: 'VERSION_MISMATCH'
@@ -60,6 +62,7 @@ export async function downloadRelease(version, { run = exec } = {}) {
   });
   const source = join(downloadDir, 'node_modules', 'tab-ferre');
   const info = packageInfo(source);
+  // Same legacy default as latestRelease: a downloaded package without a protocol is protocol 1.
   if (info.name !== 'tab-ferre' || info.version !== version || (info.tabFerre?.protocol ?? 1) !== protocolVersion)
     throw new Error('Downloaded package does not match the requested release');
   return source;

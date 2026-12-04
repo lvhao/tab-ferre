@@ -10,6 +10,10 @@ const packageInfo = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'))
 export const packageName = packageInfo.name;
 export const packageVersion = packageInfo.version;
 export const protocolVersion = packageInfo.tabFerre.protocol;
+// The protocol a released 0.2.0 host speaks. The 0.3.0 installer uses it for one maintenance
+// round-trip during the cross-protocol upgrade; no other caller may send it, and 0.4.0 removes
+// the fallback together with this constant.
+export const legacyProtocolVersion = 1;
 export const home = process.env.TAB_FERRE_HOME || join(homedir(), '.tab-ferre');
 export const nativeHostName = 'com.tabferre.host';
 export const nativeMarkerPath = join(home, 'native.json');

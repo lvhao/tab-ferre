@@ -3,7 +3,7 @@ import { dirname, join, resolve } from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { setTimeout as wait } from 'node:timers/promises';
-import { home, nativeMarkerPath, protocolVersion, root, settings } from './config.js';
+import { home, legacyProtocolVersion, nativeMarkerPath, protocolVersion, root, settings } from './config.js';
 import { client } from './client.js';
 import { extensionId, installAgentSkill, installedDir, installNativeHost, prepareExtension } from './installation.js';
 import { activateRuntime, buildId, rollbackRuntime, runtimeDir, stageRuntime } from './runtime.js';
@@ -55,11 +55,27 @@ export async function verifyRuntime(directory, { run = exec } = {}) {
 
 // The host grants this only when all tabs (including human-controlled tabs) are
 // finished. New commands are rejected until commit/abort or the reservation expires.
+// Returns null when no host is running, otherwise {token, protocol}: the protocol that
+// accepted `begin`. A 0.2.0 host only accepts `maintenance` at protocol 1, so the whole
+// begin/commit/abort sequence must reuse that protocol — commit is sent while the old host
+// is still running. 0.4.0 drops this fallback.
 export async function reserveHost(call) {
-  try { return (await call('maintenance', null, { operation: 'begin' })).token; }
+  const begin = async options => (await call('maintenance', null, { operation: 'begin' }, options)).token;
+  try { return { token: await begin(), protocol: protocolVersion }; }
   catch (error) {
     if (error.code === 'DAEMON_OFFLINE' || error.code === 'CHROME_OFFLINE') return null;
     if (error.code === 'UPDATE_BUSY') throw error;
+    if (error.code === 'VERSION_MISMATCH') {
+      // One attempt only, and only at protocol 1: a host that is not 0.2.0 rejects it too.
+      try { return { token: await begin({ protocol: legacyProtocolVersion }), protocol: legacyProtocolVersion }; }
+      catch (retry) {
+        if (retry.code === 'UPDATE_BUSY') throw retry;
+        if (retry.code === 'DAEMON_OFFLINE' || retry.code === 'CHROME_OFFLINE') return null;
+        throw Object.assign(new Error('This old host cannot be upgraded in place. Finish browser tasks, quit Chrome, run setup while Chrome is closed, then reopen Chrome'), {
+          code: 'HOST_MIGRATION_REQUIRED'
+        });
+      }
+    }
     if (['UNKNOWN_SESSION', 'UNKNOWN_ACTION', 'INVALID_REQUEST'].includes(error.code))
       throw Object.assign(new Error('This old host has no maintenance support. Finish browser tasks, quit Chrome, run setup while Chrome is closed, then reopen Chrome'), {
         code: 'HOST_MIGRATION_REQUIRED'
@@ -82,7 +98,8 @@ export async function waitForBuild(call, build, { timeoutMs = 12000 } = {}) {
 
 export async function setup({
   source = root, extension = 'auto', id, clients = 'auto', autoUpdate, openExtensionPage = false,
-  call = client(), register = installClients, verify = verifyRuntime, locked = false
+  call = client(), register = installClients, verify = verifyRuntime, locked = false,
+  buildTimeoutMs = 12000
 } = {}) {
   if (Number(process.versions.node.split('.')[0]) < 22)
     throw Object.assign(new Error('Node.js 22+ is required; run the agent bootstrap'), { code: 'NODE_TOO_OLD' });
@@ -93,7 +110,7 @@ export async function setup({
   const selection = clientSelection(clients);
   const choice = extensionChoice({ source, extension, id });
   const unlock = locked ? () => {} : installationLock();
-  let staged, token, activated = false, committed = false;
+  let staged, reservation, activated = false, committed = false;
   const previousNative = readJson(nativeMarkerPath);
   try {
     settings();
@@ -108,7 +125,7 @@ export async function setup({
       staged = stageRuntime({ source });
       await verify(staged);
     }
-    token = await reserveHost(call);
+    reservation = await reserveHost(call);
     if (staged) { activateRuntime(staged); staged = undefined; activated = true; }
     if (choice.mode === 'unpacked') prepareExtension({ source: runtimeDir });
     const host = installNativeHost({
@@ -119,10 +136,12 @@ export async function setup({
     const published = source.split(/[\\/]/).includes('node_modules');
     const enabled = autoUpdate ?? previous.enabled ?? published;
     writeJson(updatesPath, { ...previous, enabled, checkedAt: previous.checkedAt || 0 });
-    const restarting = Boolean(token);
-    if (token) {
-      await call('maintenance', null, { operation: 'commit', token });
-      token = undefined;
+    const restarting = Boolean(reservation);
+    if (reservation) {
+      // Still the old host here (the new one starts after commit), so reuse the protocol that
+      // granted the reservation: protocol 1 when this is a 0.2.0 → 0.3.0 upgrade.
+      await call('maintenance', null, { operation: 'commit', token: reservation.token }, { protocol: reservation.protocol });
+      reservation = undefined;
     }
     committed = true;
     const clientResults = await register({ selection });
@@ -130,25 +149,27 @@ export async function setup({
     try { status = await call('status'); } catch {}
     const expected = buildId({ source: runtimeDir });
     const changingExtension = Boolean(previousNative && previousNative.id !== host.id);
-    if (!changingExtension && (restarting || (status && status.build !== expected))) {
-      status = await waitForBuild(call, expected);
-      if (!status) {
-        let actual;
-        try { actual = await call('status'); } catch {}
-        if (actual && actual.build !== expected)
-          throw Object.assign(new Error('The new host failed to start; the previous runtime has been restored'), { code: 'UPDATE_ROLLED_BACK' });
-      }
-    }
+    const waiting = !changingExtension && (restarting || (status && status.build !== expected));
+    if (waiting) status = await waitForBuild(call, expected, { timeoutMs: buildTimeoutMs });
+    // Always read the host's own view after the wait: a refused extension leaves
+    // `extension: false` with `extensionError.code === "VERSION_MISMATCH"`, which is the only
+    // reliable signal that the extension needs a reload (an old host has no `hostProtocol`).
+    let actual;
+    try { actual = await call('status'); } catch {}
+    if (waiting && !status && actual && actual.build !== expected)
+      throw Object.assign(new Error('The new host failed to start; the previous runtime has been restored'), { code: 'UPDATE_ROLLED_BACK' });
+    if (!status && actual?.build === expected) status = actual;
+    const extensionStale = actual?.extensionError?.code === 'VERSION_MISMATCH';
     const connected = Boolean(status?.extension && status.build === expected);
     const next = clientResults.filter(item => !item.ok).map(item => ({
       actor: 'agent', code: item.code, client: item.client,
       message: item.message || 'Install this client or use the returned MCP configuration'
     }));
-    if (!connected && restarting && !changingExtension) next.push({
+    if (!connected && restarting && !changingExtension && !extensionStale) next.push({
       actor: 'agent', code: 'HOST_RECONNECTING',
       message: 'Wait for Chrome to reconnect, then retry status and doctor'
     });
-    if (!connected && (!restarting || changingExtension)) next.push({
+    if (!connected && !extensionStale && (!restarting || changingExtension)) next.push({
       actor: 'human', code: choice.mode === 'store' ? 'INSTALL_STORE_EXTENSION' : 'LOAD_UNPACKED_EXTENSION',
       ...(choice.mode === 'store'
         ? { url: `https://chromewebstore.google.com/detail/${host.id}` }
@@ -156,6 +177,15 @@ export async function setup({
       message: choice.mode === 'store'
         ? 'Confirm Add to Chrome in the Web Store, then let the agent resume verification'
         : 'Load this unpacked extension (or reload it if already installed), then let the agent resume verification'
+    });
+    // The extension is installed but speaks another protocol. Waiting for a reconnect cannot
+    // fix that: the person has to reload (unpacked) or update (store) the extension.
+    if (!connected && extensionStale) next.push({
+      actor: 'human', code: choice.mode === 'store' ? 'UPDATE_STORE_EXTENSION' : 'RELOAD_UNPACKED_EXTENSION',
+      ...(choice.mode === 'store' ? { url: `https://chromewebstore.google.com/detail/${host.id}` } : { url: 'chrome://extensions' }),
+      message: choice.mode === 'store'
+        ? 'Update the extension from the Web Store (or click Update in chrome://extensions), then let the agent resume verification'
+        : 'Reload the extension in chrome://extensions so the new files and protocol take effect, then let the agent resume verification'
     });
     const unpacked = next.find(item => item.code === 'LOAD_UNPACKED_EXTENSION');
     if (openExtensionPage && unpacked)
@@ -180,7 +210,7 @@ export async function setup({
     }
     throw error;
   } finally {
-    if (token) await call('maintenance', null, { operation: 'abort', token }).catch(() => {});
+    if (reservation) await call('maintenance', null, { operation: 'abort', token: reservation.token }, { protocol: reservation.protocol }).catch(() => {});
     if (staged) rmSync(staged, { recursive: true, force: true });
     unlock();
   }

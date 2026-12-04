@@ -104,6 +104,7 @@ Agent 会：
 | 扩展未连接 | 确认已启用；在 `chrome://extensions` 重载；仍失败重跑 setup |
 | 安装提示 `UPDATE_BUSY` | 等当前任务结束再试 |
 | 升级提示 `HOST_MIGRATION_REQUIRED` | 退出 Chrome 后运行 setup，再打开 |
+| setup 或 doctor 提示 `VERSION_MISMATCH` | 重载开发版扩展（或更新商店版），再跑 `doctor`；本地程序与扩展必须协议一致 |
 | Chrome 限制网页访问 | 扩展详情 → 网站访问权限 → 在所有网站上 |
 | 服务起不来 | 看 `~/.tab-ferre/host.log`；运行 `tab-ferre doctor` |
 

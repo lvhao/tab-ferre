@@ -30,7 +30,7 @@ test('an installed native host switches builds at idle and reconnects without re
     child.stdout.resume();
     child.stderr.on('data', data => { errors = (errors + data).slice(-4000); });
     child.stdin.on('error', () => {});
-    child.stdin.write(encodeFrame({ type: 'hello', version: '9.9.9', protocol: 1, sessions: [] }));
+    child.stdin.write(encodeFrame({ type: 'hello', version: '9.9.9', protocol: 2, sessions: [] }));
     child.on('exit', () => { if (!stopping) launchChromeHost(); });
   };
   try {

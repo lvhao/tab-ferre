@@ -1,5 +1,6 @@
 import { ManagedTabs } from './managed-tabs.js';
 import { codes, codeFor } from './errors.js';
+import { protocolVersion } from './protocol.js';
 
 // Native messaging delivers results from the extension to the host, the direction Chrome allows
 // to grow to 64 MB. Keep a defensive cap so a runaway snapshot still becomes a typed error.
@@ -53,7 +54,9 @@ export function connectExtension(chrome, {
 
   function receive(message) {
     if (!message || typeof message !== 'object') return;
-    if (message.type === 'incompatible' || (message.type === 'ready' && (message.protocol ?? 1) !== 1)) {
+    // A ready frame without a matching protocol is refused too: releases before negotiation
+    // sent no protocol, and on protocol 2 those must not be treated as connected.
+    if (message.type === 'incompatible' || (message.type === 'ready' && message.protocol !== protocolVersion)) {
       connected = false;
       timers.clearTimeout(opening);
       hint = localized('connectionIncompatible', 'The extension and local program are incompatible; ask your agent to update TabFerre.');
@@ -103,7 +106,7 @@ export function connectExtension(chrome, {
     let inventory = [];
     try { inventory = await tabs.inventory(); } catch {}
     if (port !== peer) return;
-    try { peer.postMessage({ type: 'hello', version, protocol: 1, sessions: inventory }); }
+    try { peer.postMessage({ type: 'hello', version, protocol: protocolVersion, sessions: inventory }); }
     catch { peer.disconnect(); }
   }
 

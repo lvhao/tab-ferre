@@ -7,10 +7,10 @@ import { createFrameDecoder, encodeFrame } from './framing.js';
 import { lifecyclePolicy } from './lifecycle.js';
 
 function retrying(once) {
-  return async (action, session, args = {}) => {
+  return async (action, session, args = {}, options = {}) => {
     const deadline = Date.now() + 3500;
     for (;;) {
-      try { return await once(action, session, args); }
+      try { return await once(action, session, args, options); }
       catch (error) {
         if (action !== 'snapshot' || error.code !== codes.DOCUMENT_LOADING || Date.now() >= deadline) throw error;
         await sleep(150);
@@ -25,7 +25,13 @@ export function client(owner) {
   // A synchronous workflow may legitimately run up to its 120s budget; the per-action host
   // timeout is longer only for that action. Async callers get an immediate runId instead.
   const timeoutFor = action => action === 'workflow' ? 150_000 : timeoutMs;
-  const once = (action, session, args = {}) => new Promise((resolve, reject) => {
+  // `options.protocol` overrides the wire protocol for one call. It exists only for the
+  // upgrade path: a 0.3.0 installer must speak protocol 1 to a 0.2.0 host for `maintenance`,
+  // which is the single action a released host still accepts. Restricting it here keeps every
+  // other action — and every other caller — on the current protocol. 0.4.0 removes this.
+  const once = (action, session, args = {}, { protocol } = {}) => new Promise((resolve, reject) => {
+    const sent = protocol === undefined ? protocolVersion
+      : action === 'maintenance' ? protocol : protocolVersion;
     const socket = connect(hostSocketPath);
     let settled = false;
     const finish = (error, value) => {
@@ -42,7 +48,7 @@ export function client(owner) {
     });
     socket.on('close', () => finish(fail('Host closed the connection; inspect the page before retrying', 503, codes.OUTCOME_UNKNOWN)));
     socket.on('connect', () => {
-      try { socket.write(encodeFrame({ id: randomUUID(), protocol: protocolVersion, action, session, args, owner: identity() })); }
+      try { socket.write(encodeFrame({ id: randomUUID(), protocol: sent, action, session, args, owner: identity() })); }
       catch (error) { finish(fail(error.message, 503, codes.DAEMON_OFFLINE)); }
     });
     const decode = createFrameDecoder(message => {
