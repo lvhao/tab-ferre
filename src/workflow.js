@@ -108,6 +108,11 @@ export const workflowProperties = {
 const present = (value, key) => Object.hasOwn(value, key) && value[key] !== undefined;
 const isVariable = value => typeof value === 'string' && /^\$[A-Za-z][A-Za-z0-9_-]{0,39}$/.test(value);
 const isName = value => typeof value === 'string' && namePattern.test(value);
+const isRoundName = value => {
+  if (typeof value !== 'string') return false;
+  const name = value.trim();
+  return name.length >= 1 && name.length <= 24 && !/\p{Cc}/u.test(name);
+};
 const isField = value => typeof value === 'string' && fieldNamePattern.test(value) && !reservedFieldNames.has(value);
 const failStep = (index, message) => fail(`Workflow step ${index + 1}: ${message}`, 400, codes.INVALID_REQUEST);
 
@@ -120,7 +125,10 @@ export function normalizeWorkflow(args, { safety } = {}) {
   const unknown = Object.keys(args).filter(key => !Object.hasOwn(workflowProperties, key));
   if (unknown.length) throw fail(`Unexpected workflow argument: ${unknown[0]}`, 400, codes.INVALID_REQUEST);
   const { name, steps } = args;
-  if (!isName(name)) throw fail('Invalid workflow name', 400, codes.INVALID_REQUEST);
+  // The definition name titles the workflow round for every open step. It is a user-facing
+  // round name, not a DSL identifier: any non-control characters are allowed, capped at 24.
+  if (!isRoundName(name)) throw fail('Invalid workflow name (1-24 characters)', 400, codes.INVALID_REQUEST);
+  const workflowName = name.trim();
   if (!Array.isArray(steps) || steps.length < 1 || steps.length > maxSteps)
     throw fail(`steps must contain 1-${maxSteps} actions`, 400, codes.INVALID_REQUEST);
   const budgetMs = args.budgetMs ?? defaultBudgetMs;
@@ -173,6 +181,8 @@ export function normalizeWorkflow(args, { safety } = {}) {
     if (extra.length) throw failStep(index, `unexpected ${extra[0]}`);
     for (const key of need) if (!present(step, key)) throw failStep(index, `${type} requires ${key}`);
     if (present(step, 'as') && !isName(step.as)) throw failStep(index, 'invalid as name');
+    if (type === 'open' && present(step, 'name') && !isRoundName(step.name))
+      throw failStep(index, 'name must be 1-24 characters');
     const usesVariable = value => {
       if (!isVariable(value)) return false;
       if (!variables.has(value.slice(1))) throw failStep(index, `unknown variable ${value}`);
@@ -257,7 +267,7 @@ export function normalizeWorkflow(args, { safety } = {}) {
     return step;
   });
   return {
-    name, steps: normalized, budgetMs, profile, allowFast: args.safety?.allowFast === true,
+    name: workflowName, steps: normalized, budgetMs, profile, allowFast: args.safety?.allowFast === true,
     maxChars, origin, async: args.async === true
   };
 }
@@ -626,6 +636,41 @@ export function createWorkflow({
         safety.stop(ownerId, { reason, origin: definition.steps[0]?.url });
       }
     };
+    const stepTimeoutError = () => {
+      const error = fail('Workflow step timeout', 409, codes.STEP_TIMEOUT);
+      error.workflowReason = 'STEP_TIMEOUT';
+      return error;
+    };
+    // A hard step deadline cannot rely on the bridge honoring its AbortSignal: a delayed or
+    // hung browser call may ignore it. Race the awaited step against the timeout and abandon
+    // the call at the deadline; its cleanup keeps running in the workspace, while the run
+    // reports STEP_TIMEOUT without waiting out the host command timeout. Abandoned calls are
+    // remembered so the round is closed again once they settle.
+    const abandoned = new Set();
+    const raceDeadline = promise => new Promise((resolve, reject) => {
+      let settled = false;
+      const finish = (callback, value) => {
+        if (settled) return;
+        settled = true;
+        controller.signal.removeEventListener('abort', onAbort);
+        callback(value);
+      };
+      const onAbort = () => {
+        if (halted !== 'STEP_TIMEOUT') return;
+        abandoned.add(promise);
+        finish(reject, stepTimeoutError());
+      };
+      if (controller.signal.aborted && halted === 'STEP_TIMEOUT') {
+        abandoned.add(promise);
+        finish(reject, stepTimeoutError());
+        return;
+      }
+      controller.signal.addEventListener('abort', onAbort, { once: true });
+      promise.then(value => finish(resolve, value), error => finish(reject, error));
+    });
+    // After a step deadline, cleanup gets one short grace turn to finish fast closes; a slow
+    // close is left running in the background and the digest records the residual tab.
+    const stepCleanupGraceMs = 20;
     // Batch failure lists keep the session id (protocol) and a redacted message. A producer
     // `hasSecret` flag survives; the opaque `details` is dropped because the digest schema
     // (S4) has no `details`. A nested `details` is still data-mode inside an artifact envelope,
@@ -641,7 +686,7 @@ export function createWorkflow({
     }));
     // A close failure is retried once; anything still open is reported as a residual tab so
     // the digest is partial and the caller knows cleanup was incomplete.
-    const closeWithRetry = async (ids, { bounded = false } = {}) => {
+    const closeWithRetry = async (ids, { bounded = false, signal = null } = {}) => {
       const collect = result => (result.results || [])
         .filter(item => !item.ok && !item.skipped)
         .map(item => ({ session: item.session, error: item.error, code: item.code }));
@@ -659,10 +704,12 @@ export function createWorkflow({
         };
       };
       const closeOnce = async targets => {
-        if (!bounded) return { result: await workspace.closeMany({ owner: ownerId }, { sessions: targets }) };
+        const options = signal ? { signal } : undefined;
+        if (!bounded) return { result: await workspace.closeMany({ owner: ownerId }, { sessions: targets }, options) };
         const remaining = cleanupRemainingMs();
         if (remaining <= 0) return { timedOut: true };
-        const done = await withDeadline(workspace.closeMany({ owner: ownerId }, { sessions: targets }), remaining);
+        const done = await withDeadline(workspace.closeMany({ owner: ownerId }, { sessions: targets }, options), remaining);
+        if (done.error) throw done.error;
         return done.timedOut ? { timedOut: true } : { result: done.value };
       };
       const first = await closeOnce(ids);
@@ -704,14 +751,14 @@ export function createWorkflow({
     };
     const timing = () => ({ at: now(), now: () => now(), tabs: () => digest.peakTabs });
     // A budget/cancel stop breaks pacing waits immediately; the safety governor's pacing wait
-    // itself is bounded by its own deadline and re-checks stop-all every iteration.
-    const pause = async (milliseconds, stepTimeout) => {
+    // itself is bounded by its own deadline and re-checks stop-all every iteration. A pause
+    // sleeps its requested time; an explicit step deadline is enforced by the step timer.
+    const pause = async milliseconds => {
       try {
         if (milliseconds <= 0) return;
         if (controller.signal.aborted) throw abortError();
-        const limit = Math.min(milliseconds, stepTimeout ?? milliseconds);
         await Promise.race([
-          sleep(limit, { signal: controller.signal }),
+          sleep(milliseconds, { signal: controller.signal }),
           new Promise((resolve, reject) => {
             if (controller.signal.aborted) { reject(abortError()); return; }
             controller.signal.addEventListener('abort', () => reject(abortError()), { once: true });
@@ -741,7 +788,7 @@ export function createWorkflow({
         throw error;
       }
       if (stepTimeout && stepStartedAt && now() - stepStartedAt > stepTimeout) {
-        const error = fail('Workflow step timeout', 409, codes.COMMAND_TIMEOUT);
+        const error = fail('Workflow step timeout', 409, codes.STEP_TIMEOUT);
         error.workflowReason = 'STEP_TIMEOUT';
         abort('STEP_TIMEOUT');
         throw error;
@@ -783,8 +830,15 @@ export function createWorkflow({
         stepStartedAt = now();
         const stepStart = timing();
         const navBefore = digest.navigations;
-        const timeoutMs = step.timeoutMs ?? maxStepTimeoutMs;
+        // An explicit timeoutMs is a hard per-step deadline; omitted means the run budget is
+        // the only time bound (batch steps can legitimately spend their time in pacing waits).
+        const timeoutMs = step.timeoutMs;
         const label = step.as || `${step.type}-${index + 1}`;
+        // The deadline aborts an in-flight browser call and makes the run partial with
+        // STEP_TIMEOUT.
+        const stepTimer = timeoutMs === undefined ? null : setTimeout(() => {
+          if (!halted) abort('STEP_TIMEOUT');
+        }, timeoutMs);
         let result;
         try {
           if (step.type === 'open') {
@@ -804,13 +858,13 @@ export function createWorkflow({
               owner: ownerId, origin: url.origin, profile: definition.profile,
               allowFast: definition.allowFast, tabs: activeTabs + 1
             });
-            const opened = await workspace.open(ownerId, {
-              url: url.href, ...(step.name ? { name: step.name } : {}), new_round: true
+            const opened = await raceDeadline(workspace.open(ownerId, {
+              url: url.href, name: step.name ? step.name.trim() : definition.name, new_round: true
             }, startedAt, {
               signal: controller.signal,
               cleanupRemaining: () => cleanupRemainingMs(),
               onChallenge: () => abort('CHALLENGE')
-            });
+            }));
             if (!opened?.id) throw fail('Open did not return a session id', 409, codes.UNKNOWN_SESSION);
             digest.navigations++;
             digest.counts.opened++;
@@ -820,28 +874,28 @@ export function createWorkflow({
             digest.peakTabs = Math.max(digest.peakTabs, digest.counts.opened - digest.counts.closed);
           } else if (step.type === 'scroll') {
             const session = resolve(step.session);
-            result = await workspace.perform({ owner: ownerId }, session, 'scroll', {
+            result = await raceDeadline(workspace.perform({ owner: ownerId }, session, 'scroll', {
               dy: step.dy ?? 0, dx: step.dx ?? 0
-            }, actionOptions());
-            if (step.waitMs) await pause(step.waitMs, timeoutMs);
+            }, actionOptions()));
+            if (step.waitMs) await pause(step.waitMs);
           } else if (step.type === 'extract') {
             const session = resolve(step.session);
             const rows = [], raws = [];
             const limit = step.limit ?? maxRows;
             for (let attempt = 0; attempt < 4; attempt++) {
-              check();
-              const extracted = await workspace.perform({ owner: ownerId }, session, 'extract', {
+              check(timeoutMs);
+              const extracted = await raceDeadline(workspace.perform({ owner: ownerId }, session, 'extract', {
                 root: step.root, fields: step.fields, limit,
                 ...(step.frames ? { frames: step.frames } : {}),
                 ...(step.required ? { required: step.required } : {})
-              }, { ...actionOptions(), internalRaw: true });
+              }, { ...actionOptions(), internalRaw: true }));
               rows.push(...(extracted.rows || []));
               const raw = rawHrefsOf(extracted);
               if (raw) raws.push(...raw);
               if (rows.length >= limit || !(extracted.rows || []).length) break;
-              check();
-              await workspace.perform({ owner: ownerId }, session, 'scroll', { dy: 1200 }, actionOptions());
-              await pause(400, timeoutMs);
+              check(timeoutMs);
+              await raceDeadline(workspace.perform({ owner: ownerId }, session, 'scroll', { dy: 1200 }, actionOptions()));
+              await pause(400);
             }
             // Keep each row's host-only raw hrefs aligned through truncation and dedupe, then
             // publish only redacted rows. open_batch reads the raw values from the WeakMap.
@@ -915,7 +969,7 @@ export function createWorkflow({
             const skippedQuota = [];
             let batchCode = null, batchConcurrency = 1;
             for (let offset = 0; offset < urls.length;) {
-              check();
+              check(timeoutMs);
               const room = roundRoom();
               if (room <= 0) {
                 skippedQuota.push(...urls.slice(offset));
@@ -924,11 +978,11 @@ export function createWorkflow({
               const size = Math.min(requestedBatchSize, room);
               const batch = urls.slice(offset, offset + size);
               offset += size;
-              const opened = await workspace.openMany(ownerId, {
+              const opened = await raceDeadline(workspace.openMany(ownerId, {
                 urls: batch.map(url => webUrl(url).href),
                 name: definition.name,
                 ...(step.noRound ? {} : { newRound: true }),
-                ...(step.referrer ? { referrer: redactUrl(step.referrer) } : {}),
+                ...(step.referrer ? { referrer: step.referrer } : {}),
                 ...(step.keepLive ? { keepLive: true } : {}),
                 concurrency: step.concurrency ?? size,
                 ...(step.ramp ? { ramp: step.ramp } : {}),
@@ -938,7 +992,7 @@ export function createWorkflow({
                 guard, signal: controller.signal,
                 cleanupRemaining: () => cleanupRemainingMs(),
                 onChallenge: () => abort('CHALLENGE')
-              });
+              }));
               // With ramp, the phase reports its largest actual wave, not the configured lane
               // pool; without ramp the wave is the whole chunk. This is what openMany runs.
               batchConcurrency = Math.max(batchConcurrency,
@@ -977,8 +1031,8 @@ export function createWorkflow({
               // only produce NO_SUCH_TAB noise. The open failure is the reported outcome.
               const groupClosed = Boolean(opened.cleanup && (opened.cleanup.closed || opened.cleanup.failed));
               if (step.read && okSessions.length && !groupClosed) {
-                check();
-                const read = await workspace.readMany({ owner: ownerId }, {
+                check(timeoutMs);
+                const read = await raceDeadline(workspace.readMany({ owner: ownerId }, {
                   sessions: okSessions.map(item => item.id),
                   ...(step.concurrency ? { concurrency: step.concurrency } : {}),
                   ...(step.read || {})
@@ -986,7 +1040,7 @@ export function createWorkflow({
                   guard, signal: controller.signal,
                   cleanupRemaining: () => cleanupRemainingMs(),
                   onChallenge: () => abort('CHALLENGE')
-                });
+                }));
                 digest.counts.read += read.results.filter(item => item.ok).length;
                 digest.counts.failed += read.errors || 0;
                 // A read challenge sweeps the round's other tabs inside readMany; those are
@@ -1037,7 +1091,9 @@ export function createWorkflow({
                   });
                 }
                 digest.reads = digest.reads.slice(0, maxDetails);
-                const closed = await closeWithRetry(okSessions.map(item => item.id), { bounded: readStopped });
+                const closed = await raceDeadline(closeWithRetry(okSessions.map(item => item.id), {
+                  bounded: readStopped, signal: controller.signal
+                }));
                 digest.counts.closed += closed.closed || 0;
                 digest.counts.failed += closed.failed || 0;
                 if (closed.failed) {
@@ -1105,7 +1161,7 @@ export function createWorkflow({
           } else if (step.type === 'read_batch') {
             const from = resolve(step.from);
             const ids = step.sessions ? step.sessions.map(resolve) : (from?.sessions || []).map(item => item.id);
-            const read = await workspace.readMany({ owner: ownerId }, {
+            const read = await raceDeadline(workspace.readMany({ owner: ownerId }, {
               sessions: ids,
               ...(step.concurrency ? { concurrency: step.concurrency } : {}),
               ...(step.read || {})
@@ -1113,7 +1169,7 @@ export function createWorkflow({
               guard, signal: controller.signal,
               cleanupRemaining: () => cleanupRemainingMs(),
               onChallenge: () => abort('CHALLENGE')
-            });
+            }));
             digest.counts.read += read.results.filter(item => item.ok).length;
             digest.counts.failed += read.errors || 0;
             // Tabs closed by the challenge sibling sweep belong to this run's closed count.
@@ -1141,7 +1197,7 @@ export function createWorkflow({
               // A stop/cancel closes the whole read set. A single item failure must not close
               // a successful feed or sibling tab; the final round cleanup handles them.
               if (readStopped) {
-                const closed = await closeWithRetry(ids, { bounded: true });
+                const closed = await raceDeadline(closeWithRetry(ids, { bounded: true }));
                 digest.counts.closed += closed.closed || 0;
                 digest.counts.failed += closed.failed || 0;
                 if (closed.failed) {
@@ -1160,7 +1216,7 @@ export function createWorkflow({
           } else if (step.type === 'close_batch') {
             const from = resolve(step.from);
             const ids = step.sessions ? step.sessions.map(resolve) : (from?.sessions || []).map(item => item.id);
-            const closed = await closeWithRetry(ids);
+            const closed = await raceDeadline(closeWithRetry(ids, { signal: controller.signal }));
             digest.counts.closed += closed.closed || 0;
             digest.counts.failed += closed.failed || 0;
             if (closed.failed) {
@@ -1172,7 +1228,7 @@ export function createWorkflow({
               result = { ok: false, ...closed, partial: true };
             } else result = { ok: true, ...closed };
           } else if (step.type === 'pause') {
-            await pause(step.ms, timeoutMs);
+            await pause(step.ms);
             result = { ok: true, waitedMs: step.ms };
           } else if (step.type === 'assert') {
             const value = resolve(step.from);
@@ -1181,6 +1237,8 @@ export function createWorkflow({
               throw fail(`Assertion failed: expected at least ${step.atLeast}, got ${count}`, 409, codes.INVALID_REQUEST);
             result = { ok: true, count };
           }
+          // A browser call that ignored the abort still fails the step when it returns late.
+          if (timeoutMs !== undefined) check(timeoutMs);
           remember(result, step.as);
           stepResults.set(index + 1, result);
           const phaseErrors = result && Array.isArray(result.failures) && result.failures.length
@@ -1203,6 +1261,13 @@ export function createWorkflow({
           // same-batch challenge is the common case, where the open already aborted the run.
           const challengeStop = error.code === codes.CHALLENGE ||
             error.workflowReason === 'CHALLENGE' || halted === 'CHALLENGE';
+          const timeoutStop = error.code === codes.STEP_TIMEOUT ||
+            error.workflowReason === 'STEP_TIMEOUT' || halted === 'STEP_TIMEOUT';
+          // A deadline abort can make an inner batch report its own STOPPED/aborted error
+          // before the step returns. The step outcome is STEP_TIMEOUT, so keep one canonical
+          // error instead of surfacing the intermediate abort.
+          if (timeoutStop && !challengeStop)
+            digest.errors = digest.errors.filter(item => item.step !== index + 1);
           if (challengeStop) {
             digest.challenge = true;
             abort('CHALLENGE');
@@ -1221,7 +1286,9 @@ export function createWorkflow({
           // generic STOPPED code, so error consumers stay consistent with digest.reason.
           const reported = challengeStop && error.code !== codes.CHALLENGE
             ? { message: error.message, code: codes.CHALLENGE }
-            : error;
+            : timeoutStop && error.code !== codes.STEP_TIMEOUT
+              ? { message: 'Workflow step timeout', code: codes.STEP_TIMEOUT }
+              : error;
           if (error.workflowReason) {
             rememberReason(error.workflowReason);
             if (error.code === 'BUDGET_EXCEEDED') {
@@ -1240,6 +1307,8 @@ export function createWorkflow({
           steps.push({ index: index + 1, type: step.type, name: label, ok: false, durationMs: now() - stepStart.at, ...artifactError(reported) });
           fatal = error;
           break;
+        } finally {
+          if (stepTimer) clearTimeout(stepTimer);
         }
       }
     } catch (error) {
@@ -1256,21 +1325,42 @@ export function createWorkflow({
       ending.catch(() => {});
       // A successful run has no challenge budget: normal closes may legitimately be slow, so
       // wait for endRound (each bridge command has its own host timeout). Only a
-      // challenge/cancel/halt arms the shared 1800ms cleanup budget.
+      // challenge/cancel/halt arms the shared 1800ms cleanup budget. A step deadline gets one
+      // short grace turn only: the in-flight browser call is already abandoned, and waiting
+      // out a slow close would defeat the hard deadline. Its cleanup keeps running in the
+      // background and the round sweep is the backstop.
       const armed = cleanupStartedAt !== null;
+      const stepTimedOut = halted === 'STEP_TIMEOUT';
       const remaining = armed ? cleanupRemainingMs() : null;
-      const ended = !armed
-        ? await ending.then(value => ({ value }), error => ({ error }))
-        : remaining <= 0 ? { timedOut: true } : await withDeadline(ending, remaining);
+      let stepCleanupPending = false;
+      let ended;
+      if (!armed) ended = await ending.then(value => ({ value }), error => ({ error }));
+      else if (remaining <= 0) ended = { timedOut: true };
+      else if (stepTimedOut) {
+        stepCleanupPending = true;
+        ended = await withDeadline(ending, Math.min(remaining, stepCleanupGraceMs));
+      } else ended = await withDeadline(ending, remaining);
       if (ended.timedOut) {
         digest.errors.push({
           step: 0, phase: 'cleanup',
-          error: `cleanup timed out after ${cleanupMs}ms`,
+          error: stepCleanupPending
+            ? 'cleanup still running after step timeout'
+            : `cleanup timed out after ${cleanupMs}ms`,
           code: codes.OUTCOME_UNKNOWN
         });
       } else if (ended.error) {
         digest.errors.push({ step: 0, phase: 'cleanup', ...artifactError(ended.error) });
       } else cleanup = ended.value;
+      // An abandoned browser call may still hold its tab busy after the round-end above. Wait
+      // for it in the background, then close the remaining round again; otherwise a timed-out
+      // read could leave its tab to the idle reaper instead of this run's cleanup.
+      if (stepTimedOut && abandoned.size) {
+        const pending = [...abandoned];
+        Promise.allSettled(pending)
+          .then(() => ending.catch(() => {}))
+          .then(() => workspace.endRound(ownerId))
+          .catch(() => {});
+      }
       // An external cancel can arrive while the final close is running; it still decides the
       // outcome, even when every step and every close succeeded.
       if (externalCancel) rememberReason('CANCELLED');

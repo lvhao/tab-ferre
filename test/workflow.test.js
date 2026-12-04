@@ -43,7 +43,7 @@ function memoryArchive() {
 // both a redacted href and a private raw href (the same contract as the extension), `read`
 // returns a long body that the digest must reduce to a snippet, and `scroll` advances the
 // virtual page. Optional hooks inject CHALLENGE or slow navigation waits.
-function fakeBridge({ onOpen, onRead, onExtract, onClose, rowHref, readText, slowOpen, slowOpenMs = 3000 } = {}) {
+function fakeBridge({ onOpen, onRead, onExtract, onClose, rowHref, readText, readUrl, slowOpen, slowOpenMs = 3000, slowClose, slowCloseMs = 500, closeIgnoresSignal = false } = {}) {
   const calls = [], pages = new Map();
   return {
     ws: {}, calls, pages,
@@ -84,11 +84,33 @@ function fakeBridge({ onOpen, onRead, onExtract, onClose, rowHref, readText, slo
         const readFailure = onRead?.(id, args);
         if (readFailure) throw readFailure;
         return {
-          title: `Detail ${id.slice(0, 6)}`, url: url(`/detail/${id.slice(0, 6)}`, 'secret-123'),
+          title: `Detail ${id.slice(0, 6)}`, url: readUrl ?? url(`/detail/${id.slice(0, 6)}`, 'secret-123'),
           text: readText ?? 'A'.repeat(5000), readyState: 'complete', truncated: true
         };
       }
       if (action === 'close') {
+        if (slowClose?.(id)) {
+          if (closeIgnoresSignal) {
+            // A bridge/extension that does not honor AbortSignal. The workflow deadline must
+            // still return promptly instead of waiting out this close.
+            await new Promise(resolve => {
+              const timer = setTimeout(resolve, slowCloseMs);
+              timer.unref?.();
+            });
+          } else {
+            await new Promise((resolve, reject) => {
+              if (options.signal?.aborted) {
+                reject(Object.assign(new Error('close aborted'), { code: 'STOPPED' }));
+                return;
+              }
+              const timer = setTimeout(resolve, slowCloseMs);
+              options.signal?.addEventListener('abort', () => {
+                clearTimeout(timer);
+                reject(Object.assign(new Error('close aborted'), { code: 'STOPPED' }));
+              }, { once: true });
+            });
+          }
+        }
         if (onClose) {
           const value = await onClose(id);
           if (value instanceof Error) throw value;
@@ -103,7 +125,7 @@ function fakeBridge({ onOpen, onRead, onExtract, onClose, rowHref, readText, slo
   };
 }
 
-function fixture(context, { bridgeOptions = {}, env = {}, signal = null, onSleep, virtualPause = false, cleanupMs } = {}) {
+function fixture(context, { bridgeOptions = {}, env = {}, signal = null, onSleep, virtualPause = false, cleanupMs, workspaceSleep } = {}) {
   const stateDir = mkdtempSync(join(tmpdir(), 'tab-ferre-workflow-'));
   context.after(() => rmSync(stateDir, { recursive: true, force: true }));
   let current = 1_000_000;
@@ -118,7 +140,8 @@ function fixture(context, { bridgeOptions = {}, env = {}, signal = null, onSleep
   });
   const workspace = createWorkspace({
     archive, bridge, safety, now: () => current,
-    sleep: async () => {}, policy: lifecyclePolicy({ TAB_FERRE_MAX_TABS_PER_ROUND: '10', ...env })
+    sleep: workspaceSleep ?? (async () => {}),
+    policy: lifecyclePolicy({ TAB_FERRE_MAX_TABS_PER_ROUND: '10', ...env })
   });
   // The test's virtual clock can only be advanced by safety sleeps; workflow `pause` steps use
   // real timers with signal support. No test sleeps for wall-clock time.
@@ -148,6 +171,17 @@ const settle = async (f, runId) => {
   }
   throw new Error(`workflow ${runId} did not settle`);
 };
+const abortableSleep = (ms, { signal } = {}) => new Promise((resolve, reject) => {
+  if (signal?.aborted) {
+    reject(Object.assign(new Error('aborted'), { code: 'STOPPED' }));
+    return;
+  }
+  const timer = setTimeout(resolve, ms);
+  signal?.addEventListener('abort', () => {
+    clearTimeout(timer);
+    reject(Object.assign(new Error('aborted'), { code: 'STOPPED' }));
+  }, { once: true });
+});
 
 test('normalizeWorkflow rejects illegal types, variables, oversized steps and fields', () => {
   const base = { name: 'fixture', steps: feedSteps('section.card') };
@@ -164,6 +198,14 @@ test('normalizeWorkflow rejects illegal types, variables, oversized steps and fi
   assert.throws(() => normalizeWorkflow({ ...base, steps: Array.from({ length: 33 }, () => ({ type: 'pause', ms: 1 })) }), /1-32/);
   assert.throws(() => normalizeWorkflow({ ...base, budgetMs: 120001 }), /budgetMs must be/);
   assert.throws(() => normalizeWorkflow({ ...base, safety: { profile: 'fast' } }), /allowFast/);
+  assert.throws(() => normalizeWorkflow({ ...base, name: 'x'.repeat(25) }), /Invalid workflow name/);
+  assert.doesNotThrow(() => normalizeWorkflow({ ...base, name: '中文流程' }));
+  assert.throws(() => normalizeWorkflow({ ...base, steps: [
+    { type: 'pause', ms: 1, timeoutMs: 30001 }
+  ] }), /timeoutMs is out of range/);
+  assert.throws(() => normalizeWorkflow({ ...base, steps: [
+    { type: 'open', url: url('/a'), name: 'x'.repeat(25) }
+  ] }), /name must be 1-24 characters/);
   assert.throws(() => normalizeWorkflow({ ...base, steps: [{ type: 'open_batch', urls: ['https://fixture.test/1'], batchSize: 11 }] }), /batchSize/);
   assert.throws(() => normalizeWorkflow({ ...base, steps: [{ type: 'open', url: 'javascript:alert(1)' }] }), /HTTP/);
   assert.throws(() => normalizeWorkflow({ ...base, steps: [...Array.from({ length: 6 }, () => ({ type: 'open_batch', urls: ['https://fixture.test/1'], batchSize: 1 }))] }), /detail navigations/);
@@ -203,6 +245,123 @@ test('R1 fixture: one workflow call collects 50 cards, records phases and never 
   assert.equal(f.bridge.calls.filter(call => call.action === 'read').length, 0);
   assert.equal(f.archive.all().filter(item => item.mode !== 'closed').length, 0);
   assert.ok(digest.artifact && readFileSync(digest.artifact, 'utf8').includes('"cards"'));
+});
+
+test('C8: the workflow definition name titles every open round', async context => {
+  const f = fixture(context);
+  const digest = await run(f, { name: '中文流程', steps: [
+    { type: 'open', url: url('/explore'), as: 'feed' }
+  ] });
+  assert.equal(digest.ok, true, JSON.stringify(digest.errors));
+  const call = f.bridge.calls.find(item => item.action === 'open');
+  assert.equal(call.args.title, '中文流程');
+  assert.equal(f.archive.all()[0].roundName, '中文流程');
+});
+
+test('C8: only the first open step can name the workflow round', async context => {
+  const f = fixture(context);
+  const digest = await run(f, { name: '定义名', steps: [
+    { type: 'open', url: url('/first'), as: 'first', name: '第一页' },
+    { type: 'open', url: url('/second'), as: 'second' }
+  ] });
+  assert.equal(digest.ok, true, JSON.stringify(digest.errors));
+  const titles = f.bridge.calls.filter(item => item.action === 'open').map(item => item.args.title);
+  assert.deepEqual(titles, ['第一页', '第一页']);
+});
+
+test('C8: a per-step timeout aborts the step and reports STEP_TIMEOUT', async context => {
+  const f = fixture(context, {
+    bridgeOptions: { slowOpen: target => /slow/.test(target), slowOpenMs: 3000 }
+  });
+  const began = Date.now();
+  const digest = await run(f, { steps: [
+    { type: 'open', url: url('/slow'), as: 'slow', timeoutMs: 10 }
+  ] });
+  const elapsed = Date.now() - began;
+  assert.equal(digest.ok, false);
+  assert.equal(digest.partial, true);
+  assert.equal(digest.reason, 'STEP_TIMEOUT');
+  assert.equal(digest.errors[0]?.code, 'STEP_TIMEOUT');
+  assert.ok(elapsed < 1500, `step timeout kept the run ${elapsed}ms`);
+  assert.equal(f.archive.all().filter(item => item.mode !== 'closed').length, 0);
+});
+
+test('C8: an explicit step timeout also bounds a pause and reports STEP_TIMEOUT', async context => {
+  const f = fixture(context, { virtualPause: true });
+  const digest = await run(f, { steps: [{ type: 'pause', ms: 1000, timeoutMs: 10 }] });
+  assert.equal(digest.ok, false);
+  assert.equal(digest.partial, true);
+  assert.equal(digest.reason, 'STEP_TIMEOUT');
+  assert.equal(digest.errors[0]?.code, 'STEP_TIMEOUT');
+});
+
+test('C8: a step deadline interrupts a slow close_batch', async context => {
+  const f = fixture(context, {
+    bridgeOptions: {
+      slowClose: () => true, slowCloseMs: 500, closeIgnoresSignal: true
+    }
+  });
+  const began = Date.now();
+  const digest = await run(f, { steps: [
+    { type: 'open', url: url('/explore'), as: 'feed' },
+    { type: 'close_batch', sessions: ['$feed'], timeoutMs: 10 }
+  ] });
+  const elapsed = Date.now() - began;
+  assert.equal(digest.ok, false);
+  assert.equal(digest.partial, true);
+  assert.equal(digest.reason, 'STEP_TIMEOUT');
+  assert.equal(digest.errors[0]?.code, 'STEP_TIMEOUT');
+  assert.ok(elapsed < 150, `close_batch deadline kept the run ${elapsed}ms`);
+  // The close was abandoned at the deadline; its in-flight cleanup still closes the tab.
+  await new Promise(resolve => setTimeout(resolve, 650));
+  assert.equal(f.archive.all().filter(item => item.mode !== 'closed').length, 0);
+});
+
+test('C8: a step deadline interrupts an open_batch pacing pause', async context => {
+  const f = fixture(context, {
+    workspaceSleep: abortableSleep,
+    bridgeOptions: {
+      slowClose: () => true, slowCloseMs: 500, closeIgnoresSignal: true
+    }
+  });
+  const began = Date.now();
+  const digest = await run(f, { steps: [
+    { type: 'open_batch', urls: [url('/detail/1'), url('/detail/2')], batchSize: 2,
+      ramp: [1, 1], batchPauseMs: 500, referrer: url('/explore'), timeoutMs: 10 }
+  ] });
+  const elapsed = Date.now() - began;
+  assert.equal(digest.ok, false);
+  assert.equal(digest.partial, true);
+  assert.equal(digest.reason, 'STEP_TIMEOUT');
+  assert.equal(digest.errors[0]?.code, 'STEP_TIMEOUT');
+  assert.ok(elapsed < 150, `open_batch pause kept the run ${elapsed}ms`);
+  // The pause was abandoned at the deadline; its in-flight cleanup still closes the tab.
+  await new Promise(resolve => setTimeout(resolve, 650));
+  assert.equal(f.archive.all().filter(item => item.mode !== 'closed').length, 0);
+});
+
+test('C8: a step deadline interrupts a read_batch loading retry', async context => {
+  const f = fixture(context, {
+    workspaceSleep: abortableSleep,
+    bridgeOptions: {
+      onRead: () => Object.assign(new Error('document loading'), { code: 'DOCUMENT_LOADING' }),
+      slowClose: () => true, slowCloseMs: 500, closeIgnoresSignal: true
+    }
+  });
+  const began = Date.now();
+  const digest = await run(f, { steps: [
+    { type: 'open', url: url('/explore'), as: 'feed' },
+    { type: 'read_batch', sessions: ['$feed'], timeoutMs: 10 }
+  ] });
+  const elapsed = Date.now() - began;
+  assert.equal(digest.ok, false);
+  assert.equal(digest.partial, true);
+  assert.equal(digest.reason, 'STEP_TIMEOUT');
+  assert.equal(digest.errors[0]?.code, 'STEP_TIMEOUT');
+  assert.ok(elapsed < 150, `read_batch retry kept the run ${elapsed}ms`);
+  // The retry sleep was abandoned at the deadline; cleanup still closes the tab.
+  await new Promise(resolve => setTimeout(resolve, 650));
+  assert.equal(f.archive.all().filter(item => item.mode !== 'closed').length, 0);
 });
 
 test('G fixture: one call extracts 50 links, reads and closes seven batches of nine', async context => {
@@ -776,6 +935,22 @@ test('P0-2: prefixed and bare sensitive keys are redacted in errors, read snippe
   assert.match(read.reads[0].snippet, /\{"token":"redacted"\}/);
   for (const kept of ['statusCode=200', 'sortKey=name', 'sessionCount=3', 'design=ok', 'country_code=CN'])
     assert.ok(read.reads[0].snippet.includes(kept), `${kept} was over-redacted`);
+});
+
+test('C8: workflow digest and artifact redact read URL query and fragment credentials', async context => {
+  const f = fixture(context, {
+    bridgeOptions: { readUrl: 'https://fixture.test/detail/1?code=code-secret&note=42#access_token=hash-secret' }
+  });
+  const digest = await run(f, { steps: [
+    { type: 'open', url: url('/explore'), as: 'feed' },
+    { type: 'open_batch', urls: [url('/detail/1')], batchSize: 1, referrer: url('/explore'), read: {} }
+  ] });
+  assert.equal(digest.ok, true, JSON.stringify(digest.errors));
+  assert.match(digest.reads[0].url, /code=redacted/);
+  assert.match(digest.reads[0].url, /note=42/);
+  assert.match(digest.reads[0].url, /#access_token=redacted/);
+  assert.ok(!JSON.stringify(digest).includes('secret'));
+  assert.ok(!readFileSync(digest.artifact, 'utf8').includes('secret'));
 });
 
 test('P1-7: an internal budget abort does not also report CANCELLED', async context => {

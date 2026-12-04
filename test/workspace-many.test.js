@@ -481,6 +481,18 @@ test('open_many opens same-origin tabs in ramp waves with one referrer', async (
     assert.equal((await workspace.inspect({ owner }, item.id)).roundId, result.roundId);
 });
 
+test('open_many opens the original URL but returns redacted query and fragment values', async () => {
+  const { workspace, bridge, now } = fixture();
+  const raw = 'https://fixture.test/note/1?code=code-secret&note=42#access_token=hash-secret';
+  const result = await workspace.openMany(owner, { urls: [raw], newRound: true }, now());
+  assert.equal(result.ok, true);
+  assert.match(result.sessions[0].url, /code=redacted/);
+  assert.match(result.sessions[0].url, /note=42/);
+  assert.match(result.sessions[0].url, /#access_token=redacted/);
+  assert.ok(!JSON.stringify(result).includes('secret'));
+  assert.equal(bridge.calls.find(call => call.action === 'open').args.url, raw);
+});
+
 test('open_many requires a same-origin referrer on high-risk sites', async () => {
   const { workspace, bridge, now } = fixture();
   const urls = ['https://www.xiaohongshu.com/explore/1', 'https://www.xiaohongshu.com/explore/2'];

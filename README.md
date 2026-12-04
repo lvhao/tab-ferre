@@ -85,6 +85,7 @@ The agent will:
 | Wait | `wait` (time / text / URL / load) |
 | Keep evidence | `screenshot`, `pdf`, `inspect` (action log) |
 | Batch work | `run` (up to 20 steps; `for_each` for lists) |
+| Batch tabs and pipelines | `extract`, `open-many` / `read-many` / `close-many`, `workflow` (one bounded cross-tab run) |
 
 Full command reference: [docs/reference.md](docs/reference.md).
 
