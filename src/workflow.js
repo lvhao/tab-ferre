@@ -341,11 +341,14 @@ const keep = value => value;
 const keepFields = keys => Object.fromEntries(keys.map(key => [key, keep]));
 const bounded = value => redactText(value ?? '').slice(0, 500);
 // Redact first, then re-bound to the input length: `redacted` may be longer than the text it
-// replaced, and an already-bounded body must not grow past its budget. A non-string body (a
-// malformed old artifact) is data-mode: `redactDeep` keeps its shape but redacts its values
-// instead of passing an object through untouched.
+// replaced, and an already-bounded body must not grow past its budget. The schema for
+// `read.text`/`read.url` is a string: a non-string value is a malformed old artifact, and
+// data-mode is not safe here because `redactDeep` only redacts sensitive keys, so a bare
+// high-entropy value under `{nested: ...}` would survive. Fail the whole value closed instead
+// (`null`/`undefined` keep their missing semantics).
+const failClosed = value => value == null ? value : REDACTED;
 const body = text => {
-  if (typeof text !== 'string') return redactDeep(text);
+  if (typeof text !== 'string') return failClosed(text);
   const redacted = redactText(text);
   return redacted.length > text.length ? redacted.slice(0, text.length) : redacted;
 };
@@ -369,11 +372,11 @@ const project = (value, table) => {
 const redactRow = row => project(row, { index: keep, missing: keep, valid: keep });
 
 // A read item (`read_many.results[]`, a batch session, or its nested `read`): title/url/text
-// are page data, code/hasSecret/ok are protocol. A non-string `url`/`text` (a malformed old
-// artifact) is data-mode through `redactDeep`, never passed through untouched.
+// are page data, code/hasSecret/ok are protocol. `url`/`text` are strings by schema; a
+// malformed non-string value fails closed as a whole instead of being guessed as data.
 const readTable = {
   title: value => redactText(value ?? ''),
-  url: value => typeof value === 'string' ? redactUrl(value) : redactDeep(value),
+  url: value => typeof value === 'string' ? redactUrl(value) : failClosed(value),
   text: body, snippet: value => redactText(value ?? ''), error: bounded,
   read: value => redactReadItem(value),
   ...keepFields(['code', 'hasSecret', 'ok', 'skipped', 'index', 'session', 'id', 'elapsedMs',
@@ -470,7 +473,9 @@ const artifactText = (text, maxChars) => {
 };
 const redactRead = (read, maxChars) => ({
   ...redactReadItem(read),
-  text: artifactText(read.text, maxChars)
+  // Same schema rule as the store adapter: a non-string body fails closed instead of being
+  // stringified down to `''` by `snippet`.
+  text: typeof read.text === 'string' ? artifactText(read.text, maxChars) : failClosed(read.text)
 });
 
 // Runs artifacts are plain local JSON with a seven-day retention window. Both directions go

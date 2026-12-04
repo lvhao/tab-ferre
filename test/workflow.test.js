@@ -1780,15 +1780,39 @@ test('hardening: rawHrefs and _raws are dropped from an old artifact', context =
   assert.equal(Object.hasOwn(read.cards[0], '_raws'), false);
 });
 
-// Hardening: a malformed old artifact may carry non-string read fields. They must be redacted
-// as data (key-aware) instead of being passed through untouched.
-test('hardening: non-string read.text and read.url in an old artifact are redacted as data', context => {
-  const token = seed('type', 'T3q');
+// H1: a malformed old artifact may carry a non-string read.text/read.url. The schema for both
+// is a string, so the whole value fails closed instead of being guessed as data: `redactDeep`
+// only redacts sensitive keys and would leak a bare high-entropy value under `{ nested: ... }`.
+// `null` and a missing key keep their missing semantics.
+test('H1: non-string read.text and read.url fail closed in reads[] and in step sessions', context => {
+  const top = seed('h1top', 'T3q'), step = seed('h1step', 'T3r'), normal = seed('h1str', 'T3s');
   const { read } = readLegacy(context, 'd5'.repeat(18), {
-    ok: true, reads: [{ index: 0, ok: true, text: { token }, url: { token } }]
+    ok: true,
+    reads: [
+      { index: 0, ok: true, text: { nested: top }, url: { nested: top } },
+      { index: 1, ok: true, text: `token=${normal}`, url: url('/d', normal) },
+      { index: 2, ok: true, text: null },
+      { index: 3, ok: true }
+    ],
+    steps: [{ index: 1, type: 'open_batch', name: 'b', ok: true, result: { ok: true, sessions: [
+      { index: 0, id: 'd'.repeat(36), ok: true, url: url('/d'),
+        read: { title: 'T', url: { nested: step }, text: { nested: step }, truncated: false } }
+    ] } }]
   });
-  assert.ok(read);
-  scan(read, [token]);
-  assert.equal(read.reads[0].text.token, 'redacted');
-  assert.equal(read.reads[0].url.token, 'redacted');
+  assert.ok(read, 'a malformed artifact with non-string read fields stays readable');
+  scan(read, [top, step, normal]);
+  // Whole value fails closed: no object shape survives to be guessed.
+  assert.equal(read.reads[0].text, 'redacted');
+  assert.equal(read.reads[0].url, 'redacted');
+  assert.equal(read.steps[0].result.sessions[0].read.text, 'redacted');
+  assert.equal(read.steps[0].result.sessions[0].read.url, 'redacted');
+  // The normal string path is unchanged: redact, then keep the protocol fields.
+  assert.match(read.reads[1].text, /token=redacted/);
+  assert.match(read.reads[1].url, /^https:\/\/fixture\.test\/d\?xsec_token=redact/);
+  // `null` and missing stay missing instead of becoming a redaction placeholder.
+  assert.equal(read.reads[2].text, null);
+  assert.equal(Object.hasOwn(read.reads[2], 'url'), false);
+  assert.equal(Object.hasOwn(read.reads[3], 'text'), false);
+  assert.equal(read.reads[2].ok, true);
+  assert.equal(read.reads[3].index, 3);
 });
