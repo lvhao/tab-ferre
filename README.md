@@ -23,7 +23,7 @@
 - **Still your Chrome, still signed in.** No second browser to install, no signing in again, no cookies to export. It browses the way you already do.
 - **It works in the background, your window stays yours.** Each task's tabs sit in one collapsed group while you keep doing your own thing. When the task ends, the tabs close and the group disappears.
 - **When it needs you, it stops and waits.** On a CAPTCHA or a sign-in, it pauses and hands the page to you. Finish it, click once, and it carries on from where it was instead of starting over; it also tells you whether the handoff worked.
-- **It only uses the page, and puts no code of its own into it.** It reads pages, clicks buttons and fills forms the way a person would, instead of injecting scripts the model wrote on the fly. To the site, this is just an ordinary visit.
+- **It only uses the page — it never injects its own scripts.** It works through accessibility snapshots and native input; the only thing added to the page is TabFerre's fixed control layer.
 - **On strict sites, it slows down to a human pace.** On sites like Taobao, Xiaohongshu or BOSS Zhipin, clicks and typing are closer to a real person than to a machine racing through the page.
 
 ## Install
