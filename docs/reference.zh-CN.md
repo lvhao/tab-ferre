@@ -72,7 +72,7 @@ README 讲定位与快速开始；安装、修复、升级与卸载见 [INSTALL.
 | `maxChars` | 单字段上限，1-10000，默认 1000 |
 
 - `root` 是 1-2048 字符的 CSS selector；`fields` 含 1-10 项，`required` 里的每个名字都必须存在于 `fields`。`limit` 为 1-100，默认 100；`truncated: true` 表示匹配数超过返回数。`frames` 默认 `top`；`all` 会遍历子 frame，但同样受 100 行总上限约束。
-- `href`/`src` 会解析为绝对 HTTP(S) URL：去除 userinfo，把凭据类 query/hash 参数替换为 `redacted`，再截到 2048 字符；`javascript:`、`data:` 和无法解析的值变成 `null`。
+- `href`/`src` 先在页面内按当前页面 URL 解析，并在页面内截到 4096 字符；只保留 HTTP(S)，`javascript:`、`data:` 和无法解析的值变成 `null`。公开出口再去除 userinfo、把凭据类 query/hash 参数替换为 `redacted`（重复参数按原对数逐项保留 `redacted`），最后截到 2048 字符。其他属性（`alt`、`title`、`aria-label`）不走 URL 处理：折叠空白后按字段的 `maxChars` 截断。
 - 缺失字段为 `null`，字段名记入该行的 `missing`。`required` 只影响 `row.valid`，不会丢弃该行。
 - 密码、文件、一次性验证码和支付输入不会被读取；这些字段为 `null`。
 - 返回 `{ok, count, truncated, rows, elapsedMs}`；每行为 `{index, <字段>, missing, valid}`。不产生导航或网络请求。
@@ -170,7 +170,7 @@ tab-ferre extract SESSION 'section.card' --fields '{
 
 停止会结束运行、返回 partial digest 并清理 workflow 轮次：`CHALLENGE`（stop-all、handoff、冷却）、`BUDGET_EXCEEDED`、`STEP_TIMEOUT`、`QUOTA_EXCEEDED`、`STOPPED` 或 `CANCELLED`。批次内单条读取失败只记入 `errors`/`failed`，不停止后续批次；停止、取消、挑战、冷却或配额耗尽才会停止调度。
 
-`async: true` 立即返回 `{ok, runId, state: "running", status: "running", budgetMs}`。用 `workflow-status RUN_ID`（MCP `tab_ferre_workflow_status`）取 digest：运行中返回 `{ok, state}`，结束后返回完整 digest 表面。`workflow-status RUN_ID --cancel`（MCP `cancel: true`）中止运行，digest 随后报告 `reason: "CANCELLED"`、`partial: true`。宿主 tool timeout 小于预算时优先用 async；同步 workflow 默认最长可跑 90 秒。
+`async: true` 立即返回 `{ok, runId, state: "running", status: "running", budgetMs}`。用 `workflow-status RUN_ID`（MCP `tab_ferre_workflow_status`）取 digest：运行中返回 `{ok, state: "running", runId, startedAt}`（`startedAt` 为 epoch 毫秒），结束后返回完整 digest 表面。`workflow-status RUN_ID --cancel`（MCP `cancel: true`）中止运行，digest 随后报告 `reason: "CANCELLED"`、`partial: true`。宿主 tool timeout 小于预算时优先用 async；同步 workflow 默认最长可跑 90 秒。
 
 ## 接管与页面交互
 
@@ -289,7 +289,7 @@ claude mcp add --scope user --transport stdio tab-ferre -- "/绝对路径/node" 
 
 ## 工作流 digest 与运行 artifact
 
-`tab_ferre_workflow`（CLI `workflow`）返回 digest；`tab_ferre_workflow_status`（CLI `workflow-status RUN_ID`）为已结束的运行返回同一组字段，运行中返回 `{ok: true, state: "running", runId}`，请求取消后返回 `state: "cancelling"`。下列字段名与类型是稳定契约，skill 与基准脚本可以依赖。
+`tab_ferre_workflow`（CLI `workflow`）返回 digest；`tab_ferre_workflow_status`（CLI `workflow-status RUN_ID`）为已结束的运行返回同一组字段，运行中返回 `{ok: true, state: "running", runId, startedAt}`（`startedAt` 为 epoch 毫秒），请求取消后返回 `state: "cancelling"`。下列字段名与类型是稳定契约，skill 与基准脚本可以依赖。
 
 | 字段 | 类型 | 含义 |
 | --- | --- | --- |
@@ -350,6 +350,7 @@ TabFerre 在 host 生成的数据离开进程或落盘前会 redact 凭据，但
 | archive state | 写入 state 的 `autoCloseError`、`roundEndError`，以及轮次关闭返回的失败消息。动作日志只存 action/outcome，不存消息。 |
 | `run` / `for_each` | host 回复已 redact；本地发生失败时，MCP 层在返回前对错误再 redact 一次。 |
 | 扩展 URL | `extract` 与 `snapshot` 的 `href`/`src`，使用与 host 相同的 query/fragment key 规则。 |
+| 页面 URL 出口 | `read.url`、`get` 的 `kind=url`、`snapshot.url`、`frame`/`frame-main` 的 `frame.url`、`wait` 的 `condition=url`，以及 `inspect` 返回副本里的 `ax.url`。使用同一套 URL 规则；重复参数按原对数逐项保留 `redacted`。内部保存的快照对象不被修改，`snapshot --since` 仍可匹配。 |
 
 ### 不 redact 的内容
 
@@ -359,10 +360,11 @@ TabFerre 在 host 生成的数据离开进程或落盘前会 redact 凭据，但
 - `read_many` 的 `title`：与正文同类的页面内容。
 - `extract` 的文本字段：页面文本；只有 `href`/`src` 会被 sanitize。
 - `snapshot` 的无障碍 name/text 和页面标题：页面语义；只有链接和图片 URL 会被 sanitize。
-- `inspect` 的 console、errors 和 AX：你显式请求的诊断信息，只保存在内存。
+- `inspect` 的 console、errors 和其余 AX：你显式请求的诊断信息，只保存在内存。返回副本里的 `ax.url` 会 redact；内部保存的快照仍保留原始 URL，`snapshot --since` 不受影响。
 - 截图和 PDF 图像内的文字：图像里的文字无法可靠识别。
 - 路径段里的 token（`https://e.org/notes/<token>`）：与普通路径文本无法区分。
 - 相对 URL 与非 HTTP(S) URL：扩展先把相对 `href`/`src` 按当前页面 URL 解析为绝对地址，随后只保留 HTTP(S)；解析后协议不是 HTTP(S)（例如 `javascript:`、`data:`）或确实无法解析的值，由 `snapshot` 丢弃、`extract` 置为 `null`。host 自己的 URL redactor 只解析绝对 HTTP(S) URL。
+- `get`/`inspect` 的 `kind=attr`：按页面原样返回属性。相对 `href`/`src`/`action`/`formaction` 会按当前页面 URL 解析，值按检查上限（`maxLength`，默认 20000，最大 50000）截断；但不过滤 scheme，`javascript:`、`data:` 会原样返回供诊断。消费 URL 的导航动作会拒绝这类目标：`click --new-tab` 返回 `ORIGIN_MISMATCH`，`navigate` 要求绝对 HTTP(S) URL。
 - 没有 key、不是 URL、也没有 `Bearer` 标记的裸高熵字符串。
 - 调用方输入的名称和 id（workflow `name`、轮次 `name`、session id）。不要把 secret 放在这些字段里。
 
@@ -401,7 +403,7 @@ redact 先在完整、未截断的值上执行，截断在其后，因此规则�
 - 错误信息（批量条目、digest、host 回复、archive state）先 redact，再截到 500 字符。
 - digest 的 `snippet` 先 redact，再截到 `maxChars`（默认 1200）。超长 snippet 末尾加一个 `…`，因此长度可能是 `maxChars + 1`。
 - 批量 `read_many.text` 先 redact，再截到 `maxChars`（默认 2000）；发生截断时置 `truncated`。
-- 扩展的 `href`/`src` 先按当前页面 URL 解析，再 sanitize（redact），然后截到 2048 字符；解析后协议不是 HTTP(S) 或无法解析的值，`snapshot` 会丢弃，`extract` 会置为 `null`。
+- 扩展的 `href`/`src` 先按当前页面 URL 解析并在页面内截到 4096 字符，再 sanitize（redact）并截到 2048 字符；解析后协议不是 HTTP(S) 或无法解析的值，`snapshot` 会丢弃，`extract` 会置为 `null`。
 - artifact 的 `read.text` 是例外：先按该步骤的 `maxChars`（默认 2000）截断，再 redact，然后回截到截断后的长度且不超过 `maxChars`。这样正文不会超出 `maxChars`，规则能识别的凭据也不会留在截断边界；不足 4 个字符的 `Bearer` 片段不匹配该规则，属已知边界。
 - 除此之外，redact 不会对 artifact 做额外截断。
 

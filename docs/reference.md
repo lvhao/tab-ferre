@@ -72,7 +72,7 @@ Batch results redact returned URLs and error text: credential query and fragment
 | `maxChars` | Per-field cap, 1-10000, default 1000 |
 
 - `root` is a CSS selector of 1-2048 characters; `fields` holds 1-10 entries, and every `required` name must exist in `fields`. `limit` is 1-100 and defaults to 100; `truncated: true` means more elements matched than were returned. `frames` defaults to `top`; `all` walks child frames under the same 100-row cap.
-- A `href`/`src` value becomes an absolute HTTP(S) URL: credentials are stripped, credential query/hash parameters are replaced with `redacted`, and the value is cut to 2048 characters; `javascript:`, `data:` and unparsable values become `null`.
+- A `href`/`src` value is resolved against the page URL inside the page and cut to 4096 characters there; only HTTP(S) survives, so `javascript:`, `data:` and unparsable values become `null`. The public exit then strips userinfo, replaces credential query/hash parameters with `redacted` (a repeated parameter keeps one `redacted` pair per original pair) and cuts the URL to 2048 characters. Other attributes (`alt`, `title`, `aria-label`) skip URL handling: they are whitespace-collapsed and cut to the field's `maxChars`.
 - A missing value is `null` and its name is listed in the row's `missing`. `required` only sets `row.valid`; it never drops a row.
 - Password, file, one-time-code and payment inputs are never read; such fields are `null`.
 - Result: `{ok, count, truncated, rows, elapsedMs}`; each row is `{index, <fields>, missing, valid}`. It issues no navigation or network request.
@@ -170,7 +170,7 @@ Each step has a `type`, may set `as` (variable name, `[A-Za-z][A-Za-z0-9_-]{0,39
 
 A stop ends the run, returns the partial digest and closes the workflow round: `CHALLENGE` (stop-all, handoff, cooldown), `BUDGET_EXCEEDED`, `STEP_TIMEOUT`, `QUOTA_EXCEEDED`, `STOPPED` or `CANCELLED`. A single read failure inside a batch is reported in `errors`/`failed` without stopping later chunks; a stop, cancel, challenge, cooldown or quota exhaustion does stop scheduling.
 
-`async: true` returns `{ok, runId, state: "running", status: "running", budgetMs}` immediately. Fetch the digest with `workflow-status RUN_ID` (MCP `tab_ferre_workflow_status`), which returns `{ok, state}` while running and the digest surface when done. `workflow-status RUN_ID --cancel` (MCP `cancel: true`) aborts a running workflow; the digest then reports `reason: "CANCELLED"` and `partial: true`. Prefer async when the host's tool timeout is below the budget: a synchronous workflow may run for up to 90 seconds by default.
+`async: true` returns `{ok, runId, state: "running", status: "running", budgetMs}` immediately. Fetch the digest with `workflow-status RUN_ID` (MCP `tab_ferre_workflow_status`), which returns `{ok, state: "running", runId, startedAt}` while running (`startedAt` is epoch milliseconds) and the digest surface when done. `workflow-status RUN_ID --cancel` (MCP `cancel: true`) aborts a running workflow; the digest then reports `reason: "CANCELLED"` and `partial: true`. Prefer async when the host's tool timeout is below the budget: a synchronous workflow may run for up to 90 seconds by default.
 
 ## Takeover and page interaction
 
@@ -289,7 +289,7 @@ Failed tools return `isError` with `{"error":"...","code":"..."}`; `code` is a s
 
 ## Workflow digests and run artifacts
 
-`tab_ferre_workflow` (CLI `workflow`) returns a digest, and `tab_ferre_workflow_status` (CLI `workflow-status RUN_ID`) returns the same surface for a finished run; while a run is in flight it returns `{ok: true, state: "running", runId}`, or `state: "cancelling"` after a cancel request. These field names and types are the stable contract that skills and benchmark harnesses may depend on.
+`tab_ferre_workflow` (CLI `workflow`) returns a digest, and `tab_ferre_workflow_status` (CLI `workflow-status RUN_ID`) returns the same surface for a finished run; while a run is in flight it returns `{ok: true, state: "running", runId, startedAt}` (`startedAt` is epoch milliseconds), or `state: "cancelling"` after a cancel request. These field names and types are the stable contract that skills and benchmark harnesses may depend on.
 
 | Field | Type | Meaning |
 | --- | --- | --- |
@@ -350,6 +350,7 @@ TabFerre redacts credentials before host-generated data leaves the process or is
 | Archive state | `autoCloseError` and `roundEndError` in the saved state, plus the failure messages returned by round close. The action log stores only action/outcome, not messages. |
 | `run` / `for_each` | Host replies are already redacted; when a failure happens locally, the MCP layer redacts the error before returning it. |
 | Extension URLs | `extract` and `snapshot` `href`/`src` values, using the same query/fragment key rules. |
+| Page URL exits | `read.url`, `get` with `kind=url`, `snapshot.url`, `frame`/`frame-main` `frame.url`, `wait` with `condition=url`, and the `ax.url` returned by `inspect`. They use the same URL rules, and a repeated parameter keeps one `redacted` pair per original pair. The stored snapshot is not modified, so `snapshot --since` keeps matching. |
 
 ### Not redacted
 
@@ -359,10 +360,11 @@ Page-derived text can still contain sensitive data: TabFerre does not redact the
 - `read_many` `title`: page content, like the body.
 - `extract` text fields: page text; only `href`/`src` values are sanitized.
 - `snapshot` accessibility names/text and the page title: page semantics; only link and image URLs are sanitized.
-- `inspect` console, errors and AX: diagnostics you ask for, kept in memory only.
+- `inspect` console, errors and the rest of AX: diagnostics you ask for, kept in memory only. The `ax.url` in the returned copy is redacted; the stored snapshot keeps the raw URL so `snapshot --since` still matches.
 - Text inside screenshots and PDFs: it cannot be reliably detected in an image.
 - Tokens in a path segment (`https://e.org/notes/<token>`): they cannot be told apart from ordinary path text.
 - Relative and non-HTTP(S) URLs: the extension resolves a relative `href`/`src` against the current page URL first, then keeps only HTTP(S); a value that resolves to a non-HTTP(S) scheme (for example `javascript:` or `data:`) or cannot be parsed is dropped by `snapshot` and returned as `null` by `extract`. The host's own URL redactor only parses absolute HTTP(S) URLs.
+- `get`/`inspect` with `kind=attr`: returns the attribute as the page has it. Relative `href`/`src`/`action`/`formaction` values are resolved against the page URL and the value is cut to the inspection limit (`maxLength`, 20000 by default, 50000 maximum); the scheme is not filtered, so a `javascript:` or `data:` value comes back verbatim for diagnostics. Navigation actions that consume a URL reject such a target: `click --new-tab` returns `ORIGIN_MISMATCH`, and `navigate` requires an absolute HTTP(S) URL.
 - Arbitrary high-entropy strings with no key, URL or `Bearer` marker.
 - Caller-supplied names and ids (workflow `name`, round `name`, session id). Do not put secrets there.
 
@@ -401,7 +403,7 @@ Redaction runs on the complete, untruncated value first and the cut is applied a
 - Error messages (batch items, digests, host replies, archive state) are redacted and then cut to 500 characters.
 - A digest `snippet` is redacted and then cut to `maxChars` (default 1200). An over-long snippet gets a trailing `…`, so it can be `maxChars + 1` characters.
 - A batch `read_many.text` is redacted and then cut to `maxChars` (default 2000), with `truncated` set when it was cut.
-- Extension `href`/`src` values are resolved against the current page URL, sanitized (redacted) and then cut to 2048 characters; a value that resolves to a non-HTTP(S) scheme or cannot be parsed is dropped by `snapshot` and set to `null` by `extract`.
+- Extension `href`/`src` values are resolved against the current page URL and cut to 4096 characters in the page, then sanitized (redacted) and cut to 2048 characters; a value that resolves to a non-HTTP(S) scheme or cannot be parsed is dropped by `snapshot` and set to `null` by `extract`.
 - Artifact `read.text` is the exception: it is cut to the step's `maxChars` (default 2000) first, then redacted, then cut back to the truncated length and capped at `maxChars`. This keeps the body from growing past `maxChars` and keeps a credential the rules recognise from surviving at the cut; a `Bearer` fragment shorter than 4 characters does not match the rule, which is a known boundary.
 - Artifacts are not truncated otherwise by redaction.
 
