@@ -41,25 +41,47 @@ const CREDENTIAL_KEYS = [
   'totp', 'cvv', 'cvc', 'csrf', 'xsrf', 'bearer', 'credentials'
 ];
 
-// Value shapes that exercise every terminator the prose rules care about: brackets mid-value
-// (B5), braces, quotes, the `&`/`,`/`;`/space terminators, a URL-ish suffix and a Bearer scheme.
-const VALUE_SHAPES = [
-  MARKER, `${MARKER}]tail`, `${MARKER}[tail`, `a]${MARKER}`, `p@ss]${MARKER}`,
-  `x{${MARKER}}y`, `abc]${MARKER}[def`, `${MARKER},x;y`, `${MARKER} b`, `${MARKER}&z=1`,
-  `"${MARKER}"`, `${MARKER}.en/+=`, `Bearer ${MARKER}`
-];
+// Value shapes as a minimal cartesian product of first / middle / tail character, not a handful
+// of hand-picked strings. The r4 round's B8 (`token=]S` leaked) slipped through because none of
+// the hand-picked shapes started with `]` or `}`. The first character is the one that decides
+// whether a value is a keyed block, so it must be enumerated: block openers `[`/`{`, the block
+// closers `]`/`}`, the terminators `#`/`"`/`<`/`>`/`&`/space, and an ordinary `x`. The middle
+// always carries a bracket so `value-with-bracket-inside` is covered, and the tail covers the
+// terminators plus a plain character.
+const FIRST_CHARS = [']', '}', '[', '{', '#', '"', '<', '>', '&', ' ', 'x'];
+const MIDDLE_CHARS = [']', '}', '[', '{'];
+const TAIL_CHARS = [' ', '&', '#', 'z'];
+
+function buildShapes() {
+  const shapes = [];
+  for (const first of FIRST_CHARS) {
+    for (const middle of MIDDLE_CHARS) {
+      for (const tail of TAIL_CHARS) shapes.push(`${first}${MARKER}${middle}${tail}`);
+    }
+  }
+  // Keep the earlier hand-picked shapes too (bare, quoted, Bearer, URL-ish).
+  shapes.push(MARKER, `"${MARKER}"`, `Bearer ${MARKER}`, `${MARKER}.en/+=`);
+  return shapes;
+}
+
+const VALUE_SHAPES = buildShapes();
 
 const SEPARATORS = ['=', ':', '= ', ' : '];
 
-// Cases the current module redacts and r2 does not. Each must be a reviewed improvement, not an
-// accidental widening. r2's header rule skipped a quoted value (`(?!["'])`), so a quoted
-// Authorization value leaked in r2 and is fixed now. The composite-plural keys (B6) are NOT
-// here: r2 already redacted them via its singularCandidates exact path, so r4 only restores
+// A case the current module redacts and r2 does not must fall into one of these reviewed
+// improvements, each an r2 fail-open bug this PR fixes:
+//   1. r2's header rule skipped a quoted value (`(?!["'])`), so a quoted Authorization leaked.
+//   2. r2 excluded `}` from the bare value, so `token=}S` / `token=a}bS` leaked (N21).
+//   3. r2 excluded `{` from the bare value, so a value containing `{` leaked when it was not a
+//      valid JSON block.
+//   4. r2's bare value ate the opening `[` and left the rest raw (`token=[…S` leaked); the
+//      current module treats a `[`-leading value as a block and fails closed.
+// The composite-plural keys (B6) are NOT here: r2 already redacted them, so r4 only restores
 // parity, which the zero-regression assertion checks.
-const NEWLY_REDACTED = new Set([
-  `authorization= "${MARKER}" keep=1`,
-  `authorization : "${MARKER}" keep=1`
-]);
+function isReviewedNewRedaction(key, shape) {
+  if (/^(proxy-)?authorization$/i.test(key)) return true;
+  return shape.startsWith('[') || /[{}]/.test(shape);
+}
 
 function leaks(output, marker) {
   return String(output).includes(marker);
@@ -79,7 +101,7 @@ function runUrl(value) {
 
 test('differential gate: the current redactor never leaks a value r2 kept safe', () => {
   const regressions = [];
-  const newly = [];
+  const unreviewed = [];
   let compared = 0;
 
   for (const key of CREDENTIAL_KEYS) {
@@ -91,18 +113,17 @@ test('differential gate: the current redactor never leaks a value r2 kept safe',
         const beforeSafe = !leaks(before, MARKER);
         const afterSafe = !leaks(after, MARKER);
         if (beforeSafe && !afterSafe) regressions.push({ input, before, after });
-        if (!beforeSafe && afterSafe) newly.push(input);
+        else if (!beforeSafe && afterSafe && !isReviewedNewRedaction(key, shape))
+          unreviewed.push(input);
       }
     }
   }
 
   assert.equal(regressions.length, 0,
     `r2-safe cases leaked by the current module:\n${JSON.stringify(regressions.slice(0, 20), null, 2)}`);
-  // Monotonic coverage: every case r2 redacted, the current module redacts too. (The zero-
-  // regression check above already implies this per case; this keeps the invariant explicit.)
-  for (const input of newly) assert.ok(NEWLY_REDACTED.has(input),
-    `unreviewed new redaction: ${JSON.stringify(input)}`);
-  assert.ok(compared >= 500, `corpus too small: ${compared}`);
+  assert.equal(unreviewed.length, 0,
+    `new redactions outside the reviewed set:\n${JSON.stringify(unreviewed.slice(0, 20), null, 2)}`);
+  assert.ok(compared >= 10000, `corpus too small: ${compared}`);
 });
 
 test('differential gate: object, URL and JSON forms have no regression either', () => {

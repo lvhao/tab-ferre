@@ -314,12 +314,13 @@ function redactKeyedBlocks(text) {
 // quote and may contain escapes. Keys allow dots so `details.token=...` is recognised.
 const keyValueDouble = /(?<![A-Za-z0-9_$.-])([A-Za-z_$][A-Za-z0-9_$.-]{0,255})(\s*=\s*)(")((?:\\[\s\S]|[^"\\])*)"/g;
 const keyValueSingle = /(?<![A-Za-z0-9_$.-])([A-Za-z_$][A-Za-z0-9_$.-]{0,255})(\s*=\s*)(')((?:\\[\s\S]|[^'\\])*)'/g;
-// A brace/bracket only opens a keyed block when it is the *first* character of the value (the
-// keyed-block rule and the masked JSON sentinel handle that case). Once a bare value has
-// started, `[`/`]`/`{`/`}` are ordinary characters and the value runs to the usual terminators
-// (whitespace, `&`, quotes, `<`, `>`, `#`). Excluding brackets from the whole value is what
-// truncated `token=abc]S3CR3T` to `token=redacted]S3CR3T` (QA r3 B5).
-const keyValueBare = /(?<![A-Za-z0-9_$.-])([A-Za-z_$][A-Za-z0-9_$.-]{0,255})(\s*=\s*)([^&\s"'<>{}[\]#][^&\s"'<>#]*)/g;
+// Value start/stop rule (single source of truth; keep both regexes in sync with this comment):
+// a value's FIRST character decides whether it is a keyed block — only `[` and `{` are block
+// openers. Any other first character starts an ordinary value, and from then on the terminator
+// set is fixed: `&`, whitespace, quotes, `<`, `>`, `#`. Inside an ordinary value `[` `]` `{` `}`
+// are all plain characters. Do not add a closing bracket to the first-character class: excluding
+// `]`/`}` is what dropped `token=]S3CR3T` entirely (QA r3 B5 -> r4 B8).
+const keyValueBare = /(?<![A-Za-z0-9_$.-])([A-Za-z_$][A-Za-z0-9_$.-]{0,255})(\s*=\s*)([^&\s"'<>[#{][^&\s"'<>#]*)/g;
 
 const redactKeyValue = (match, key, separator, quote) =>
   sensitiveKey(key) ? `${key}${separator}${quote}${REDACTED}${quote}` : match;
@@ -328,9 +329,10 @@ const redactKeyValueBare = (match, key, separator) =>
 
 const keyColonDouble = /(?<![A-Za-z0-9_$.-])(["']?)([A-Za-z_$][A-Za-z0-9_$.-]{0,255})\1(\s*:\s*)(")((?:\\[\s\S]|[^"\\])*)"/g;
 const keyColonSingle = /(?<![A-Za-z0-9_$.-])(["']?)([A-Za-z_$][A-Za-z0-9_$.-]{0,255})\1(\s*:\s*)(')((?:\\[\s\S]|[^'\\])*)'/g;
-// Same start-only bracket rule as keyValueBare: a value that *begins* with `[`/`{` is a keyed
-// block; a value that merely contains a bracket runs to the usual terminators.
-const keyColonBare = /(?<![A-Za-z0-9_$.-])(["']?)([A-Za-z_$][A-Za-z0-9_$.-]{0,255})\1(\s*:\s*)([^\s"',<>&{}[\]])([^\s"',<>&]*)/g;
+// Same start/stop rule as keyValueBare: only `[`/`{` as the first character enter the keyed
+// block path; a value that starts with `]`/`}` (or anything else) is an ordinary value that
+// runs to the fixed terminator set.
+const keyColonBare = /(?<![A-Za-z0-9_$.-])(["']?)([A-Za-z_$][A-Za-z0-9_$.-]{0,255})\1(\s*:\s*)([^\s"',<>&[{])([^\s"',<>&]*)/g;
 
 // These regexes must stay linear on hostile input. Three properties keep them so: identifier
 // runs are bounded, the lookbehind makes a key start only at a non-identifier boundary (so a
@@ -378,35 +380,56 @@ function redactProse(text) {
     .replace(keyColonBare, redactKeyColonBare);
 }
 
-// A sentinel that cannot collide with the input. A fixed NUL+digit scheme can be typed or
-// smuggled into a page body, and a collision would splice a raw block back into the output.
-// The prefix is a run of NULs one longer than the longest NUL run in the text, so no string
-// starting with it can occur. The longest run is found in one linear scan: lengthening the
-// prefix and re-testing `includes` on every step is quadratic on a long NUL input (QA r3 B7).
+// A sentinel that cannot collide with the input, with a length independent of the input.
+// A fixed NUL+digit scheme can be typed or smuggled into a page body, and a collision would
+// splice a raw block back into the output. The earlier fix lengthened a NUL prefix until it was
+// absent, which made the sentinel grow with the longest NUL run in the input; with many blocks
+// that length multiplied by the block count (10 K NUL + 8000 blocks took ~1.2 s). Instead we
+// pick a single delimiter character that does not occur in the input at all, so a sentinel
+// `delim + counter + delim` can never match input text and its length is fixed (one char each
+// side). One linear pass records which code units are present; the first absent, sentinel-safe
+// code unit is the delimiter. Whitespace and the value terminators are never chosen, so a
+// sentinel is always consumed by the bare-value rule when it stands in for a sensitive key's
+// value (keeping B2 working).
+const SENTINEL_AVOID = new Set([...'&"\'<>#[]{},:='].map(char => char.charCodeAt(0)));
+
+function isSentinelSafe(code) {
+  if (code >= 0xd800 && code <= 0xdfff) return false; // lone surrogate halves
+  const char = String.fromCharCode(code);
+  if (/\s/.test(char)) return false;
+  // Letters and digits could be read as a key or a value by the prose rules; a sentinel must
+  // never look like one, so only control/symbol code units are eligible.
+  if (/[A-Za-z0-9]/.test(char)) return false;
+  return !SENTINEL_AVOID.has(code);
+}
+
 function makeSentinel(text) {
-  let longest = 0;
-  let run = 0;
-  for (let i = 0; i < text.length; i += 1) {
-    if (text[i] === '\u0000') {
-      run += 1;
-      if (run > longest) longest = run;
-    } else run = 0;
+  const present = new Set();
+  for (let i = 0; i < text.length; i += 1) present.add(text.charCodeAt(i));
+  let code = -1;
+  // Prefer a low control character; fall back to any absent BMP code unit.
+  for (let candidate = 0; candidate <= 0xffff; candidate += 1) {
+    if (!isSentinelSafe(candidate) || present.has(candidate)) continue;
+    code = candidate;
+    break;
   }
-  const prefix = '\u0000'.repeat(longest + 1);
+  if (code < 0) return null; // every sentinel-safe code unit occurs: cannot mask safely
+  const delim = String.fromCharCode(code);
+  const escaped = delim.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   let counter = 0;
   return {
-    prefix,
-    next: () => `${prefix}${counter++}\u0000`
+    delim,
+    escaped,
+    next: () => `${delim}${counter++}${delim}`
   };
 }
 
 // Restore masked blocks. A sentinel the prose passes consumed belonged to a sensitive key
 // (`token=[…]`) and stays dropped; a surviving one becomes its block, which is re-processed
-// only when it was not valid JSON.
-function restoreBlocks(text, blocks, prefix) {
-  // The prefix does not occur in the input, so the only matches are our sentinels. One pass
-  // keeps this linear even when a body holds thousands of small blocks.
-  const pattern = new RegExp(`${prefix}(\\d+)\u0000`, 'g');
+// only when it was not valid JSON. The delimiter does not occur in the input, so the only
+// matches are our sentinels; one pass keeps this linear even with thousands of small blocks.
+function restoreBlocks(text, blocks, escapedDelim) {
+  const pattern = new RegExp(`${escapedDelim}(\\d+)${escapedDelim}`, 'g');
   return text.replace(pattern, (match, index) => {
     const block = blocks[Number(index)];
     if (!block) return match;
@@ -422,9 +445,10 @@ function redactString(text) {
     if (parsed !== PARSE_FAILED) return JSON.stringify(redactDeep(parsed));
   }
   const sentinel = makeSentinel(text);
+  if (!sentinel) return redactKeyedBlocks(redactProse(text));
   const { text: scanned, blocks } = redactJsonBlocks(text, sentinel.next);
   if (!blocks.length) return redactKeyedBlocks(redactProse(scanned));
-  return restoreBlocks(redactKeyedBlocks(redactProse(scanned)), blocks, sentinel.prefix);
+  return restoreBlocks(redactKeyedBlocks(redactProse(scanned)), blocks, sentinel.escaped);
 }
 
 export function redactText(value) {

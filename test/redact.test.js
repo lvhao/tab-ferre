@@ -650,3 +650,50 @@ test('QA r3 B7: the sentinel scan is linear on a long NUL run', () => {
   assert.ok(!collision.includes('SEED'), collision);
   assert.ok(collision.includes('\u00000\u0000'), JSON.stringify(collision));
 });
+
+test('QA r4 B8: a value that starts with a block closer is still an ordinary value', () => {
+  // Only `[`/`{` open a keyed block. Excluding `]`/`}` from the first character dropped the
+  // whole match, so `token=]S3CR3T` leaked. A closer at the start is an ordinary value.
+  const cases = [
+    ['token=]S3CR3T', `token=${REDACTED}`],
+    ['token=}S3CR3T', `token=${REDACTED}`],
+    ['token=]S3CR3T]', `token=${REDACTED}`],
+    ['token: ]S3CR3T', `token: ${REDACTED}`],
+    ['token: }S3CR3T', `token: ${REDACTED}`],
+    ['token = ]S3CR3T', `token = ${REDACTED}`]
+  ];
+  for (const [input, expected] of cases) {
+    const out = redactText(input);
+    assert.equal(out, expected, `${input} -> ${out}`);
+    assert.ok(!out.includes('S3CR3T'), `${input} leaked: ${out}`);
+  }
+  // Openers still enter the block path (B2), and a bracket inside a value still runs on (B5).
+  for (const input of ['token=[{"a":"S3CR3T"}]', 'token={"a":"S3CR3T"}',
+    'token=["S3CR3T"]', 'token: ["S3CR3T"]', 'access_token=[{"a":"S3CR3T"}]',
+    'tokens=[{"a":"S3CR3T"}]'])
+    assert.ok(!redactText(input).includes('S3CR3T'), `${input} leaked: ${redactText(input)}`);
+  for (const input of ['token=abc]S3CR3T', 'token=abc[S3CR3T', 'password=p@ss]wordS'])
+    assert.ok(!redactText(input).includes('S3CR3T') && !redactText(input).includes('wordS'),
+      `${input} leaked: ${redactText(input)}`);
+  // Non-credential values keep their brackets untouched.
+  for (const input of ['note=[1,2]', 'list=[a,b]', 'keep=1']) assert.equal(redactText(input), input);
+});
+
+test('QA r4 B9: the sentinel stays fixed-length when a long NUL run meets many blocks', () => {
+  // B7's prefix was "longest NUL run + 1", so a long NUL run multiplied by the block count blew
+  // up the output: 10 K NUL + 8000 blocks took ~1.2 s. The sentinel now uses a fixed-length
+  // delimiter chosen to be absent from the input.
+  const started = performance.now();
+  const out = redactText('\u0000'.repeat(10000) + '{"keep":1} '.repeat(8000));
+  const elapsed = performance.now() - started;
+  assert.ok(out.startsWith('\u0000'.repeat(10000)), out.slice(0, 20));
+  assert.ok(out.includes('{"keep":1}'), 'blocks were not restored');
+  assert.ok(elapsed < 500, `10 K NUL + 8000 blocks took ${elapsed.toFixed(1)} ms`);
+  // N15 still holds for typed sentinels of several NUL lengths.
+  for (const n of [1, 2, 3, 5, 10]) {
+    const typed = '\u0000'.repeat(n) + '0' + '\u0000'.repeat(n);
+    const result = redactText(`before ${typed} after token: {"a": SEED, broken}`);
+    assert.ok(!result.includes('SEED'), `n=${n} leaked: ${result}`);
+    assert.ok(result.includes(typed), `n=${n} sentinel not preserved: ${JSON.stringify(result)}`);
+  }
+});
