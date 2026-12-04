@@ -61,6 +61,21 @@ const tokenValueFollowers = new Set(['value', 'string', 'hash', 'secret', 'key']
 // `sessions`/`codes`/`keys` are protocol plurals, not credentials; `sids` still hits.
 const nonPluralGenericKeys = new Set(['session', 'key', 'code', 'state', 'ticket', 'sig', 'sso']);
 
+// Read-only view of the key lists above, in the same shape as the host's `redactionKeys`.
+// The extension cannot import src/redact.js, so this is the copy the parity test compares
+// against it: a key added on one side alone makes the two arrays differ and fails the test.
+const sortedKeys = values => Object.freeze([...values].sort());
+export const extensionRedactionKeys = Object.freeze({
+  strongSegments: sortedKeys(sensitiveParamSegments),
+  exactKeys: sortedKeys(sensitiveParamKeys),
+  sensitiveSuffixes: sortedKeys(sensitiveParamSuffixes),
+  metadataKeys: sortedKeys(metadataParamKeys),
+  metadataPrefixes: sortedKeys(metadataParamPrefixes),
+  metadataSuffixes: sortedKeys(metadataParamSuffixes),
+  tokenValueFollowers: sortedKeys(tokenValueFollowers),
+  nonPluralGenericKeys: sortedKeys(nonPluralGenericKeys)
+});
+
 const singularForms = form => {
   const out = [form];
   if (form.endsWith('es')) out.push(form.slice(0, -2));

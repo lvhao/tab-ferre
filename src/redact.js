@@ -110,6 +110,22 @@ const nonPluralGenericKeys = new Set([
   'session', 'key', 'code', 'state', 'ticket', 'sig', 'sso'
 ]);
 
+// Read-only view of the key lists above. The extension keeps a parallel copy (it is a
+// separate bundle and may not import this module), so the parity test compares these arrays
+// against the extension's; a new key added on one side alone then fails that test. Sorted
+// arrays rather than the live Sets, so no caller can mutate the rules at runtime.
+const sorted = values => Object.freeze([...values].sort());
+export const redactionKeys = Object.freeze({
+  strongSegments: sorted(strongSegments),
+  exactKeys: sorted(exactKeys),
+  sensitiveSuffixes: sorted(sensitiveSuffixes),
+  metadataKeys: sorted(metadataKeys),
+  metadataPrefixes: sorted(metadataPrefixes),
+  metadataSuffixes: sorted(metadataSuffixes),
+  tokenValueFollowers: sorted(tokenValueFollowers),
+  nonPluralGenericKeys: sorted(nonPluralGenericKeys)
+});
+
 function isStrongSegment(segment) {
   if (strongSegments.has(segment)) return true;
   return segment.length > 1 && segment.endsWith('s') &&

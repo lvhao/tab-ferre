@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { JSDOM } from 'jsdom';
-import { NativePage, sanitizeUrl, sensitiveQueryParam } from '../extension/native-page.js';
-import { redactUrl, sensitiveKey } from '../src/redact.js';
+import { NativePage, sanitizeUrl, sensitiveQueryParam, extensionRedactionKeys } from '../extension/native-page.js';
+import { redactUrl, redactionKeys, sensitiveKey } from '../src/redact.js';
 import { cdpFixture } from './cdp-fixture.js';
 
 function fixture(context, html, origin = 'https://fixture.test') {
@@ -120,9 +120,11 @@ test('hash fragments that look like query pairs get redacted without losing thei
 });
 
 // The extension is a separate bundle and cannot import src/redact.js, so the two key lists
-// drift unless something compares them. This corpus is that check: every key here must get
-// the same verdict from host `sensitiveKey` and extension `sensitiveQueryParam`, and the two
-// URL sanitizers must agree end to end.
+// drift unless something compares them. Two checks do that: the exported key arrays must be
+// equal list by list, and every key in their union must get the same verdict from host
+// `sensitiveKey` and extension `sensitiveQueryParam`. A key added on one side alone fails the
+// first check; a key whose rule differs fails the second. The hand-written corpus below then
+// pins the behaviour that matters to callers (URL shapes, metadata, plurals).
 const redactedKeys = [
   'accesskey', 'access_key', 'accessKey', 'access%5Fkey', 'access_key_id', 'aws_access_key_id',
   'code', 'state', 'oauth_state', 'csrf', '_csrf', 'xsrf', 'XSRF-TOKEN', 'nonce', 'cvv', 'cvc',
@@ -143,7 +145,29 @@ const preservedKeys = [
   'secretDetected', 'cookieCount', 'authStatus', 'sessionExpiresAt', 'sessions', 'codes', 'keys'
 ];
 
+test('host and extension export identical key lists', () => {
+  const lists = Object.keys(redactionKeys);
+  assert.deepEqual(Object.keys(extensionRedactionKeys).sort(), [...lists].sort(),
+    'both modules must export the same list names');
+  for (const name of lists) {
+    const host = redactionKeys[name], extension = extensionRedactionKeys[name];
+    const missing = host.filter(value => !extension.includes(value));
+    const extra = extension.filter(value => !host.includes(value));
+    assert.deepEqual(
+      { missing, extra },
+      { missing: [], extra: [] },
+      `${name} drifted: host-only ${JSON.stringify(missing)}, extension-only ${JSON.stringify(extra)}`
+    );
+  }
+});
+
 test('host and extension agree on every credential key and every preserved key', () => {
+  // Every key either implementation names must get the same verdict from both.
+  const union = new Set([...Object.values(redactionKeys).flat(), ...Object.values(extensionRedactionKeys).flat()]);
+  for (const key of union) {
+    assert.equal(sensitiveKey(key), sensitiveQueryParam(key),
+      `host and extension disagree on the exported key ${key}`);
+  }
   for (const key of redactedKeys) {
     const decoded = decodeURIComponent(key);
     assert.equal(sensitiveKey(decoded), true, `host must redact ${key}`);
@@ -189,7 +213,11 @@ test('host redactUrl and extension sanitizeUrl reach the same URL for the same i
   assert.equal(redactUrl('https://e.org/x#/route?code=TOK'), 'https://e.org/x#/route?code=redacted');
   assert.equal(sanitizeUrl('https://e.org/x#/route?code=TOK'), 'https://e.org/x#/route?code=redacted');
   // A path-style fragment is not a query: both leave it alone rather than guess at a token
-  // segment and corrupt the route.
+  // segment and corrupt the route. This is a contract decision, not an omission — the plan
+  // lists `#/route/access_token=TOK` under "明确不覆盖" (§3.3.1) and assigns path-segment
+  // tokens to C9's per-site path policy (§7.2). The pre-T4 extension encoded the whole hash
+  // (`#%2Froute%2Faccess_token=redacted`), which broke the route; T5 documents this as a
+  // known boundary.
   assert.equal(redactUrl('https://e.org/x#/route/access_token=TOK'), 'https://e.org/x#/route/access_token=TOK');
   assert.equal(sanitizeUrl('https://e.org/x#/route/access_token=TOK'), 'https://e.org/x#/route/access_token=TOK');
 });

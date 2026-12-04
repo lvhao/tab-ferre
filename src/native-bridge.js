@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { codes, fail, statusFor } from './errors.js';
 import { protocolVersion } from './config.js';
+import { redactText } from './redact.js';
 
 // Bridges the workspace to the extension over Chrome's native messaging channel. `ws` is the
 // connected port (null while the extension is offline); `info` and `error` describe its state.
@@ -48,7 +49,11 @@ export class NativeBridge {
     clearTimeout(entry.timer);
     if (entry.signal && entry.onAbort) entry.signal.removeEventListener('abort', entry.onAbort);
     if (message.error) {
-      entry.reject(fail(String(message.error).slice(0, 300), statusFor(message.code), message.code || codes.ACTION_FAILED));
+      // Redact before the 300-character cut. Slicing first can end the message in the middle
+      // of a credential (`Bearer AB`), and the host's later redaction has nothing left to
+      // recognise. A cut that lands inside the placeholder is harmless: it carries no secret.
+      entry.reject(fail(redactText(String(message.error)).slice(0, 300),
+        statusFor(message.code), message.code || codes.ACTION_FAILED));
     } else {
       entry.resolve(message.value);
     }

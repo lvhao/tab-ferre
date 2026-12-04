@@ -62,3 +62,40 @@ test('an aborted call rejects as outcome unknown and drops its pending entry', a
   // A late result must not resurrect or crash the dropped call.
   bridge.handle({ type: 'result', id: command.id, value: { title: 'late' } });
 });
+
+test('an extension error is redacted before the 300-character cut', async () => {
+  const sent = [];
+  const bridge = new NativeBridge(() => {}, { send: message => sent.push(message), timeoutMs: 5000 });
+  bridge.handle({ type: 'hello', sessions: [] });
+  const rejectWith = async message => {
+    const pending = bridge.call('session', 'read', {});
+    const command = sent.filter(item => item.type === 'command').at(-1);
+    bridge.handle({ type: 'result', id: command.id, error: message, code: 'ACTION_FAILED' });
+    return pending.then(() => { throw new Error('expected a rejection'); }, error => error.message);
+  };
+
+  // The token starts 290 characters in, so a slice-then-redact cut leaves `Bearer AB`.
+  // Characters absent from 'Bearer' and the placeholder keep a per-character check meaningful.
+  const token = 'ZQXJKWVP';
+  const late = await rejectWith(`${'x'.repeat(290)} Bearer ${token}`);
+  assert.equal(late.length, 300);
+  for (const character of token) assert.equal(late.includes(character), false, `leaked ${character}`);
+  assert.match(late, /Bearer re/);
+
+  // The same across the boundary. At 270/280 the whole placeholder fits; at 290 the cut lands
+  // inside the placeholder (safe — it carries no part of the token); at 295 the cut also
+  // reaches into `Bearer`, so only the token-absence assertion applies there.
+  for (const pad of [270, 280, 290, 295]) {
+    const message = await rejectWith(`${'x'.repeat(pad)} Bearer ${token}`);
+    assert.ok(message.length <= 300, `pad ${pad} never exceeds the 300-character cap`);
+    for (const character of token) assert.equal(message.includes(character), false, `pad ${pad} leaked ${character}`);
+    if (pad <= 280) assert.match(message, /Bearer redacted/);
+    if (pad === 290) assert.match(message, /Bearer re$/);
+    if (pad === 295) assert.match(message, /Bear$/);
+  }
+
+  // Ordinary long text is still cut to 300 with a readable prefix.
+  const plain = await rejectWith('y'.repeat(400));
+  assert.equal(plain.length, 300);
+  assert.equal(plain, 'y'.repeat(300));
+});
