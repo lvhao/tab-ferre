@@ -1781,6 +1781,40 @@ test('B1: digest errors keep code/hasSecret but never add details; the artifact 
     assert.equal(Object.hasOwn(item, 'details'), false, 'status phases must not carry details');
 });
 
+// C3: the live digest is capped at three errors, but the artifact keeps every error the run
+// recorded. Reading the artifact back for `workflow_status` must not re-apply that cap: a
+// status call after a restart used to report three errors while the run had written four.
+test('C3: workflow_status reads back every artifact error, still without details', async context => {
+  const f = fixture(context);
+  const runId = 'e'.repeat(36);
+  const errors = [0, 1, 2, 3].map(index => ({
+    step: index + 1, type: index === 3 ? 'read_batch' : 'open',
+    code: index === 3 ? 'CHALLENGE' : 'ACTION_FAILED',
+    hasSecret: index % 2 === 0,
+    error: `failure ${index}`,
+    details: { token: `tok-${index}`, nested: { access_token: `tok-${index}` } }
+  }));
+  f.workflow.store.write(runId, { ok: false, partial: true, reason: 'CHALLENGE', errors, phases: [] });
+  const reopened = createWorkflow({
+    workspace: f.workspace, safety: f.safety, stateDir: f.stateDir,
+    now: f.now, ownerForRun: () => owner
+  });
+  const status = reopened.status(runId);
+  assert.equal(status.state, 'done');
+  assert.equal(status.errors.length, 4, 'the fourth error survives the read-back');
+  for (const [index, error] of status.errors.entries()) {
+    assert.equal(Object.hasOwn(error, 'details'), false, 'status errors never carry details');
+    assert.equal(error.step, index + 1);
+    assert.equal(error.error, `failure ${index}`);
+    assert.equal(error.code, index === 3 ? 'CHALLENGE' : 'ACTION_FAILED');
+    assert.equal(error.hasSecret, index % 2 === 0);
+  }
+  // The artifact on disk keeps its details in data-mode; only the status view drops them.
+  const stored = JSON.parse(readFileSync(join(f.stateDir, 'runs', `${runId}.json`), 'utf8'));
+  assert.equal(stored.errors.length, 4);
+  assert.equal(stored.errors[3].details.token, 'redacted');
+});
+
 // B2: `readMany`'s top-level error is a producer error too. A guard message carrying the page
 // URL must be redacted in the digest, not only in the artifact written later.
 test('B2: a readMany top-level error with a URL token is redacted in the digest', async context => {
