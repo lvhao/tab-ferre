@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { connect } from 'node:net';
-import { tmpdir } from 'node:os';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer, connect } from 'node:net';
+import { endianness, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { setTimeout as wait } from 'node:timers/promises';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 
 const home = mkdtempSync(join(tmpdir(), 'tab-ferre-native-host-'));
 process.env.TAB_FERRE_HOME = home;
@@ -138,5 +140,101 @@ test('a safety cooldown reaches CLI clients with structured details', async () =
   } finally {
     host.stop();
     rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('an action error crosses the socket and host.log without its URL credentials', async () => {
+  const socketPath = socketPathFor('redact-error');
+  const stdin = new PassThrough(), stdout = new PassThrough(), frames = [];
+  stdout.on('data', createFrameDecoder(message => frames.push(message)));
+  const host = await nativeHost({ stdin, stdout, socketPath, handleSignals: false, exit: () => {} });
+  try {
+    stdin.write(encodeFrame({ type: 'hello', version: '0.1.0', sessions: [] }));
+    await wait(20);
+    const opening = request(socketPath, { action: 'open', owner, args: { url: 'https://example.org', name: 'redact' } });
+    await wait(20);
+    const command = frames.find(item => item.type === 'command' && item.action === 'open');
+    stdin.write(encodeFrame({ type: 'result', id: command.id, value: { mode: 'agent', windowId: 1 } }));
+    const opened = await opening;
+    assert.ok(opened.value.id);
+
+    // A single action failure whose message quotes a page URL: the socket reply and the
+    // append-only host.log both have to drop the credential, while code/status survive.
+    const failing = request(socketPath, { action: 'read', owner, session: opened.value.id });
+    await wait(20);
+    const read = frames.filter(item => item.type === 'command' && item.action === 'read').at(-1);
+    stdin.write(encodeFrame({
+      type: 'result', id: read.id, code: 'TAB_BUSY',
+      error: 'failed at https://e.org/x?code=TOK_A#access_token=TOK_B'
+    }));
+    const reply = await failing;
+    assert.equal(reply.code, 'TAB_BUSY');
+    assert.equal(reply.status, 409);
+    assert.equal(reply.error, 'failed at https://e.org/x?code=redacted#access_token=redacted');
+    assert.equal(JSON.stringify(reply).includes('TOK_'), false);
+
+    // A malformed socket frame is logged by the host and the client is dropped. The message
+    // echoes the parsed body, so the log line must not repeat its token.
+    const body = Buffer.from('{"token": TOK_FRAME}');
+    const header = Buffer.allocUnsafe(4);
+    if (endianness() === 'LE') header.writeUInt32LE(body.length, 0);
+    else header.writeUInt32BE(body.length, 0);
+    await new Promise(resolve => {
+      const socket = connect(socketPath);
+      socket.on('connect', () => socket.write(Buffer.concat([header, body])));
+      socket.on('close', resolve);
+      socket.on('error', resolve);
+      setTimeout(resolve, 300);
+    });
+    await wait(40);
+    const log = readFileSync(join(home, 'host.log'), 'utf8');
+    assert.equal(log.includes('TOK_'), false);
+    assert.match(log, /socket frame rejected/);
+    assert.match(log, /"token": redacted/);
+  } finally {
+    host.stop();
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('the MCP catch redacts a token-bearing failure and keeps its code', async () => {
+  const box = mkdtempSync(join(tmpdir(), 'tab-ferre-mcp-redact-'));
+  const socketPath = process.platform === 'win32'
+    ? `\\\\.\\pipe\\tab-ferre-test-mcp-${process.pid}`
+    : join(box, 'host.sock');
+  // A host stand-in: heartbeats succeed, everything else fails with a seeded message and an
+  // opaque details object. The MCP layer must redact on its own, not rely on the host.
+  const server = createServer(socket => {
+    socket.on('data', createFrameDecoder(message => {
+      if (message.action === 'heartbeat') return socket.write(encodeFrame({ id: message.id, value: { ok: true } }));
+      socket.write(encodeFrame({
+        id: message.id, code: 'ACTION_FAILED', status: 409,
+        error: 'failed at https://e.org/x?code=TOK_MCP#access_token=TOK_MCP2',
+        details: { token: 'TOK_MCP3', note: 'keep' }
+      }));
+    }));
+  });
+  await new Promise(resolve => server.listen(socketPath, resolve));
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [join(import.meta.dirname, '..', 'bin', 'tab-ferre.js'), 'mcp'],
+    env: { ...process.env, TAB_FERRE_HOME: box, TAB_FERRE_HOST_SOCKET: socketPath, TAB_FERRE_NO_LAUNCH: '1' },
+    stderr: 'pipe'
+  });
+  const client = new Client({ name: 'redact-probe', version: '0' }, { capabilities: {} });
+  try {
+    await client.connect(transport);
+    const result = await client.callTool({ name: 'tab_ferre_list', arguments: {} });
+    assert.equal(result.isError, true);
+    const body = JSON.parse(result.content[0].text);
+    assert.equal(body.code, 'ACTION_FAILED');
+    assert.equal(body.details.note, 'keep');
+    assert.equal(body.details.token, 'redacted');
+    assert.equal(result.content[0].text.includes('TOK_MCP'), false);
+    assert.match(body.error, /code=redacted#access_token=redacted/);
+  } finally {
+    await client.close();
+    await new Promise(resolve => server.close(resolve));
+    rmSync(box, { recursive: true, force: true });
   }
 });

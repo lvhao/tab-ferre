@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { JSDOM } from 'jsdom';
 import { NativePage, sanitizeUrl, sensitiveQueryParam } from '../extension/native-page.js';
+import { redactUrl, sensitiveKey } from '../src/redact.js';
 import { cdpFixture } from './cdp-fixture.js';
 
 function fixture(context, html, origin = 'https://fixture.test') {
@@ -110,10 +111,87 @@ test('the shared URL sanitizer is site-agnostic and redacts token-like parameter
 test('hash fragments that look like query pairs get redacted without losing their route', () => {
   assert.equal(sanitizeUrl('https://a.test/p#access_token=tok-hash'),
     'https://a.test/p#access_token=redacted');
-  assert.equal(sanitizeUrl('https://a.test/p#/route?xsec_token=tok-route&state=ok'),
-    'https://a.test/p#/route?xsec_token=redacted&state=ok');
+  // `state` is a whole-key credential (OAuth state) in the host contract, so the extension
+  // redacts it too; the route prefix and an ordinary parameter stay intact.
+  assert.equal(sanitizeUrl('https://a.test/p#/route?xsec_token=tok-route&state=ok&page=2'),
+    'https://a.test/p#/route?xsec_token=redacted&state=redacted&page=2');
   assert.equal(sanitizeUrl('https://a.test/p#section-2'), 'https://a.test/p#section-2');
   assert.equal(sanitizeUrl('https://a.test/p#q=keep'), 'https://a.test/p#q=keep');
+});
+
+// The extension is a separate bundle and cannot import src/redact.js, so the two key lists
+// drift unless something compares them. This corpus is that check: every key here must get
+// the same verdict from host `sensitiveKey` and extension `sensitiveQueryParam`, and the two
+// URL sanitizers must agree end to end.
+const redactedKeys = [
+  'accesskey', 'access_key', 'accessKey', 'access%5Fkey', 'access_key_id', 'aws_access_key_id',
+  'code', 'state', 'oauth_state', 'csrf', '_csrf', 'xsrf', 'XSRF-TOKEN', 'nonce', 'cvv', 'cvc',
+  'totp', 'otp', 'passcode', 'privatekey', 'private_key', 'client_secret', 'secret',
+  'token', 'tokens', 'xsec_token', 'access_token', 'accessToken', 'refresh_token', 'refresh_tokens',
+  'api_key', 'apikey', 'apiKey', 'sig', 'signature', 'sessionid', 'PHPSESSID', 'session_id', 'sid',
+  'connect.sid', 'session', 'key', 'sso', 'ticket', 'ticket_id', 'authorization', 'authorization_code',
+  'auth_code', 'jwt', 'bearer', 'cookie', 'credential', 'credentials', 'password', 'passwd', 'pwd',
+  'verification_code', 'mfa_code', 'security_code', 'token_value', 'token_hash', 'token_secret',
+  'tokenKey', 'token[0]', 'access_token[0]', 'token_0', 'sids', 'apiKeys', 'accessTokens',
+  'verification_codes', 'session_keys', 'ticket_ids', 'myaccesskey', 'x-api-key'
+];
+const preservedKeys = [
+  'q', 'page', 'noteId', 'xsec_source', 'timestamp', 'user_id', 'lang', 'keep', 'note', 'next',
+  'statusCode', 'status_code', 'coupon_code', 'country_code', 'zip_code', 'sortKey', 'sort_key',
+  'sessionCount', 'session_count', 'status', 'estate', 'monkey', 'design', 'author', 'signal',
+  'hasSecret', 'hasToken', 'tokenCount', 'tokenType', 'tokenExpiry', 'secretCount',
+  'secretDetected', 'cookieCount', 'authStatus', 'sessionExpiresAt', 'sessions', 'codes', 'keys'
+];
+
+test('host and extension agree on every credential key and every preserved key', () => {
+  for (const key of redactedKeys) {
+    const decoded = decodeURIComponent(key);
+    assert.equal(sensitiveKey(decoded), true, `host must redact ${key}`);
+    assert.equal(sensitiveQueryParam(decoded), true, `extension must redact ${key}`);
+  }
+  for (const key of preservedKeys) {
+    const decoded = decodeURIComponent(key);
+    assert.equal(sensitiveKey(decoded), false, `host must keep ${key}`);
+    assert.equal(sensitiveQueryParam(decoded), false, `extension must keep ${key}`);
+  }
+});
+
+test('host redactUrl and extension sanitizeUrl reach the same URL for the same input', () => {
+  const urls = [
+    'https://e.org/x?accesskey=TOK',
+    'https://e.org/x?access_key=TOK&note=42',
+    'https://e.org/x?accessKey=TOK',
+    'https://e.org/x?access%5Fkey=TOK',
+    'https://e.org/x?code=TOK&state=TOK&csrf=TOK&note=42',
+    'https://e.org/x?statusCode=200&sortKey=name&coupon_code=SAVE10&sessionCount=3&country_code=CN',
+    'https://e.org/x?design=ok&author=bob',
+    'https://e.org/x#access_token=TOK&next=keep',
+    'https://e.org/x#/route?code=TOK',
+    'https://e.org/x#/route?code=TOK&q=keep',
+    'https://e.org/x#/route/access_token=TOK',
+    'https://e.org/x#/route/path',
+    'https://e.org/x#foo=bar&token=TOK',
+    'https://user:pw@e.org/x?token=TOK',
+    'https://e.org/notes/TOK',
+    'https://e.org/x#section-2',
+    'https://e.org/x#q=keep'
+  ];
+  for (const url of urls)
+    assert.equal(sanitizeUrl(url), redactUrl(url), `the two sanitizers disagree on ${url}`);
+  // AC-16: the preserved parameters survive verbatim in both implementations.
+  for (const url of [urls[5], urls[6]]) {
+    assert.doesNotMatch(redactUrl(url), /redacted/);
+    assert.equal(sanitizeUrl(url), url);
+  }
+  // Seeds 12 and 17: accesskey is redacted; a fragment route keeps its path and loses the code.
+  assert.equal(redactUrl('https://e.org/x?accesskey=TOK'), 'https://e.org/x?accesskey=redacted');
+  assert.equal(sanitizeUrl('https://e.org/x?accesskey=TOK'), 'https://e.org/x?accesskey=redacted');
+  assert.equal(redactUrl('https://e.org/x#/route?code=TOK'), 'https://e.org/x#/route?code=redacted');
+  assert.equal(sanitizeUrl('https://e.org/x#/route?code=TOK'), 'https://e.org/x#/route?code=redacted');
+  // A path-style fragment is not a query: both leave it alone rather than guess at a token
+  // segment and corrupt the route.
+  assert.equal(redactUrl('https://e.org/x#/route/access_token=TOK'), 'https://e.org/x#/route/access_token=TOK');
+  assert.equal(sanitizeUrl('https://e.org/x#/route/access_token=TOK'), 'https://e.org/x#/route/access_token=TOK');
 });
 
 test('snapshot href/src stay within the 64 KiB budget and report linksTruncated', async context => {

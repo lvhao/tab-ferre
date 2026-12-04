@@ -19,24 +19,98 @@ const frameRoles = new Set(['Iframe', 'iframe', 'IframePresentational']);
 // and the snapshot is flagged instead of growing the response without a bound.
 const snapshotLinkBudget = 64 * 1024;
 
-// Query parameters that carry credentials or signed access. Matching is by name segment, not
-// by site, so any *_token, accessToken, sig, api_key, session id or OAuth code is covered
-// without a site-specific constant.
+// Query parameters that carry credentials or signed access. The extension is a separate
+// bundle and must not import the host's src/redact.js, so this is a deliberate copy of
+// `sensitiveKey`'s three layers (segment, complete key, suffix) plus its metadata exemptions.
+// Any change here must be made in src/redact.js too; test/snapshot-links.test.js compares both
+// implementations over one key corpus.
 const sensitiveParamSegments = new Set([
-  'token', 'tokens', 'auth', 'authorization', 'authtoken', 'session', 'sessionid', 'sessiontoken',
-  'sid', 'phpsessid', 'csrf', 'xsrf', 'code',
-  'sig', 'signature', 'sign', 'key', 'apikey', 'secret', 'clientsecret', 'password', 'passwd', 'pwd',
-  'credential', 'credentials', 'otp', 'jwt', 'bearer', 'sso', 'ticket'
+  'auth', 'authorization', 'authtoken', 'sessionid', 'sessiontoken',
+  'phpsessid', 'jsessionid', 'csrf', 'xsrf', 'apikey', 'accesskey', 'secret', 'clientsecret',
+  'privatekey', 'password', 'passwd', 'pwd', 'passcode', 'credential', 'credentials', 'otp',
+  'totp', 'cvv', 'cvc', 'jwt', 'bearer', 'cookie', 'nonce', 'signature', 'sign'
+]);
+// Complete keys that are credentials even though their words are generic. `code`, `state`,
+// `session` and `key` only match as a whole key, so `statusCode`, `oauth_state`,
+// `sessionCount` and `sortKey` keep their values.
+const sensitiveParamKeys = new Set([
+  ...sensitiveParamSegments,
+  'token', 'tokens', 'code', 'state', 'session', 'session_id', 'sid', 'sig', 'key', 'sso',
+  'ticket', 'ticket_id', 'api_key', 'access_key', 'access_key_id', 'accesskeyid',
+  'aws_access_key_id', 'awsaccesskeyid', 'accesskey', 'private_key', 'session_key',
+  'encryption_key', 'signing_key', 'master_key', 'verification_code', 'mfa_code',
+  'security_code', 'oauth_state', 'token_value', 'token_string', 'token_hash',
+  'token_secret', 'token_key', 'connect_sid'
 ]);
 const sensitiveParamSuffixes = [
-  'token', 'secret', 'password', 'passwd', 'sessionid', 'signature', 'credential', 'apikey'
+  'token', 'tokens', 'secret', 'passwd', 'pwd', 'passcode', 'sessionid', 'signature',
+  'credential', 'apikey', 'accesskey', 'privatekey', 'oauth'
 ];
+// Metadata keys describe a credential instead of carrying one (`hasSecret`, `tokenCount`).
+const metadataParamKeys = new Set([
+  'has_secret', 'hassecret', 'has_token', 'hastoken', 'contains_secret', 'containssecret',
+  'contains_token', 'containstoken', 'secret_count', 'secretcount', 'token_count',
+  'tokencount', 'token_type', 'tokentype', 'secret_detected', 'secretdetected'
+]);
+const metadataParamPrefixes = ['has_', 'contains_'];
+const metadataParamSuffixes = [
+  '_count', '_type', '_status', '_enabled', '_present', '_detected', '_required', '_length',
+  '_expiry', '_expires', '_expires_at', '_ttl', '_age', '_size'
+];
+const tokenValueFollowers = new Set(['value', 'string', 'hash', 'secret', 'key']);
+// `sessions`/`codes`/`keys` are protocol plurals, not credentials; `sids` still hits.
+const nonPluralGenericKeys = new Set(['session', 'key', 'code', 'state', 'ticket', 'sig', 'sso']);
+
+const singularForms = form => {
+  const out = [form];
+  if (form.endsWith('es')) out.push(form.slice(0, -2));
+  if (form.endsWith('s')) out.push(form.slice(0, -1));
+  return out;
+};
+// Same normalisation as the host: camelCase boundaries become separators, array indices and
+// trailing numeric segments are dropped, then the name is split into segments.
+function paramParts(name) {
+  const normalised = String(name ?? '')
+    .replace(/\[\d*\]/g, '')
+    .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
+    .toLowerCase();
+  const segments = normalised.split(/[^a-z0-9]+/).filter(Boolean);
+  while (segments.length > 1 && /^\d+$/.test(segments[segments.length - 1])) segments.pop();
+  return { segments, snake: segments.join('_'), joined: segments.join('') };
+}
+function isMetadataParam(snake, joined) {
+  if (metadataParamKeys.has(snake) || metadataParamKeys.has(joined)) return true;
+  if (sensitiveParamKeys.has(snake) || sensitiveParamKeys.has(joined)) return false;
+  for (const form of singularForms(snake)) {
+    if (metadataParamKeys.has(form)) return true;
+    if (sensitiveParamKeys.has(form)) continue;
+    if (metadataParamPrefixes.some(prefix => form.startsWith(prefix))) return true;
+    if (metadataParamSuffixes.some(suffix => form.endsWith(suffix))) return true;
+  }
+  return false;
+}
+const isStrongParamSegment = segment => sensitiveParamSegments.has(segment) ||
+  (segment.length > 1 && segment.endsWith('s') && sensitiveParamSegments.has(segment.slice(0, -1)));
+const isNonPluralGeneric = segments => segments.length === 1 &&
+  singularForms(segments[0]).some(form => nonPluralGenericKeys.has(form));
+const hasSensitiveParamSuffix = form => sensitiveParamSuffixes.some(suffix => form.endsWith(suffix));
+
 export function sensitiveQueryParam(name) {
-  const camel = String(name).replace(/([a-z0-9])([A-Z])/g, '$1 $2').toLowerCase();
-  const segments = camel.split(/[^a-z0-9]+/).filter(Boolean);
-  if (segments.some(segment => sensitiveParamSegments.has(segment))) return true;
-  const joined = segments.join('');
-  return sensitiveParamSuffixes.some(suffix => joined.endsWith(suffix));
+  const { segments, snake, joined } = paramParts(name);
+  if (!segments.length) return false;
+  if (isMetadataParam(snake, joined)) return false;
+  if (segments.some(isStrongParamSegment)) return true;
+  if (sensitiveParamKeys.has(snake) || sensitiveParamKeys.has(joined)) return true;
+  if (!isNonPluralGeneric(segments) &&
+    (singularForms(snake).some(form => sensitiveParamKeys.has(form)) ||
+      singularForms(joined).some(form => sensitiveParamKeys.has(form)))) return true;
+  if (hasSensitiveParamSuffix(joined)) return true;
+  if (singularForms(joined).some(hasSensitiveParamSuffix)) return true;
+  for (let i = 0; i < segments.length - 1; i += 1) {
+    if ((segments[i] === 'token' || segments[i] === 'tokens') &&
+      tokenValueFollowers.has(segments[i + 1])) return true;
+  }
+  return false;
 }
 
 function redactParams(params) {
@@ -48,15 +122,21 @@ function redactParams(params) {
   }
   return changed;
 }
-// OAuth implicit flows and some signed links put credentials in the fragment. When the hash
-// looks like key=value pairs, redact those pairs while keeping any route prefix intact.
+// OAuth implicit flows and some signed links put credentials in the fragment. A hash with a
+// query (`#/route?code=...`) keeps its route and redacts the pairs after the first `?`; a hash
+// that starts with key=value pairs is all parameters. Anything else — a plain anchor or a
+// path-style `#/route/access_token=...` — is left alone, exactly like the host's redactUrl:
+// guessing that a path segment is a credential would corrupt the route.
 function redactHash(hash) {
   const raw = String(hash || '').replace(/^#/, '');
-  if (!raw.includes('=')) return hash;
+  if (!raw) return hash;
   const split = raw.indexOf('?');
-  const route = split >= 0 ? raw.slice(0, split) : '';
-  const source = split >= 0 ? raw.slice(split + 1) : raw;
-  if (!/(?:^|&)[^=&\s]+=/.test(`&${source}`)) return hash;
+  let route = '';
+  let source = raw;
+  if (split >= 0) {
+    route = raw.slice(0, split);
+    source = raw.slice(split + 1);
+  } else if (!/^[^/?#]+=/.test(raw)) return hash;
   const params = new URLSearchParams(source);
   if (!redactParams(params)) return hash;
   const query = params.toString();

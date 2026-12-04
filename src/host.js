@@ -10,6 +10,7 @@ import { createFrameDecoder, encodeFrame } from './framing.js';
 import { lifecyclePolicy } from './lifecycle.js';
 import { NativeBridge } from './native-bridge.js';
 import { createRpc } from './rpc.js';
+import { redactError, redactText } from './redact.js';
 import { createSafety } from './safety.js';
 import { buildId } from './runtime.js';
 import { createWorkspace } from './workspace.js';
@@ -20,8 +21,13 @@ const logPath = join(home, 'host.log');
 const ownerPattern = /^[a-zA-Z0-9_-]{20,100}$/;
 const pipe = process.platform === 'win32';
 
+// host.log is append-only and outlives the process, so every line goes through the shared
+// redactor before it is written. Plain lines (listening, socket owner) pass through unchanged;
+// an error message that quotes a page URL or a token=... value cannot.
 function log(line) {
-  try { appendFileSync(logPath, `${new Date().toISOString()} ${line}\n`, { mode: 0o600 }); } catch {}
+  try {
+    appendFileSync(logPath, `${new Date().toISOString()} ${redactText(line)}\n`, { mode: 0o600 });
+  } catch {}
 }
 
 // Chrome spawns this process and owns its lifetime: stdin is the native messaging channel,
@@ -101,9 +107,13 @@ export async function nativeHost({
           reply({ value });
         } finally { pending--; }
       } catch (error) {
+        // The last gate before an error crosses the socket: a page URL or a token in the
+        // message must not reach the CLI. `code`/`status` stay the producer's values, and
+        // `details` keeps its slot with opaque values redacted (safety fields survive).
+        const safe = redactError(error, codes.ACTION_FAILED);
         reply({
-          error: error.message, code: error.code || codes.ACTION_FAILED, status: error.status || 500,
-          ...(error.details ? { details: error.details } : {})
+          error: safe.error, code: safe.code, status: error?.status || 500,
+          ...(error?.details ? { details: safe.details } : {})
         });
       }
     });

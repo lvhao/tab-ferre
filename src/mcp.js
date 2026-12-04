@@ -10,6 +10,7 @@ import { closeManyProperties, openManyProperties, readManyProperties } from './m
 import { workflowProperties } from './workflow.js';
 import { packageVersion, secret } from './config.js';
 import { lifecyclePolicy } from './lifecycle.js';
+import { redactDeep, redactText } from './redact.js';
 
 const session = { type: 'string', minLength: 36, maxLength: 36 };
 const inspectSections = {
@@ -126,13 +127,16 @@ export async function mcp() {
       }
       return { content: [{ type: 'text', text: JSON.stringify(result) }] };
     } catch (error) {
+      // Defense in depth: the host already redacts its replies, but the MCP layer can also
+      // fail locally (schema validation, run/for_each stitching). `code` keeps its meaning;
+      // `details` keeps its slot with opaque values redacted.
       return {
         isError: true,
         content: [{
           type: 'text',
           text: JSON.stringify({
-            error: error.message, code: error.code || 'ACTION_FAILED',
-            ...(error.details !== undefined ? { details: error.details } : {})
+            error: redactText(error?.message), code: error?.code || 'ACTION_FAILED',
+            ...(error?.details !== undefined ? { details: redactDeep(error.details) } : {})
           })
         }]
       };
