@@ -12,7 +12,8 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { webUrl } from './actions.js';
 import { home } from './config.js';
 import { codes, fail } from './errors.js';
-import { manyMaxTabs, rampWaves, redactUrl } from './many.js';
+import { manyMaxTabs, rampWaves } from './many.js';
+import { redactDeep, redactError, redactText, redactUrl } from './redact.js';
 import { rawHrefsOf } from './workspace.js';
 import { profileOf } from './safety.js';
 
@@ -282,59 +283,10 @@ const summaryOf = result => {
   return { ok: true };
 };
 
-// A segment such as token/auth keeps its meaning through prefixes and camelCase
-// (prefix_xsec_token, accessToken). Generic words (code/session/key/sig) only match as the
-// complete key, so statusCode, sessionCount, sortKey and design survive.
-const strongSegments = new Set([
-  'token', 'tokens', 'auth', 'authorization', 'authtoken', 'sessionid', 'sessiontoken',
-  'phpsessid', 'csrf', 'xsrf', 'apikey', 'secret', 'clientsecret', 'password', 'passwd',
-  'pwd', 'credential', 'credentials', 'otp', 'jwt', 'bearer', 'cookie', 'nonce',
-  'signature', 'sign'
-]);
-const exactKeys = new Set([
-  ...strongSegments, 'code', 'session', 'session_id', 'sid', 'sig', 'key', 'sso', 'ticket',
-  'api_key', 'access_key'
-]);
-const keySegments = key => String(key)
-  .replace(/([a-z0-9])([A-Z])/g, '$1_$2').toLowerCase()
-  .split(/[^a-z0-9]+/).filter(Boolean);
-const sensitiveKey = key => {
-  const segments = keySegments(key);
-  return segments.some(segment => strongSegments.has(segment)) ||
-    exactKeys.has(segments.join('_'));
-};
-const redactText = value => String(value ?? '')
-  .replace(/https?:\/\/[^\s"'<>]+/gi, match => redactUrl(match))
-  // Authorization headers: stop at a comma/semicolon so later fields on the same line survive.
-  // A quoted JSON value is left to the quoted-key rule below.
-  .replace(/\b((?:proxy-)?authorization)\s*[:=][ \t]*(?!["'])[^\r\n,;]+/gi, '$1=redacted')
-  // key=value (includes camelCase and prefixed keys); braces open a nested object, not a
-  // scalar credential, so the value never consumes them.
-  .replace(/([A-Za-z_$][A-Za-z0-9_$-]*)\s*=\s*([^&\s"'<>{}]+)/g,
-    (match, key) => sensitiveKey(key) ? `${key}=redacted` : match)
-  // Quoted JSON / object value: escaped quotes and backslashes stay inside the value.
-  .replace(/(["']?)([A-Za-z_$][A-Za-z0-9_$-]*)\1\s*:\s*(["'])((?:\\[\s\S]|[^"'\\\r\n])*)\3/g,
-    (match, quote, key, valueQuote) =>
-      sensitiveKey(key) ? `${quote}${key}${quote}:${valueQuote}redacted${valueQuote}` : match)
-  // Bare key: value; never consumes object braces, so {"token": {...}} stays parseable.
-  .replace(/(["']?)([A-Za-z_$][A-Za-z0-9_$-]*)\1\s*:\s*([^\s"',<>&{}]+)/g,
-    (match, quote, key) => sensitiveKey(key) ? `${quote}${key}${quote}:redacted` : match);
-const redactDeep = (value, depth = 0) => {
-  if (depth > 8) return null;
-  if (typeof value === 'string') return redactText(value);
-  if (Array.isArray(value)) return value.map(item => redactDeep(item, depth + 1));
-  if (!value || typeof value !== 'object') return value;
-  const copy = {};
-  for (const [key, item] of Object.entries(value)) {
-    if (key === 'rawHrefs' || key === '_raws') continue;
-    copy[key] = redactDeep(item, depth + 1);
-  }
-  return copy;
-};
-const errorOf = error => ({
-  error: redactText(error.message || error).slice(0, 500),
-  code: error.code || codes.ACTION_FAILED
-});
+// Every credential rule lives in ./redact.js. This module only decides which field is a
+// protocol field (`code`, `hasSecret`, counts, `ok`/`partial`) and which is opaque data
+// (`details`, cards, read bodies), so the same key list serves the digest, the artifact and
+// the batch surfaces.
 const countFor = result => {
   if (typeof result === 'string') return 1;
   if (!result || typeof result !== 'object') return 0;
@@ -369,23 +321,120 @@ const dedupe = (rows, field, extract = row => row) => {
 };
 const snippet = (text, maxChars) => typeof text === 'string'
   ? (text.length > maxChars ? `${text.slice(0, maxChars)}…` : text) : '';
-const redactRow = row => {
-  if (!row || typeof row !== 'object') return row;
+
+// The surface adapters below decide only *which* field is protocol data and which is opaque.
+// Protocol fields (`code`, `hasSecret`, `ok`, counts, session ids) keep their value; opaque
+// fields (`details`, cards, read bodies, URLs) go through the shared primitives. This is why
+// the artifact is not a single `redactDeep`: `code` means a machine error code in an envelope
+// and an OAuth code inside `details`, and only the schema can tell them apart.
+//
+// `project` walks one object against a field table; a key missing from the table falls back to
+// data-mode, so a field added later cannot leak by default.
+const keep = value => value;
+const keepFields = keys => Object.fromEntries(keys.map(key => [key, keep]));
+const bounded = value => redactText(value ?? '').slice(0, 500);
+// A read body is bounded before it reaches this adapter; redact first, then re-bound so the
+// placeholder can never grow an artifact past the body it replaced.
+const body = text => {
+  if (typeof text !== 'string') return text;
+  const redacted = redactText(text);
+  return redacted.length > text.length ? redacted.slice(0, text.length) : redacted;
+};
+const project = (value, table) => {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return redactDeep(value);
   const copy = {};
-  for (const [key, value] of Object.entries(row)) {
-    if (['index', 'missing', 'valid'].includes(key)) copy[key] = value;
-    else if (typeof value === 'string') copy[key] = redactText(value);
-    else copy[key] = null;
+  for (const [key, item] of Object.entries(value)) {
+    const handler = table[key];
+    copy[key] = handler ? handler(item) : redactDeep(item);
   }
   return copy;
 };
-const redactRead = (read, maxChars) => ({
-  ...read, title: redactText(read.title || ''), url: redactUrl(read.url || ''),
-  text: snippet(read.text, maxChars)
+
+// Cards and extract rows: `index`/`missing`/`valid` are structure; every other field is data.
+const redactRow = row => project(row, { index: keep, missing: keep, valid: keep });
+
+// A read item (`read_many.results[]`, a batch session, or its nested `read`): title/url/text
+// are page data, code/hasSecret/ok are protocol.
+const readTable = {
+  title: value => redactText(value ?? ''), url: value => redactUrl(value ?? ''),
+  text: body, snippet: value => redactText(value ?? ''), error: bounded,
+  read: value => redactReadItem(value),
+  ...keepFields(['code', 'hasSecret', 'ok', 'skipped', 'index', 'session', 'id', 'elapsedMs',
+    'readyState', 'truncated', 'closed'])
+};
+function redactReadItem(item) { return project(item, readTable); }
+
+// A failure item is `{session, error, code}`; the session id is protocol, the text is data.
+const redactFailure = failure => project(failure, {
+  session: keep, code: keep, hasSecret: keep, error: bounded
 });
 
-// Runs artifacts are plain local JSON with a seven-day retention window. Tokens and credentials
-// are removed from every URL and field value before the object reaches this writer.
+// A digest/phase/step error entry. `code`/`hasSecret` are the producer's protocol fields;
+// `error` is text; `details` is opaque and keeps its keys but redacts its values.
+const redactErrorEntry = entry => project(entry, {
+  code: keep, hasSecret: keep, step: keep, type: keep, phase: keep, error: bounded,
+  failures: value => Array.isArray(value) ? value.map(redactFailure) : redactDeep(value),
+  details: value => redactDeep(value)
+});
+
+const redactCleanup = cleanup => project(cleanup, {
+  failures: value => Array.isArray(value) ? value.map(redactFailure) : redactDeep(value),
+  ...keepFields(['policy', 'closed', 'failed', 'timedOut', 'skipped', 'kept'])
+});
+
+// `steps[].result` has one shape per step type: a session id (open), extract rows, an
+// open_batch/read_batch/close_batch summary with sessions/results/failures, or a plain
+// action result.
+const redactResult = result => typeof result === 'string' ? result : project(result, {
+  error: bounded, details: value => redactDeep(value),
+  sessions: value => Array.isArray(value) ? value.map(redactReadItem) : redactDeep(value),
+  results: value => Array.isArray(value) ? value.map(redactReadItem) : redactDeep(value),
+  rows: value => Array.isArray(value) ? value.map(redactRow) : redactDeep(value),
+  failures: value => Array.isArray(value) ? value.map(redactFailure) : redactDeep(value),
+  cleanup: value => redactCleanup(value),
+  ...keepFields(['code', 'hasSecret', 'ok', 'partial', 'stopped', 'skipped', 'count', 'opened',
+    'closed', 'failed', 'createdTabs', 'concurrency', 'elapsedMs', 'truncated', 'waitedMs',
+    'roundId', 'round', 'policy', 'reason', 'errors'])
+});
+
+const redactStep = step => project(step, {
+  error: bounded, result: value => redactResult(value),
+  ...keepFields(['index', 'type', 'name', 'ok', 'durationMs', 'code', 'hasSecret'])
+});
+
+const redactPhase = phase => project(phase, {
+  errors: value => Array.isArray(value) ? value.map(redactErrorEntry) : redactDeep(value),
+  ...keepFields(['name', 'type', 'startedAt', 'durationMs', 'ok', 'count', 'navigations',
+    'concurrency', 'peakTabs', 'opened', 'failed', 'skipped', 'partial', 'closed', 'code',
+    'hasSecret'])
+});
+
+// Protocol-aware, idempotent artifact redaction: the full digest plus every step result.
+const redactArtifact = value => project(value, {
+  cards: item => Array.isArray(item) ? item.map(redactRow) : redactDeep(item),
+  reads: item => Array.isArray(item) ? item.map(redactReadItem) : redactDeep(item),
+  errors: item => Array.isArray(item) ? item.map(redactErrorEntry) : redactDeep(item),
+  phases: item => Array.isArray(item) ? item.map(redactPhase) : redactDeep(item),
+  steps: item => Array.isArray(item) ? item.map(redactStep) : redactDeep(item),
+  ...keepFields(['code', 'hasSecret', 'ok', 'partial'])
+});
+
+// The digest/artifact error envelope: the producer's `code`/`hasSecret` survive verbatim and
+// the opaque `details` is data-mode (so a `details.code` is redacted while the envelope `code`
+// is not). Only the message is text-redacted and bounded.
+const errorOf = error => redactError(error, codes.ACTION_FAILED);
+
+// Runtime read copy for the artifact: redact first, then cap to the step's snippet budget.
+const redactRead = (read, maxChars) => ({
+  ...redactReadItem(read),
+  title: redactText(read.title || ''), url: redactUrl(read.url || ''),
+  text: snippet(redactText(read.text), maxChars)
+});
+
+// Runs artifacts are plain local JSON with a seven-day retention window. Both directions go
+// through the schema-aware redactor: a write keeps protocol fields and redacts opaque data,
+// and a read re-runs it so an artifact written by an older build (or by hand) cannot hand a
+// token back through `runs show`. The file itself is never rewritten on read.
 export function createRunStore({ stateDir = home, now = () => Date.now(), clean = true } = {}) {
   const directory = join(stateDir, runsDirName);
   function prune() {
@@ -406,7 +455,7 @@ export function createRunStore({ stateDir = home, now = () => Date.now(), clean 
       mkdirSync(directory, { recursive: true, mode: 0o700 });
       prune();
       const path = join(directory, `${runId}.json`);
-      writeFileSync(path, JSON.stringify(value, null, 2), { mode: 0o600 });
+      writeFileSync(path, JSON.stringify(redactArtifact(value), null, 2), { mode: 0o600 });
       return path;
     },
     read(runId) {
@@ -415,7 +464,9 @@ export function createRunStore({ stateDir = home, now = () => Date.now(), clean 
       try {
         const path = join(directory, `${runId}.json`);
         if (statSync(path).mtimeMs <= now() - runRetentionMs) return null;
-        return JSON.parse(readFileSync(path, 'utf8'));
+        // Defensive re-redaction: an artifact written before this build (or by hand) is still
+        // returned redacted, and the file on disk is left exactly as it was.
+        return redactArtifact(JSON.parse(readFileSync(path, 'utf8')));
       } catch { return null; }
     },
     // Metadata for `tab-ferre runs list`: enough to identify a run without loading step
@@ -528,10 +579,17 @@ export function createWorkflow({
         safety.stop(ownerId, { reason, origin: definition.steps[0]?.url });
       }
     };
+    // Batch failure lists keep the session id (protocol) and a redacted message; a producer
+    // `hasSecret` flag survives and `details` stays data-mode (T1 contract), so the digest
+    // failure item has the same shape as the batch item it came from.
     const failureDetails = items => items.map(item => ({
       session: item.session || item.id || '',
-      error: redactText(item.error || item.code || 'failed').slice(0, 500),
-      code: item.code || codes.ACTION_FAILED
+      ...redactError({
+        message: item.error || item.code || 'failed',
+        code: item.code,
+        ...(item.hasSecret !== undefined ? { hasSecret: item.hasSecret } : {}),
+        ...(item.details !== undefined ? { details: item.details } : {})
+      }, codes.ACTION_FAILED)
     }));
     // A close failure is retried once; anything still open is reported as a residual tab so
     // the digest is partial and the caller knows cleanup was incomplete.
@@ -915,6 +973,8 @@ export function createWorkflow({
                     url: redactUrl(item.url || okSessions[item.index]?.url || ''),
                     read: redactRead(item, step.read?.maxChars ?? 2000)
                   });
+                  // The snippet is redacted before it is cut, so a truncation never leaves a
+                  // token prefix; `code` is the producer's protocol code and is kept.
                   digest.reads.push({
                     index: item.index,
                     title: redactText(item.title || ''),
@@ -1165,7 +1225,7 @@ export function createWorkflow({
           step: 0, phase: 'cleanup',
           error: `${cleanup.failed} tab(s) remain open after cleanup`,
           code: codes.ACTION_FAILED,
-          ...(cleanup.failures ? { failures: cleanup.failures } : {})
+          ...(cleanup.failures ? { failures: cleanup.failures.map(redactFailure) } : {})
         });
       }
       safety.resume(ownerId);
@@ -1185,7 +1245,7 @@ export function createWorkflow({
         steps: steps.map(step => ({ ...step, result: stepResults.get(step.index) })),
         finishedAt: new Date(startedAt + digest.elapsedMs).toISOString()
       };
-      try { digest.artifact = runs.write(runId, redactDeep(artifact)); }
+      try { digest.artifact = runs.write(runId, artifact); }
       catch (error) { digest.errors.push({ step: 0, phase: 'artifact', ...errorOf(error) }); }
       entry.state = 'done';
       entry.status = digest.ok ? 'done' : 'partial';
