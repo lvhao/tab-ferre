@@ -48,38 +48,9 @@ export const openManyProperties = {
   cleanup: optional({ type: 'string', enum: ['close_opened', 'keep_opened'] })
 };
 
-// Query parameters that authenticate a request: xsec_token, accessToken, sessionid, ...
 // Returned URLs keep their shape but never a credential; the caller keeps the original if it
-// needs to reopen the page.
-const sensitiveSegments = new Set([
-  'token', 'auth', 'authorization', 'secret', 'password', 'passwd', 'session', 'sessionid',
-  'sid', 'sig', 'signature', 'credential', 'credentials', 'apikey', 'accesskey', 'key',
-  'ticket', 'nonce'
-]);
-const isSensitiveKey = key => key
-  .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
-  .toLowerCase()
-  .split(/[^a-z0-9]+/)
-  .some(segment => sensitiveSegments.has(segment));
-
-export function redactUrl(value) {
-  if (typeof value !== 'string' || !value) return value;
-  let url;
-  try { url = new URL(value); } catch { return value; }
-  if (!['http:', 'https:'].includes(url.protocol)) return value;
-  let changed = false;
-  for (const key of [...url.searchParams.keys()]) {
-    if (!isSensitiveKey(key)) continue;
-    url.searchParams.set(key, 'redacted');
-    changed = true;
-  }
-  if (url.username || url.password) {
-    url.username = '';
-    url.password = '';
-    changed = true;
-  }
-  return changed ? url.href : value;
-}
+// needs to reopen the page. The key rule lives in ./redact.js so every surface shares one list.
+export { redactUrl } from './redact.js';
 
 // A referrer is advisory: anything that is not a plain same-origin http(s) URL is dropped
 // instead of failing the batch. High-risk hosts refuse to open without one later on.
