@@ -108,6 +108,11 @@ export const workflowProperties = {
 const present = (value, key) => Object.hasOwn(value, key) && value[key] !== undefined;
 const isVariable = value => typeof value === 'string' && /^\$[A-Za-z][A-Za-z0-9_-]{0,39}$/.test(value);
 const isName = value => typeof value === 'string' && namePattern.test(value);
+const isRoundName = value => {
+  if (typeof value !== 'string') return false;
+  const name = value.trim();
+  return name.length >= 1 && name.length <= 24 && !/\p{Cc}/u.test(name);
+};
 const isField = value => typeof value === 'string' && fieldNamePattern.test(value) && !reservedFieldNames.has(value);
 const failStep = (index, message) => fail(`Workflow step ${index + 1}: ${message}`, 400, codes.INVALID_REQUEST);
 
@@ -120,7 +125,10 @@ export function normalizeWorkflow(args, { safety } = {}) {
   const unknown = Object.keys(args).filter(key => !Object.hasOwn(workflowProperties, key));
   if (unknown.length) throw fail(`Unexpected workflow argument: ${unknown[0]}`, 400, codes.INVALID_REQUEST);
   const { name, steps } = args;
-  if (!isName(name)) throw fail('Invalid workflow name', 400, codes.INVALID_REQUEST);
+  // The definition name titles the workflow round for every open step. It is a user-facing
+  // round name, not a DSL identifier: any non-control characters are allowed, capped at 24.
+  if (!isRoundName(name)) throw fail('Invalid workflow name (1-24 characters)', 400, codes.INVALID_REQUEST);
+  const workflowName = name.trim();
   if (!Array.isArray(steps) || steps.length < 1 || steps.length > maxSteps)
     throw fail(`steps must contain 1-${maxSteps} actions`, 400, codes.INVALID_REQUEST);
   const budgetMs = args.budgetMs ?? defaultBudgetMs;
@@ -173,6 +181,8 @@ export function normalizeWorkflow(args, { safety } = {}) {
     if (extra.length) throw failStep(index, `unexpected ${extra[0]}`);
     for (const key of need) if (!present(step, key)) throw failStep(index, `${type} requires ${key}`);
     if (present(step, 'as') && !isName(step.as)) throw failStep(index, 'invalid as name');
+    if (type === 'open' && present(step, 'name') && !isRoundName(step.name))
+      throw failStep(index, 'name must be 1-24 characters');
     const usesVariable = value => {
       if (!isVariable(value)) return false;
       if (!variables.has(value.slice(1))) throw failStep(index, `unknown variable ${value}`);
@@ -257,7 +267,7 @@ export function normalizeWorkflow(args, { safety } = {}) {
     return step;
   });
   return {
-    name, steps: normalized, budgetMs, profile, allowFast: args.safety?.allowFast === true,
+    name: workflowName, steps: normalized, budgetMs, profile, allowFast: args.safety?.allowFast === true,
     maxChars, origin, async: args.async === true
   };
 }
@@ -704,14 +714,14 @@ export function createWorkflow({
     };
     const timing = () => ({ at: now(), now: () => now(), tabs: () => digest.peakTabs });
     // A budget/cancel stop breaks pacing waits immediately; the safety governor's pacing wait
-    // itself is bounded by its own deadline and re-checks stop-all every iteration.
-    const pause = async (milliseconds, stepTimeout) => {
+    // itself is bounded by its own deadline and re-checks stop-all every iteration. A pause
+    // sleeps its requested time; an explicit step deadline is enforced by the step timer.
+    const pause = async milliseconds => {
       try {
         if (milliseconds <= 0) return;
         if (controller.signal.aborted) throw abortError();
-        const limit = Math.min(milliseconds, stepTimeout ?? milliseconds);
         await Promise.race([
-          sleep(limit, { signal: controller.signal }),
+          sleep(milliseconds, { signal: controller.signal }),
           new Promise((resolve, reject) => {
             if (controller.signal.aborted) { reject(abortError()); return; }
             controller.signal.addEventListener('abort', () => reject(abortError()), { once: true });
@@ -741,7 +751,7 @@ export function createWorkflow({
         throw error;
       }
       if (stepTimeout && stepStartedAt && now() - stepStartedAt > stepTimeout) {
-        const error = fail('Workflow step timeout', 409, codes.COMMAND_TIMEOUT);
+        const error = fail('Workflow step timeout', 409, 'STEP_TIMEOUT');
         error.workflowReason = 'STEP_TIMEOUT';
         abort('STEP_TIMEOUT');
         throw error;
@@ -783,8 +793,16 @@ export function createWorkflow({
         stepStartedAt = now();
         const stepStart = timing();
         const navBefore = digest.navigations;
-        const timeoutMs = step.timeoutMs ?? maxStepTimeoutMs;
+        // An explicit timeoutMs is a hard per-step deadline; omitted means the run budget is
+        // the only time bound (batch steps can legitimately spend their time in pacing waits).
+        const timeoutMs = step.timeoutMs;
         const label = step.as || `${step.type}-${index + 1}`;
+        // The deadline aborts an in-flight browser call and makes the run partial with
+        // STEP_TIMEOUT.
+        const stepTimer = timeoutMs === undefined ? null : setTimeout(() => {
+          if (!halted) abort('STEP_TIMEOUT');
+        }, timeoutMs);
+        stepTimer?.unref?.();
         let result;
         try {
           if (step.type === 'open') {
@@ -805,7 +823,7 @@ export function createWorkflow({
               allowFast: definition.allowFast, tabs: activeTabs + 1
             });
             const opened = await workspace.open(ownerId, {
-              url: url.href, ...(step.name ? { name: step.name } : {}), new_round: true
+              url: url.href, name: step.name ? step.name.trim() : definition.name, new_round: true
             }, startedAt, {
               signal: controller.signal,
               cleanupRemaining: () => cleanupRemainingMs(),
@@ -823,13 +841,13 @@ export function createWorkflow({
             result = await workspace.perform({ owner: ownerId }, session, 'scroll', {
               dy: step.dy ?? 0, dx: step.dx ?? 0
             }, actionOptions());
-            if (step.waitMs) await pause(step.waitMs, timeoutMs);
+            if (step.waitMs) await pause(step.waitMs);
           } else if (step.type === 'extract') {
             const session = resolve(step.session);
             const rows = [], raws = [];
             const limit = step.limit ?? maxRows;
             for (let attempt = 0; attempt < 4; attempt++) {
-              check();
+              check(timeoutMs);
               const extracted = await workspace.perform({ owner: ownerId }, session, 'extract', {
                 root: step.root, fields: step.fields, limit,
                 ...(step.frames ? { frames: step.frames } : {}),
@@ -839,9 +857,9 @@ export function createWorkflow({
               const raw = rawHrefsOf(extracted);
               if (raw) raws.push(...raw);
               if (rows.length >= limit || !(extracted.rows || []).length) break;
-              check();
+              check(timeoutMs);
               await workspace.perform({ owner: ownerId }, session, 'scroll', { dy: 1200 }, actionOptions());
-              await pause(400, timeoutMs);
+              await pause(400);
             }
             // Keep each row's host-only raw hrefs aligned through truncation and dedupe, then
             // publish only redacted rows. open_batch reads the raw values from the WeakMap.
@@ -915,7 +933,7 @@ export function createWorkflow({
             const skippedQuota = [];
             let batchCode = null, batchConcurrency = 1;
             for (let offset = 0; offset < urls.length;) {
-              check();
+              check(timeoutMs);
               const room = roundRoom();
               if (room <= 0) {
                 skippedQuota.push(...urls.slice(offset));
@@ -928,7 +946,7 @@ export function createWorkflow({
                 urls: batch.map(url => webUrl(url).href),
                 name: definition.name,
                 ...(step.noRound ? {} : { newRound: true }),
-                ...(step.referrer ? { referrer: redactUrl(step.referrer) } : {}),
+                ...(step.referrer ? { referrer: step.referrer } : {}),
                 ...(step.keepLive ? { keepLive: true } : {}),
                 concurrency: step.concurrency ?? size,
                 ...(step.ramp ? { ramp: step.ramp } : {}),
@@ -977,7 +995,7 @@ export function createWorkflow({
               // only produce NO_SUCH_TAB noise. The open failure is the reported outcome.
               const groupClosed = Boolean(opened.cleanup && (opened.cleanup.closed || opened.cleanup.failed));
               if (step.read && okSessions.length && !groupClosed) {
-                check();
+                check(timeoutMs);
                 const read = await workspace.readMany({ owner: ownerId }, {
                   sessions: okSessions.map(item => item.id),
                   ...(step.concurrency ? { concurrency: step.concurrency } : {}),
@@ -1172,7 +1190,7 @@ export function createWorkflow({
               result = { ok: false, ...closed, partial: true };
             } else result = { ok: true, ...closed };
           } else if (step.type === 'pause') {
-            await pause(step.ms, timeoutMs);
+            await pause(step.ms);
             result = { ok: true, waitedMs: step.ms };
           } else if (step.type === 'assert') {
             const value = resolve(step.from);
@@ -1181,6 +1199,8 @@ export function createWorkflow({
               throw fail(`Assertion failed: expected at least ${step.atLeast}, got ${count}`, 409, codes.INVALID_REQUEST);
             result = { ok: true, count };
           }
+          // A browser call that ignored the abort still fails the step when it returns late.
+          if (timeoutMs !== undefined) check(timeoutMs);
           remember(result, step.as);
           stepResults.set(index + 1, result);
           const phaseErrors = result && Array.isArray(result.failures) && result.failures.length
@@ -1203,6 +1223,8 @@ export function createWorkflow({
           // same-batch challenge is the common case, where the open already aborted the run.
           const challengeStop = error.code === codes.CHALLENGE ||
             error.workflowReason === 'CHALLENGE' || halted === 'CHALLENGE';
+          const timeoutStop = error.code === 'STEP_TIMEOUT' ||
+            error.workflowReason === 'STEP_TIMEOUT' || halted === 'STEP_TIMEOUT';
           if (challengeStop) {
             digest.challenge = true;
             abort('CHALLENGE');
@@ -1221,7 +1243,9 @@ export function createWorkflow({
           // generic STOPPED code, so error consumers stay consistent with digest.reason.
           const reported = challengeStop && error.code !== codes.CHALLENGE
             ? { message: error.message, code: codes.CHALLENGE }
-            : error;
+            : timeoutStop && error.code !== 'STEP_TIMEOUT'
+              ? { message: 'Workflow step timeout', code: 'STEP_TIMEOUT' }
+              : error;
           if (error.workflowReason) {
             rememberReason(error.workflowReason);
             if (error.code === 'BUDGET_EXCEEDED') {
@@ -1240,6 +1264,8 @@ export function createWorkflow({
           steps.push({ index: index + 1, type: step.type, name: label, ok: false, durationMs: now() - stepStart.at, ...artifactError(reported) });
           fatal = error;
           break;
+        } finally {
+          if (stepTimer) clearTimeout(stepTimer);
         }
       }
     } catch (error) {

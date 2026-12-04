@@ -43,7 +43,7 @@ function memoryArchive() {
 // both a redacted href and a private raw href (the same contract as the extension), `read`
 // returns a long body that the digest must reduce to a snippet, and `scroll` advances the
 // virtual page. Optional hooks inject CHALLENGE or slow navigation waits.
-function fakeBridge({ onOpen, onRead, onExtract, onClose, rowHref, readText, slowOpen, slowOpenMs = 3000 } = {}) {
+function fakeBridge({ onOpen, onRead, onExtract, onClose, rowHref, readText, readUrl, slowOpen, slowOpenMs = 3000 } = {}) {
   const calls = [], pages = new Map();
   return {
     ws: {}, calls, pages,
@@ -84,7 +84,7 @@ function fakeBridge({ onOpen, onRead, onExtract, onClose, rowHref, readText, slo
         const readFailure = onRead?.(id, args);
         if (readFailure) throw readFailure;
         return {
-          title: `Detail ${id.slice(0, 6)}`, url: url(`/detail/${id.slice(0, 6)}`, 'secret-123'),
+          title: `Detail ${id.slice(0, 6)}`, url: readUrl ?? url(`/detail/${id.slice(0, 6)}`, 'secret-123'),
           text: readText ?? 'A'.repeat(5000), readyState: 'complete', truncated: true
         };
       }
@@ -164,6 +164,14 @@ test('normalizeWorkflow rejects illegal types, variables, oversized steps and fi
   assert.throws(() => normalizeWorkflow({ ...base, steps: Array.from({ length: 33 }, () => ({ type: 'pause', ms: 1 })) }), /1-32/);
   assert.throws(() => normalizeWorkflow({ ...base, budgetMs: 120001 }), /budgetMs must be/);
   assert.throws(() => normalizeWorkflow({ ...base, safety: { profile: 'fast' } }), /allowFast/);
+  assert.throws(() => normalizeWorkflow({ ...base, name: 'x'.repeat(25) }), /Invalid workflow name/);
+  assert.doesNotThrow(() => normalizeWorkflow({ ...base, name: '中文流程' }));
+  assert.throws(() => normalizeWorkflow({ ...base, steps: [
+    { type: 'pause', ms: 1, timeoutMs: 30001 }
+  ] }), /timeoutMs is out of range/);
+  assert.throws(() => normalizeWorkflow({ ...base, steps: [
+    { type: 'open', url: url('/a'), name: 'x'.repeat(25) }
+  ] }), /name must be 1-24 characters/);
   assert.throws(() => normalizeWorkflow({ ...base, steps: [{ type: 'open_batch', urls: ['https://fixture.test/1'], batchSize: 11 }] }), /batchSize/);
   assert.throws(() => normalizeWorkflow({ ...base, steps: [{ type: 'open', url: 'javascript:alert(1)' }] }), /HTTP/);
   assert.throws(() => normalizeWorkflow({ ...base, steps: [...Array.from({ length: 6 }, () => ({ type: 'open_batch', urls: ['https://fixture.test/1'], batchSize: 1 }))] }), /detail navigations/);
@@ -203,6 +211,43 @@ test('R1 fixture: one workflow call collects 50 cards, records phases and never 
   assert.equal(f.bridge.calls.filter(call => call.action === 'read').length, 0);
   assert.equal(f.archive.all().filter(item => item.mode !== 'closed').length, 0);
   assert.ok(digest.artifact && readFileSync(digest.artifact, 'utf8').includes('"cards"'));
+});
+
+test('C8: the workflow definition name titles every open round', async context => {
+  const f = fixture(context);
+  const digest = await run(f, { name: '中文流程', steps: [
+    { type: 'open', url: url('/explore'), as: 'feed' }
+  ] });
+  assert.equal(digest.ok, true, JSON.stringify(digest.errors));
+  const call = f.bridge.calls.find(item => item.action === 'open');
+  assert.equal(call.args.title, '中文流程');
+  assert.equal(f.archive.all()[0].roundName, '中文流程');
+});
+
+test('C8: a per-step timeout aborts the step and reports STEP_TIMEOUT', async context => {
+  const f = fixture(context, {
+    bridgeOptions: { slowOpen: target => /slow/.test(target), slowOpenMs: 3000 }
+  });
+  const began = Date.now();
+  const digest = await run(f, { steps: [
+    { type: 'open', url: url('/slow'), as: 'slow', timeoutMs: 10 }
+  ] });
+  const elapsed = Date.now() - began;
+  assert.equal(digest.ok, false);
+  assert.equal(digest.partial, true);
+  assert.equal(digest.reason, 'STEP_TIMEOUT');
+  assert.equal(digest.errors[0]?.code, 'STEP_TIMEOUT');
+  assert.ok(elapsed < 1500, `step timeout kept the run ${elapsed}ms`);
+  assert.equal(f.archive.all().filter(item => item.mode !== 'closed').length, 0);
+});
+
+test('C8: an explicit step timeout also bounds a pause and reports STEP_TIMEOUT', async context => {
+  const f = fixture(context, { virtualPause: true });
+  const digest = await run(f, { steps: [{ type: 'pause', ms: 1000, timeoutMs: 10 }] });
+  assert.equal(digest.ok, false);
+  assert.equal(digest.partial, true);
+  assert.equal(digest.reason, 'STEP_TIMEOUT');
+  assert.equal(digest.errors[0]?.code, 'STEP_TIMEOUT');
 });
 
 test('G fixture: one call extracts 50 links, reads and closes seven batches of nine', async context => {
@@ -776,6 +821,22 @@ test('P0-2: prefixed and bare sensitive keys are redacted in errors, read snippe
   assert.match(read.reads[0].snippet, /\{"token":"redacted"\}/);
   for (const kept of ['statusCode=200', 'sortKey=name', 'sessionCount=3', 'design=ok', 'country_code=CN'])
     assert.ok(read.reads[0].snippet.includes(kept), `${kept} was over-redacted`);
+});
+
+test('C8: workflow digest and artifact redact read URL query and fragment credentials', async context => {
+  const f = fixture(context, {
+    bridgeOptions: { readUrl: 'https://fixture.test/detail/1?code=code-secret&note=42#access_token=hash-secret' }
+  });
+  const digest = await run(f, { steps: [
+    { type: 'open', url: url('/explore'), as: 'feed' },
+    { type: 'open_batch', urls: [url('/detail/1')], batchSize: 1, referrer: url('/explore'), read: {} }
+  ] });
+  assert.equal(digest.ok, true, JSON.stringify(digest.errors));
+  assert.match(digest.reads[0].url, /code=redacted/);
+  assert.match(digest.reads[0].url, /note=42/);
+  assert.match(digest.reads[0].url, /#access_token=redacted/);
+  assert.ok(!JSON.stringify(digest).includes('secret'));
+  assert.ok(!readFileSync(digest.artifact, 'utf8').includes('secret'));
 });
 
 test('P1-7: an internal budget abort does not also report CANCELLED', async context => {
