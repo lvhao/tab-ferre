@@ -36,12 +36,20 @@ const withDeadline = async (promise, milliseconds) => {
   return outcome;
 };
 const compactNode = ({ ref, role, name, depth, frame }) => ({ ref, role, name, depth, frame });
-// A batch halt keeps its protocol fields (`reason`, `code`) exactly as the producer set them
-// and exposes only the redacted message. `redactError` supplies the same `code || fallback`
-// rule the hand-built object used, so callers branching on the code are unaffected.
-const batchHalt = (reason, error, fallbackCode = codes.ACTION_FAILED) => {
-  const redacted = redactError(error, fallbackCode);
-  return { reason, error: redacted.error, code: redacted.code };
+// Every error string that leaves the host or lands in state.json goes redact-first, then cut to
+// the protocol's 500-char ceiling (plan §3.5). Redacting after a cut could emit half a token.
+const errorText = value => redactText(value ?? '').slice(0, 500);
+// A batch halt keeps every protocol field `redactError` produces: `code`/`hasSecret` as the
+// producer set them, `details` in data-mode, and only the message redacted. Missing fields stay
+// missing (§3.2.10), so callers can tell "no details" from "empty details".
+const batchHalt = (reason, error, fallbackCode = codes.ACTION_FAILED) => ({
+  reason, ...redactError(error, fallbackCode)
+});
+// The halt's protocol fields without the internal `reason` tag, ready to spread onto a result
+// envelope. Only present fields are spread, so hasSecret/details are never invented.
+const haltFields = halt => {
+  const { reason, ...fields } = halt;
+  return fields;
 };
 // Raw detail URLs for internal callers such as a workflow's openReadClose. The values live in
 // a module-private WeakMap, so no property walk, symbol registry, JSON or structured clone can
@@ -121,6 +129,18 @@ export function createWorkspace({
   // concurrent and consecutive batches of the same owner.
   let batchReserved = 0;
   const ownerReserved = new Map();
+  // The last raw close error per session. Only `closeSession` writes it; the persisted
+  // autoCloseError string cannot carry the producer's code/hasSecret/details, so cleanup
+  // reads the original object here and hands it to redactError. Module-private: nothing
+  // serializes it and it is dropped as soon as a close succeeds. Bounded so a long-lived host
+  // that accumulates failed closes cannot grow the map without limit.
+  const closeErrors = new Map();
+  const closeErrorsMax = 64;
+  const rememberCloseError = (id, error) => {
+    closeErrors.delete(id);
+    closeErrors.set(id, error);
+    while (closeErrors.size > closeErrorsMax) closeErrors.delete(closeErrors.keys().next().value);
+  };
 
   const sessions = () => archive.all();
   const active = () => sessions().filter(item => item.mode !== 'closed');
@@ -137,6 +157,9 @@ export function createWorkspace({
   async function closeSession(session, reason) {
     if (!['agent', 'opening'].includes(session.mode) || busy.has(session.id)) return false;
     if (!bridge.ws) return false;
+    // Drop any error from an earlier attempt before this one can fail: a caller that asks why
+    // the close failed must get this attempt's producer error, never a stale one.
+    closeErrors.delete(session.id);
     busy.add(session.id);
     try {
       await bridge.call(session.id, 'close');
@@ -145,13 +168,16 @@ export function createWorkspace({
       session.lastUsed = now();
       session.leaseExpired = false;
       session.autoCloseError = undefined;
+      closeErrors.delete(session.id);
       archive.log(session, 'auto-close', reason);
       archive.prune();
       return true;
     } catch (error) {
       // Redact before the message reaches state.json or the failures list; the comparison uses
-      // the redacted form so a repeated identical failure still logs only once.
-      const message = redactText(error.message);
+      // the redacted form so a repeated identical failure still logs only once. The raw error
+      // is kept aside so cleanup can still report the producer's code/hasSecret/details.
+      const message = errorText(error.message);
+      rememberCloseError(session.id, error);
       if (session.autoCloseError !== message) archive.log(session, 'auto-close', 'failed');
       session.autoCloseError = message;
       return false;
@@ -213,7 +239,7 @@ export function createWorkspace({
             archive.log(session, 'round-end', reason);
             result.kept++;
           } catch (error) {
-            const message = redactText(error.message);
+            const message = errorText(error.message);
             if (session.roundEndError !== message) archive.log(session, 'round-end', 'failed');
             session.roundEndError = message;
             result.failed++;
@@ -242,7 +268,7 @@ export function createWorkspace({
           result.failed++;
           failures.push({
             session: session.id,
-            error: redactText(session.autoCloseError || 'close failed')
+            error: errorText(session.autoCloseError || 'close failed')
           });
         }
       }
@@ -824,7 +850,9 @@ export function createWorkspace({
       ...(challenge ? { challenge: true } : {}),
       ...(closedByChallenge ? { closedByChallenge } : {}),
       ...(halt ? { stopped: true } : {}),
-      ...(halt?.reason === 'guard' ? { error: halt.error, code: halt.code } : {}),
+      // Every halt form (guard/fail_fast/challenge) exposes the producer's protocol fields, not
+      // just guard: AC-10 requires code/hasSecret/details on the halt envelope itself.
+      ...(halt ? haltFields(halt) : {}),
       results
     };
   };
@@ -1086,27 +1114,30 @@ export function createWorkspace({
         if (!['agent', 'opening'].includes(session.mode))
           return { session: session.id, ok: true, skipped: true };
         const attempt = closeSession(session, 'batch-cleanup');
-        if (deadlineMs === null)
-          return { session: session.id, ok: await attempt, error: session.autoCloseError };
+        if (deadlineMs === null) {
+          const ok = await attempt;
+          return { session: session.id, ok, error: closeErrors.get(session.id) };
+        }
         if (deadlineMs <= 0) {
           // Re-check the mode: the handoff/close may have completed while we waited.
           if (!['agent', 'opening'].includes(session.mode))
             return { session: session.id, ok: true, skipped: true };
-          return { session: session.id, ok: false, timedOut: true, error: 'close timed out' };
+          return { session: session.id, ok: false, timedOut: true };
         }
         const done = await withDeadline(attempt, deadlineMs);
         if (done.timedOut)
           return !['agent', 'opening'].includes(session.mode)
             ? { session: session.id, ok: true, skipped: true }
-            : { session: session.id, ok: false, timedOut: true, error: 'close timed out' };
-        return { session: session.id, ok: done.value, error: session.autoCloseError };
+            : { session: session.id, ok: false, timedOut: true };
+        return { session: session.id, ok: done.value, error: closeErrors.get(session.id) };
       });
+      // A cleanup failure keeps the producer's code/hasSecret/details through redactError; a
+      // timed-out close has no producer error, so it reports OUTCOME_UNKNOWN instead.
       const failures = outcomes.filter(item => !item.ok).map(item => ({
         session: item.session,
-        // autoCloseError was already redacted when it was recorded; redactText is idempotent,
-        // so the fallback path is covered without a second rule.
-        error: redactText(item.error || (item.timedOut ? 'close timed out' : 'close failed')),
-        code: item.timedOut ? codes.OUTCOME_UNKNOWN : codes.ACTION_FAILED
+        ...(item.timedOut
+          ? redactError({ message: 'close timed out', code: codes.OUTCOME_UNKNOWN })
+          : redactError(item.error || { message: 'close failed' }, codes.ACTION_FAILED))
       }));
       cleanupResult = {
         policy: cleanup,
@@ -1137,7 +1168,7 @@ export function createWorkspace({
       failed: entries.filter(item => !item.ok && !item.skipped).length,
       skipped: entries.filter(item => item.skipped).length,
       concurrency, elapsedMs: now() - startedAt, roundId: round.id, round: round.name,
-      ...(halt ? { stopped: true, ...(partial ? { partial: true } : {}), error: halt.error, code: halt.code } : {}),
+      ...(halt ? { stopped: true, ...(partial ? { partial: true } : {}), ...haltFields(halt) } : {}),
       ...(quotaStopped ? {
         stopped: true, partial: true, code: codes.QUOTA_EXCEEDED, error: quotaError
       } : {}),

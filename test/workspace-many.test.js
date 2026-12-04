@@ -771,20 +771,53 @@ test('AC-10: read_many halt (guard/fail_fast) is redacted and keeps its reason/c
   const result = await workspace.readMany({ owner }, { sessions: ids, concurrency: 1, failFast: true });
   assert.equal(result.ok, false);
   assert.equal(result.stopped, true);
-  // A fail_fast halt never exposes a top-level error (unchanged semantics); the failed item
-  // still carries the redacted message and the producer's code.
+  // A fail_fast halt now exposes the same protocol fields as a guard halt: code and the
+  // redacted message. The failing item keeps them too.
+  assert.equal(result.code, 'DOCUMENT_CHANGED');
+  assert.doesNotMatch(result.error, /TOK_READ_[AB]/);
   assert.equal(result.results[0].code, 'DOCUMENT_CHANGED');
   assert.doesNotMatch(result.results[0].error, /TOK_READ_[AB]/);
   assert.equal(result.results[1].skipped, 'stopped');
   assertNoSeed(result, ['TOK_READ_A', 'TOK_READ_B', 'TOK_DETAILS', 'TOK_NESTED']);
 
   const guarded = await workspace.readMany({ owner }, { sessions: ids }, {
-    guard: () => { throw failure(`guard tripped at ${leak.readUrl}`, 'CHALLENGE'); }
+    guard: () => {
+      throw Object.assign(failure(`guard tripped at ${leak.readUrl}`, 'CHALLENGE'), {
+        details: { token: 'TOK_DETAILS', cooldownUntil: '2026-12-05T00:00:00Z' }
+      });
+    }
   });
   assert.equal(guarded.ok, false);
+  assert.equal(guarded.stopped, true);
   assert.equal(guarded.code, 'CHALLENGE');
+  assert.equal(guarded.hasSecret, true);
+  assert.equal(guarded.details.token, 'redacted');
+  // Non-credential detail fields survive data-mode redaction.
+  assert.equal(guarded.details.cooldownUntil, '2026-12-05T00:00:00Z');
   assert.doesNotMatch(guarded.error, /TOK_READ_[AB]/);
-  assertNoSeed(guarded, ['TOK_READ_A', 'TOK_READ_B']);
+  assertNoSeed(guarded, ['TOK_READ_A', 'TOK_READ_B', 'TOK_DETAILS', 'TOK_NESTED']);
+});
+
+test('AC-10: read_many challenge halt exposes code/error/hasSecret/details at the top level', async () => {
+  const { workspace, now } = fixture({}, {
+    onRead: () => Object.assign(failure(`challenge at ${leak.readUrl}`, 'CHALLENGE'), {
+      details: { token: 'TOK_DETAILS', cooldownUntil: '2026-12-05T00:00:00Z' }
+    })
+  });
+  const ids = await seed(workspace, 2, now);
+  const result = await workspace.readMany({ owner }, { sessions: ids, concurrency: 1 });
+  assert.equal(result.ok, false);
+  assert.equal(result.stopped, true);
+  assert.equal(result.challenge, true);
+  assert.equal(result.code, 'CHALLENGE');
+  assert.doesNotMatch(result.error, /TOK_READ_[AB]/);
+  assert.equal(result.hasSecret, true);
+  assert.equal(result.details.token, 'redacted');
+  // The challenge handler adds its own structured fields; they survive data-mode redaction.
+  assert.equal(result.details.reason, 'challenge');
+  assert.equal(result.details.stopped, true);
+  assert.ok(Number.isInteger(result.details.queuedTabs));
+  assertNoSeed(result, ['TOK_READ_A', 'TOK_READ_B', 'TOK_DETAILS', 'TOK_NESTED']);
 });
 
 test('AC-10: close_many item errors are redacted and keep code/hasSecret/counts', async () => {
@@ -840,9 +873,78 @@ test('AC-10: open_many halt, item failure and cleanup failures are redacted', as
   assert.equal(result.cleanup.failed, 2);
   for (const failureItem of result.cleanup.failures) {
     assert.equal(failureItem.code, 'ACTION_FAILED');
+    assert.equal(failureItem.hasSecret, true);
+    assert.equal(failureItem.details.token, 'redacted');
     assert.doesNotMatch(failureItem.error, /TOK_CLEANUP/);
   }
   assertNoSeed(result, [leak.openUrl, leak.cleanupUrl, 'TOK_OPEN', 'TOK_CLEANUP', 'TOK_DETAILS', 'TOK_NESTED']);
+});
+
+test('AC-10: open_many exposes hasSecret/details on a guard halt', async () => {
+  const { workspace, now } = fixture();
+  const result = await workspace.openMany(owner, {
+    urls: ['https://fixture.test/0'], newRound: true
+  }, now(), {
+    guard: () => {
+      throw Object.assign(new Error(`cooldown at ${leak.openUrl}`), {
+        code: 'COOLDOWN', hasSecret: true,
+        details: { cooldownUntil: '2026-12-05T00:00:00Z', token: 'TOK_OPEN_DETAIL' }
+      });
+    }
+  });
+  assert.equal(result.ok, false);
+  assert.equal(result.stopped, true);
+  assert.equal(result.code, 'COOLDOWN');
+  assert.equal(result.hasSecret, true);
+  assert.equal(result.details.token, 'redacted');
+  assert.equal(result.details.cooldownUntil, '2026-12-05T00:00:00Z');
+  assert.doesNotMatch(result.error, /TOK_OPEN/);
+  assertNoSeed(result, ['TOK_OPEN', 'TOK_OPEN_DETAIL']);
+});
+
+test('AC-10: open_many cleanup keeps the producer code/hasSecret/details', async () => {
+  for (const code of ['TAB_BUSY', 'NO_SUCH_TAB']) {
+    const { workspace, now } = fixture({}, {
+      onOpen: args => (args.url.endsWith('/1')
+        ? Object.assign(new Error('open blocked'), { code: 'ACTION_FAILED' })
+        : undefined),
+      onClose: () => Object.assign(new Error(`cleanup at ${leak.cleanupUrl}`), {
+        code, hasSecret: true, details: { token: 'TOK_CLEANUP_DETAIL' }
+      })
+    });
+    const urls = ['https://fixture.test/0', 'https://fixture.test/1'];
+    const result = await workspace.openMany(owner, { urls, concurrency: 1, newRound: true }, now());
+    assert.equal(result.ok, false);
+    assert.equal(result.cleanup.failed, 2);
+    for (const failureItem of result.cleanup.failures) {
+      assert.equal(failureItem.code, code);
+      assert.equal(failureItem.hasSecret, true);
+      assert.equal(failureItem.details.token, 'redacted');
+      assert.doesNotMatch(failureItem.error, /TOK_CLEANUP/);
+    }
+    assertNoSeed(result, [leak.cleanupUrl, 'TOK_CLEANUP_DETAIL']);
+  }
+});
+
+test('AC-10: open_many cleanup timeout still reports OUTCOME_UNKNOWN', async () => {
+  const { workspace, now } = fixture({}, {
+    onOpen: args => (args.url.endsWith('/1')
+      ? Object.assign(new Error('open blocked'), { code: 'ACTION_FAILED' })
+      : undefined),
+    onClose: () => new Promise(() => {})
+  });
+  const result = await workspace.openMany(owner, {
+    urls: ['https://fixture.test/0', 'https://fixture.test/1'],
+    concurrency: 2, newRound: true, batchPauseMs: 0
+  }, now(), { cleanupRemaining: () => 25 });
+  assert.equal(result.cleanup.timedOut, true);
+  assert.equal(result.cleanup.failures.length, 2);
+  for (const failureItem of result.cleanup.failures) {
+    assert.equal(failureItem.code, 'OUTCOME_UNKNOWN');
+    assert.equal(failureItem.error, 'close timed out');
+    assert.equal('hasSecret' in failureItem, false);
+    assert.equal('details' in failureItem, false);
+  }
 });
 
 test('AC-14: archive close/round errors are redacted before they reach state', async () => {
@@ -898,18 +1000,21 @@ test('AC-17: read_many redacts text before truncating and leaves title verbatim'
   assert.equal(item.text, 'prefix token=redacted suffix');
   assert.match(item.url, /xsec_token=redacted/);
 
-  // Redact-then-truncate: the token starts after maxChars, so a truncate-first implementation
-  // would emit half of it; the redacted text must contain no token prefix at all.
+  // Redact-then-truncate, discriminating case: the raw text is 62 chars and the token starts
+  // inside the first 25, so cutting first would leave `token=AAA…` and redacting after would
+  // then expand the result to 30 chars. Redacting first and cutting after returns exactly 25
+  // with no token fragment, so this case fails a truncate-first implementation.
   const { workspace: long } = fixture({}, {
     onRead: () => ({
       title: 't', url: 'https://fixture.test/x',
-      text: `${'x'.repeat(20)} token=TOK_LATE_TAIL`, readyState: 'complete'
+      text: `${'x'.repeat(15)} token=${'A'.repeat(40)}`, readyState: 'complete'
     })
   });
   const longIds = await seed(long, 1, now);
-  const capped = await long.readMany({ owner }, { sessions: longIds, maxChars: 10 });
-  assert.equal(capped.results[0].text, 'xxxxxxxxxx');
-  assert.doesNotMatch(capped.results[0].text, /TOK/);
+  const capped = await long.readMany({ owner }, { sessions: longIds, maxChars: 25 });
+  assert.equal(capped.results[0].text.length, 25);
+  assert.equal(capped.results[0].text, 'xxxxxxxxxxxxxxx token=red');
+  assert.doesNotMatch(capped.results[0].text, /AAAA/);
   assert.equal(capped.results[0].truncated, true);
 });
 
@@ -927,12 +1032,52 @@ test('AC-15: a 600-char error with a token at 450-520 is cut to 500 chars withou
   assertNoSeed(result, ['TOK_']);
 });
 
+test('AC-15: every cleanup and archive error path caps at 500 chars after redaction', async () => {
+  const token = 'TOK_' + 'A'.repeat(40);
+  const message = `${'x'.repeat(460)} token=${token} ${'y'.repeat(200)}`;
+  const { workspace, archive, now } = fixture({}, {
+    onOpen: args => (args.url.endsWith('/1')
+      ? Object.assign(new Error('open blocked'), { code: 'ACTION_FAILED' })
+      : undefined),
+    onRead: () => Object.assign(new Error(message), { code: 'ACTION_FAILED' }),
+    onClose: () => Object.assign(new Error(message), { code: 'TAB_BUSY' }),
+    onUngroup: () => Object.assign(new Error(message), { code: 'ACTION_FAILED' })
+  });
+  const ids = await seed(workspace, 2, now);
+  const read = await workspace.readMany({ owner }, { sessions: ids });
+  assert.equal(read.results[0].error.length, 500);
+  const close = await workspace.closeMany({ owner }, { sessions: ids });
+  assert.equal(close.results[0].error.length, 500);
+
+  const open = await workspace.openMany('b'.repeat(32), {
+    urls: ['https://fixture.test/0', 'https://fixture.test/1'], concurrency: 1, newRound: true
+  }, now());
+  assert.ok(open.sessions[1].error.length <= 500);
+  for (const failureItem of open.cleanup.failures)
+    assert.equal(failureItem.error.length, 500);
+
+  // closeSession is the path that records autoCloseError (auto-close / round-end / cleanup);
+  // an agent tab that refuses to close reaches it through endRound, and a human tab reaches
+  // roundEndError through the ungroup call.
+  const human = await workspace.open(owner, { url: 'https://fixture.test/h', name: 'h' }, now());
+  workspace.bridgeEvent({ type: 'event', session: human.id, mode: 'human' });
+  const end = await workspace.endRound(owner);
+  assert.ok(end.failures.length >= 2);
+  for (const failureItem of end.failures) assert.equal(failureItem.error.length, 500);
+  assert.equal(archive.get(ids[1]).autoCloseError.length, 500);
+  assert.equal(archive.get(human.id).roundEndError.length, 500);
+  assertNoSeed({ read, close, open, end }, ['TOK_']);
+  assertNoSeed({ state: archive.all() }, ['TOK_']);
+});
+
 test('AC-16: non-credential fields in a batch result are kept verbatim', async () => {
   const { workspace, now } = fixture({}, {
     onRead: () => ({
       title: 't',
       url: 'https://fixture.test/x?statusCode=200&sortKey=name&coupon_code=SAVE10&sessionCount=3&country_code=CN',
-      text: 'statusCode=200 sortKey=name sessionCount=3 coupon_code=SAVE10 country_code=CN design=ok author=alice tokenCount=3',
+      text: 'statusCode=200 sortKey=name sessionCount=3 coupon_code=SAVE10 country_code=CN design=ok author=alice ' +
+        'tokenCount=3 hasSecret=true tokenType=opaque tokenExpiry=2026-12-05T00:00:00Z secretCount=0 ' +
+        'secretDetected=false cookieCount=2 authStatus=ok sessionExpiresAt=2026-12-05T00:00:00Z',
       readyState: 'complete'
     })
   });
@@ -945,7 +1090,10 @@ test('AC-16: non-credential fields in a batch result are kept verbatim', async (
   assert.match(item.url, /sessionCount=3/);
   assert.match(item.url, /country_code=CN/);
   for (const kept of ['statusCode=200', 'sortKey=name', 'sessionCount=3', 'coupon_code=SAVE10',
-    'country_code=CN', 'design=ok', 'author=alice', 'tokenCount=3'])
+    'country_code=CN', 'design=ok', 'author=alice', 'tokenCount=3', 'hasSecret=true',
+    'tokenType=opaque', 'tokenExpiry=2026-12-05T00:00:00Z', 'secretCount=0',
+    'secretDetected=false', 'cookieCount=2', 'authStatus=ok',
+    'sessionExpiresAt=2026-12-05T00:00:00Z'])
     assert.ok(item.text.includes(kept), `${kept} was over-redacted`);
 });
 
