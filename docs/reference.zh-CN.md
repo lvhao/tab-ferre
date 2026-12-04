@@ -350,7 +350,7 @@ TabFerre 在 host 生成的数据离开进程或落盘前会 redact 凭据，但
 | archive state | 写入 state 的 `autoCloseError`、`roundEndError`，以及轮次关闭返回的失败消息。动作日志只存 action/outcome，不存消息。 |
 | `run` / `for_each` | host 回复已 redact；本地发生失败时，MCP 层在返回前对错误再 redact 一次。 |
 | 扩展 URL | `extract` 与 `snapshot` 的 `href`/`src`，使用与 host 相同的 query/fragment key 规则。 |
-| 页面 URL 出口 | `read.url`、`get` 的 `kind=url`、`snapshot.url`、`frame`/`frame-main` 的 `frame.url`、`wait` 的 `condition=url`、`reload`/`back`/`forward` 的 `url`、带 `new-tab` 的 `click` 的 `newTabUrl` 与 `referrer`，以及 `inspect` 返回副本里的 `ax.url`。使用同一套 URL 规则；重复参数按原对数逐项保留 `redacted`。内部保存的快照对象不被修改，`snapshot --since` 仍可匹配；new-tab 点击只在子标签已用原始 target 和 referrer 打开之后，才对返回副本脱敏。 |
+| 页面 URL 出口 | `read.url`、`get` 的 `kind=url`、`snapshot.url`、`frame`/`frame-main` 的 `frame.url`、`wait` 的 `condition=url`、`reload`/`back`/`forward` 的 `url`、带 `new-tab` 的 `click` 的 `newTabUrl` 与 `referrer`、`dialog.url`，以及 `inspect` 返回副本里的 `ax.url`。使用同一套 URL 规则；重复参数按原对数逐项保留 `redacted`。内部保存的快照对象不被修改，`snapshot --since` 仍可匹配；new-tab 点击只在子标签已用原始 target 和 referrer 打开之后，才对返回副本脱敏。 |
 
 ### 不 redact 的内容
 

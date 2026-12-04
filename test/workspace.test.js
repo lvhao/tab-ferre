@@ -16,7 +16,7 @@ function memoryArchive() {
     prune() {}
   };
 }
-function fakeBridge({ navUrl, clickResult } = {}) {
+function fakeBridge({ navUrl, clickResult, dialogResult } = {}) {
   const calls = [], snapshots = [];
   return {
     ws: {},
@@ -33,6 +33,7 @@ function fakeBridge({ navUrl, clickResult } = {}) {
         return clickResult ?? { newTabUrl: 'https://fixture.test/child', referrer: 'https://fixture.test/' };
       if (action === 'reload' || action === 'back' || action === 'forward')
         return { ok: true, url: navUrl ?? 'https://fixture.test/next' };
+      if (action === 'dialog') return dialogResult ?? { dialog: null };
       if (action === 'snapshot') return snapshots.length ? snapshots.shift() : { nodes: [] };
       // URL-bearing replies mirror the extension: raw page URLs (path and query tokens) that
       // the host must redact only on the public exit.
@@ -284,6 +285,39 @@ test('B-1: navigation URL exits redact tokens after the new-tab open', async () 
     assert.equal(opening.args.url, shape.raw, 'the child opens with the raw target');
     assert.equal(opening.args.referrer, shape.raw, 'the child opens with the raw referrer');
   }
+});
+
+// NB-4: a JavaScript dialog reports the page URL that opened it. `dialog.url` is a URL exit
+// and is redacted on the returned copy; `message`/`defaultPrompt` stay page text, and a status
+// call with nothing open keeps the exact `{dialog: null}` shape (never a redacted placeholder).
+test('NB-4: dialog.url is redacted for status, accept and dismiss, and a null dialog stays null', async () => {
+  const shapes = [
+    { name: 'query token', raw: 'https://fixture.test/next?token=DIALOG_TOK',
+      safe: 'https://fixture.test/next?token=redacted' },
+    { name: 'fragment token', raw: 'https://fixture.test/next#access_token=DIALOG_HASH',
+      safe: 'https://fixture.test/next#access_token=redacted' },
+    { name: 'duplicate pairs', raw: 'https://fixture.test/next?token=A&token=B',
+      safe: 'https://fixture.test/next?token=redacted&token=redacted' },
+    { name: 'plain URL', raw: 'https://fixture.test/Plain/Path?q=a&q=b#Section-2',
+      safe: 'https://fixture.test/Plain/Path?q=a&q=b#Section-2' }
+  ];
+  for (const shape of shapes) {
+    const dialog = { type: 'alert', message: 'Saved', defaultPrompt: '', url: shape.raw };
+    const { workspace, now } = fixture({}, { dialogResult: { dialog } });
+    const opened = await workspace.open(owner, { url: 'https://fixture.test/one', name: '轮次', new_round: true }, now());
+    for (const action of ['status', 'accept', 'dismiss']) {
+      const result = await workspace.perform({ owner }, opened.id, 'dialog', { action });
+      assert.equal(result.dialog.url, shape.safe, `dialog ${action} must redact a ${shape.name}`);
+      assert.equal(result.dialog.type, 'alert');
+      assert.equal(result.dialog.message, 'Saved', 'the page-derived message is not redacted');
+    }
+    assert.equal(dialog.url, shape.raw, 'the extension-side dialog object keeps the raw URL');
+  }
+
+  const { workspace, now } = fixture();
+  const opened = await workspace.open(owner, { url: 'https://fixture.test/one', name: '轮次', new_round: true }, now());
+  const status = await workspace.perform({ owner }, opened.id, 'dialog', { action: 'status' });
+  assert.deepEqual(status, { dialog: null }, 'no dialog is returned exactly as null');
 });
 
 test('extract keeps raw hrefs off the public result and only offers them to an internal caller', async () => {

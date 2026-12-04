@@ -66,6 +66,10 @@ const publicResult = (action, args, result) => {
     return { ...result, frame: redactUrlField(result.frame) };
   if (action === 'get' && args?.kind === 'url') return redactUrlField(result, 'value');
   if (action === 'click' && args?.new_tab) return redactUrlFields(result, ['newTabUrl', 'referrer']);
+  // A dialog's `url` is a URL exit; its page-derived `message`/`defaultPrompt` are not. No
+  // dialog (status with nothing open) stays exactly `{dialog: null}`.
+  if (action === 'dialog' && result.dialog && typeof result.dialog === 'object')
+    return { ...result, dialog: redactUrlField(result.dialog) };
   return result;
 };
 // A batch halt keeps every protocol field `redactError` produces: `code`/`hasSecret` as the
