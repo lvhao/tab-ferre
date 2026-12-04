@@ -175,7 +175,7 @@ claude mcp add --scope user --transport stdio tab-ferre -- "/绝对路径/node" 
 | `cooldownUntil` | string \| null | 24 小时冷却生效期间的 ISO 时间戳 |
 | `counts` | object | `opened`、`read`、`closed`、`extracted`、`failed`、`steps`，均为 number；`closed` 含挑战兄弟清理与最终轮次清理关闭的标签 |
 | `phases` | array | 每个实际执行的步骤一个对象（见下） |
-| `errors` | array | digest 中最多三条 `{step,type,phase?,error,code,failures?}`；artifact 保留完整列表 |
+| `errors` | array | digest 中最多三条 step/phase 错误 `{step,type,phase?,error,code,hasSecret?,failures?}`；若 artifact 写入失败，会再追加一条 `phase: 'artifact'` 错误，因此 digest 最多可有四条。artifact 保留完整列表。digest 没有 `details` 字段，`failures[]` 每项为 `{session,error,code,hasSecret?}` |
 | `cards` | array | 提取出的行，已 redact 并截断 |
 | `reads` | array | 每次读取的 `{index,title,url,snippet,ok,code?}`；snippet 已截断 |
 | `budget` | object | `{maxTabs,maxNavigations,stepTimeoutMs}` 硬上限 |
@@ -193,11 +193,118 @@ claude mcp add --scope user --transport stdio tab-ferre -- "/绝对路径/node" 
 | `concurrency` | number | phase 实际使用的最大并行波次（考虑 ramp）；单动作固定为 `1` |
 | `peakTabs` | number | 截至 phase 结束观察到的运行峰值标签数 |
 | `navigations` | number | 本 phase 计入的导航次数 |
-| `errors` | array | 最多三条 phase 错误 |
+| `errors` | array | 最多三条 phase 错误，结构与 digest errors 相同（无 `details`） |
 | `ok` | boolean | phase 结果 |
 | 以及按类型的摘要字段 | boolean/number | `rows`、`opened`、`failed`、`skipped`、`partial`、`closed`、`truncated` |
 
-运行 artifact 写入 `~/.tab-ferre/runs/<runId>.json`（目录 `0700`，文件 `0600`），包含完整 digest、每步结果和有界正文，默认保留 7 天。写盘前会对每个 URL 和字段值做 redact：凭据类查询参数（`xsec_token`、`sessionid` 等）、URL userinfo、`Authorization` 头以及敏感的 `key=value`/JSON 字段都不会进入文件。`runs list` 只列元数据（不含正文），`runs show RUN_ID` 输出单个 artifact，`runs clear` 删除全部 artifact；`list`/`write`/`read` 还会自动清理过期文件。artifact 属于本地状态，不进入 git。
+运行 artifact 写入 `~/.tab-ferre/runs/<runId>.json`（目录 `0700`，文件 `0600`），包含完整 digest、每步结果和有界正文，默认保留 7 天。写盘前会对每个 URL 和凭据字段做 redact，读取时再 redact 一次。读取时会再次应用本契约的 redaction 规则，已被规则识别的凭据不会因为旧文件而绕过；但页面派生文本仍可能包含规则无法识别的敏感数据，不能视为完全脱敏。凭据类查询参数（`xsec_token`、`sessionid` 等）、URL userinfo、`Authorization` 头以及敏感的 `key=value`/JSON 字段会在写盘前被识别并替换。完整的出口列表、key 规则、截断顺序和明确不覆盖的范围见[脱敏](#脱敏)。`runs list` 只列元数据（不含正文），`runs show RUN_ID` 输出单个 artifact，`runs clear` 删除全部 artifact；`list`/`write`/`read` 还会自动清理过期文件。artifact 属于本地状态，不进入 git。
+
+## 脱敏
+
+TabFerre 在 host 生成的数据离开进程或落盘前会 redact 凭据，但不会 redact 你显式要求读取的页面内容。本节是契约：覆盖哪些出口、什么算凭据、占位符、截断顺序，以及明确不覆盖的范围。host 侧规则在 `src/redact.js`；扩展是独立 bundle，在 `extension/native-page.js` 保留一份 URL key 规则的镜像实现。
+
+### 会 redact 的出口
+
+| 出口 | redact 内容 |
+| --- | --- |
+| `read_many` | 每个条目的 `url`、`text`，以及错误的 `error`/`details`；顶层停止信息的 `error`/`details`。`title` 不 redact。`code`/`hasSecret` 保留。 |
+| `close_many` | 每个条目的错误 `error`/`details`。`code`/`hasSecret` 保留。 |
+| `open_many` | 每个会话的 `url` 与错误 `error`/`details`；停止信息的 `error`/`details`；`cleanup.failures[].error`/`details`。`code`/`hasSecret` 保留。 |
+| workflow digest | `cards[]`；`reads[].title`/`url`/`snippet`；`errors[].error`；`errors[].failures[].error`；`phases[].errors[].error`。`code`/`hasSecret` 保留，`details` 不属于 digest schema。 |
+| workflow artifact | 完整 digest，以及每个 `steps[].result`（sessions、reads、批量结果、rows、failures、cleanup）：URL、读取正文和不透明值都会 redact。协议 `code`/`hasSecret` 保留；`details` 保留 key、值按 data-mode redact。 |
+| `runs show` / `workflow_status` | `runs show` 读盘时对 artifact 再 redact 一次；`workflow_status` 返回不含 `details` 的 digest 视图；`runs list` 只返回元数据。 |
+| host 错误回复 | `error` 消息与 `details`；`code` 和 `status` 保留。 |
+| `host.log` | 每一行都经过文本 redactor；普通状态行不变。 |
+| archive state | 写入 state 的 `autoCloseError`、`roundEndError`，以及轮次关闭返回的失败消息。动作日志只存 action/outcome，不存消息。 |
+| `run` / `for_each` | host 回复已 redact；本地发生失败时，MCP 层在返回前对错误再 redact 一次。 |
+| 扩展 URL | `extract` 与 `snapshot` 的 `href`/`src`，使用与 host 相同的 query/fragment key 规则。 |
+
+### 不 redact 的内容
+
+页面文本本身可能含敏感信息：TabFerre 不保证 redact 直接返回的页面内容，请把 `read`、`extract`、`snapshot`、`inspect` 的输出都当作不可信数据。
+
+- 直接 `read` 的正文（`text`）：你要求读取整页，redact 会改变正文语义。批量 `read_many.text` 不同，会被 redact。
+- `read_many` 的 `title`：与正文同类的页面内容。
+- `extract` 的文本字段：页面文本；只有 `href`/`src` 会被 sanitize。
+- `snapshot` 的无障碍 name/text 和页面标题：页面语义；只有链接和图片 URL 会被 sanitize。
+- `inspect` 的 console、errors 和 AX：你显式请求的诊断信息，只保存在内存。
+- 截图和 PDF 图像内的文字：图像里的文字无法可靠识别。
+- 路径段里的 token（`https://e.org/notes/<token>`）：与普通路径文本无法区分。
+- 相对 URL 与非 HTTP(S) URL：扩展先把相对 `href`/`src` 按当前页面 URL 解析为绝对地址，随后只保留 HTTP(S)；解析后协议不是 HTTP(S)（例如 `javascript:`、`data:`）或确实无法解析的值，由 `snapshot` 丢弃、`extract` 置为 `null`。host 自己的 URL redactor 只解析绝对 HTTP(S) URL。
+- 没有 key、不是 URL、也没有 `Bearer` 标记的裸高熵字符串。
+- 调用方输入的名称和 id（workflow `name`、轮次 `name`、session id）。不要把 secret 放在这些字段里。
+
+### 占位符
+
+占位符是 `redacted`，小写、URL-safe。
+
+- 命中敏感 key 时，如果值是对象或数组，整个值替换为字符串 `redacted`，不保留内部结构。
+- `null` 和 `undefined` 保持原样（没有可隐藏的值）。其他非字符串值（number、boolean）命中敏感 key 时替换为 `redacted`。
+- `Authorization`、`Proxy-Authorization`、`Cookie`、`Set-Cookie` 保留 header 名和分隔符，只替换值。
+
+### 什么算敏感 key
+
+先规范化 key：camelCase/PascalCase 边界转分隔符、转小写、按非字母数字分段，并去掉数组下标或末尾的数字段（`access_token[0]`、`token_0`）。随后按以下任一规则判定；元数据豁免优先执行：
+
+- 任一段是强凭据词，例如 `auth`、`authorization`、`sessionid`、`csrf`、`xsrf`、`apikey`、`accesskey`、`secret`、`password`、`passwd`、`pwd`、`passcode`、`credential`、`otp`、`jwt`、`bearer`、`cookie`、`nonce`、`signature`、`sign`。
+- 完整 key 是凭据名，例如 `token`、`tokens`、`code`、`state`、`session`、`sid`、`key`、`ticket`、`sso`、`api_key`、`access_key`、`private_key`、`verification_code`。
+- 拼接后的 key 以凭据后缀结尾，例如 `token`、`tokens`、`secret`、`passwd`、`pwd`、`passcode`、`sessionid`、`signature`、`credential`、`apikey`、`accesskey`、`privatekey`、`oauth`。这覆盖 `xsec_token`、`access_token`、`refresh_token`、`client_secret`、`x-api-key`。
+- `token` 或 `tokens` 后面紧跟 `value`、`string`、`hash`、`secret` 或 `key`，例如 `accessTokenValue`。
+
+元数据豁免先执行：只描述凭据的 key（`hasSecret`、`tokenCount`、`tokenType`、`secretCount`、`cookieCount`、`authStatus`、`sessionExpiresAt`，或以 `_count`、`_type`、`_status`、`_enabled`、`_present`、`_detected`、`_required`、`_length`、`_expiry`、`_expires_at`、`_ttl`、`_age`、`_size` 结尾的 key）不算凭据，保留原值。因此 `statusCode`、`country_code`、`coupon_code`、`zip_code`、`sortKey`、`sessionCount`、`design`、`author`、`monkey` 都保留原值。`sessions`、`codes`、`keys` 这类协议用的复数名同样不按凭据处理。这里不重复完整名单；`src/redact.js` 是唯一事实来源。
+
+### URL 与自由文本里的值
+
+- URL：host 只解析绝对 HTTP(S) URL。移除 URL userinfo；query 或 fragment 参数名命中上面的 key 规则时替换为 `redacted`。带 query 的 fragment 保留路由（`#/route?code=...`）；以 `key=value` 开头的 fragment 按参数处理；普通锚点和 `#/route/access_token=...` 这类路径式 fragment 原样保留。
+- `Authorization` 和 `Proxy-Authorization` 的值整段替换；`Cookie` 和 `Set-Cookie` 的值整段替换。
+- 裸 `Bearer <token>` 保留 `Bearer ` 前缀，只替换 token；该规则要求 token 至少 4 个字符，更短的片段保持原样。
+- 整段是 JSON 的字符串会被解析、按 key redact 后再序列化；嵌在 prose 里的 JSON 块通过括号平衡扫描找出，同样处理，包括嵌套对象。
+- 敏感 key 的 `key=value` 和 `key: value`（带引号或不带）变成 `key=redacted`，保留 key 和分隔符。
+- 没有 key、不是 URL、也没有 `Bearer` 标记的凭据无法识别，会原样保留。
+
+### 截断顺序
+
+redact 先在完整、未截断的值上执行，截断在其后，因此规则能识别的凭据会在任何截断缩短它之前被替换。
+
+- 错误信息（批量条目、digest、host 回复、archive state）先 redact，再截到 500 字符。
+- digest 的 `snippet` 先 redact，再截到 `maxChars`（默认 1200）。超长 snippet 末尾加一个 `…`，因此长度可能是 `maxChars + 1`。
+- 批量 `read_many.text` 先 redact，再截到 `maxChars`（默认 2000）；发生截断时置 `truncated`。
+- 扩展的 `href`/`src` 先按当前页面 URL 解析，再 sanitize（redact），然后截到 2048 字符；解析后协议不是 HTTP(S) 或无法解析的值，`snapshot` 会丢弃，`extract` 会置为 `null`。
+- artifact 的 `read.text` 是例外：先按该步骤的 `maxChars`（默认 2000）截断，再 redact，然后回截到截断后的长度且不超过 `maxChars`。这样正文不会超出 `maxChars`，规则能识别的凭据也不会留在截断边界；不足 4 个字符的 `Bearer` 片段不匹配该规则，属已知边界。
+- 除此之外，redact 不会对 artifact 做额外截断。
+
+### `code`、`hasSecret` 与 `details`
+
+- 协议 `code`：schema 定义了 `code` 的位置（错误 envelope、批量条目、cleanup failure、digest 的 error/phase 条目、artifact 的 step result）是机器可读错误码，原样保留，重试、停止和交接判断不变。
+- 数据 `code`：`details`、cards、extract row 或页面 JSON 里的 `code` 按凭据处理，替换为 `redacted`，因为它可能是 OAuth authorization code 或验证码。优惠码请用 `coupon_code`。
+- `hasSecret`：由 producer 设置的 boolean。redact 保留原值，不新增也不清除。值里出现 `redacted` 才是发生替换的可见信号。
+- `details`：不透明的 producer 数据。在 artifact 以及 host/批量错误回复中，它保留 key，值按 key-based 规则 redact，所以 `details.code` 会被 redact，而 envelope 的 `code` 不会。workflow digest 和 `workflow_status` 读回不含 `details`，因为 digest schema 没有这个字段。
+
+digest 保留 `hasSecret`、artifact 保留 `details`，是为了不新增各自 schema 之外的 key；这不表示所有 key 集合与 redact 前逐字相同：已有 key 下的敏感值可能变成字符串 `redacted`，这是唯一的结构变化。
+
+### 旧 artifact 与恶意数据
+
+- artifact 在写入时 redact，读取时再 redact 一次，因此读取旧版本或手工写入的文件时会再次应用本契约的规则：已被规则识别的凭据不会因此绕过。但页面派生文本仍可能包含规则无法识别的敏感数据，不能视为完全脱敏。磁盘上的文件不会被重写。要清理旧文件用 `runs clear`。
+- `sessions[].read.text` 和 `sessions[].read.url` 按 schema 是 string。旧 artifact 里出现非字符串时整值替换为 `redacted`（fail closed）；`null` 保持为 `null`，`undefined` 或缺失的 key 保持缺失。
+- `rawHrefs` 和 `_raws` 永不输出；旧 artifact 出现这些 key 时直接丢弃。
+- `__proto__`、`constructor`、`prototype`、`toString`、`valueOf`、`hasOwnProperty` 作为普通 own property 复制，不改变对象原型。
+- 通用 `redactDeep` 数据路径（错误 `details`、cards、extract rows 及其他不透明值）在遇到循环引用或嵌套超过 12 层时 fail closed 为 `redacted`，不抛错。按固定结构遍历的 schema 适配器（`reads[]`、`steps[].result.sessions[]` 及其嵌套的 `read`）通过各自的字段递归，不受该深度上限约束。
+
+### 默认值
+
+| 设置 | 默认值 | 说明 |
+| --- | ---: | --- |
+| workflow `budgetMs` | 90000（1000–120000） | redact 不改变 |
+| workflow 步骤 `timeoutMs` | 无默认（可选；1–30000 ms） | redact 不改变 |
+| workflow `batchSize` | 一个完整 batch（`maxBatch`，10），并按剩余空位收缩 | redact 不改变 |
+| digest snippet `maxChars` | 1200（1–100000） | |
+| artifact `read.text` `maxChars` | 2000 | |
+| `read_many` `maxChars` | 2000 | |
+| redact 最大深度 | 12 | 更深的值变成 `redacted` |
+| 错误信息上限 | 500 字符 | 在 redact 之后 |
+| 扩展 URL 上限 | 2048 字符 | 在 redact 之后 |
+
+redact 不改变以上任何默认值，只按上面的规则改写命中值。
 
 ## YAML 流程（内部）
 
@@ -241,6 +348,7 @@ steps:
 | 不确定哪里没配好 | 运行 `tab-ferre doctor`，按未通过项给出的命令处理；它会检查 Node、构建、扩展连接、扩展文件、native host 和 skill。 |
 | Chrome 限制了网页访问 | 在 Chrome 的扩展详情中将「网站访问权限」设为「在所有网站上」。 |
 | 服务无法启动 | 查看 `~/.tab-ferre/host.log`；自定义状态目录时看该目录下的同名文件。 |
+| 为什么直接 `read` 的正文没有 redact？ | redact 覆盖 host 生成的数据（批量 snippet、digest、artifact、错误与日志）。直接 `read` 返回的是你要求读取的页面本身，可能含敏感信息，请按不可信数据处理。 |
 | MCP 找不到命令 | 使用上面的 MCP 配置示例，填入 `npx` 或 Node/脚本绝对路径。 |
 
 ## 开发与验收

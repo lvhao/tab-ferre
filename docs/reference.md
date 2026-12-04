@@ -175,7 +175,7 @@ Failed tools return `isError` with `{"error":"...","code":"..."}`; `code` is a s
 | `cooldownUntil` | string \| null | ISO timestamp of the 24-hour cooldown while it is active |
 | `counts` | object | `opened`, `read`, `closed`, `extracted`, `failed`, `steps`, all numbers. `closed` includes tabs closed by challenge sibling sweeps and final round cleanup |
 | `phases` | array | One object per executed step (see below) |
-| `errors` | array | Up to three `{step,type,phase?,error,code,failures?}` objects in the digest; the artifact keeps the full list |
+| `errors` | array | Up to three step/phase `{step,type,phase?,error,code,hasSecret?,failures?}` objects in the digest; if writing the artifact fails, one more `phase: 'artifact'` error is appended, so the digest can hold four. The artifact keeps the full list. The digest has no `details` field, and each `failures[]` item is `{session,error,code,hasSecret?}` |
 | `cards` | array | Extracted rows, redacted and capped |
 | `reads` | array | `{index,title,url,snippet,ok,code?}` per read; snippets are capped |
 | `budget` | object | `{maxTabs,maxNavigations,stepTimeoutMs}` hard ceilings |
@@ -193,11 +193,118 @@ Each phase object contains:
 | `concurrency` | number | Largest parallel wave the phase actually used (ramp-aware); `1` for a single action |
 | `peakTabs` | number | Run peak tabs observed up to the end of the phase |
 | `navigations` | number | Navigations charged during the phase |
-| `errors` | array | Up to three phase errors |
+| `errors` | array | Up to three phase errors in the same shape as the digest errors (no `details`) |
 | `ok` | boolean | Phase outcome |
 | plus type-specific summary fields | boolean/number | `rows`, `opened`, `failed`, `skipped`, `partial`, `closed`, `truncated` |
 
-Run artifacts are written to `~/.tab-ferre/runs/<runId>.json` (directory `0700`, file `0600`). They contain the full digest plus per-step results and bounded read bodies, retained for seven days. Every URL and field value is redacted before writing: credential query parameters (`xsec_token`, `sessionid`, …), URL userinfo, `Authorization` headers and sensitive `key=value`/JSON fields never reach the file. `runs list` shows metadata (no page bodies), `runs show RUN_ID` prints one artifact, and `runs clear` deletes every artifact; `list`/`write`/`read` also prune expired files automatically. Artifacts are local state and are never added to git.
+Run artifacts are written to `~/.tab-ferre/runs/<runId>.json` (directory `0700`, file `0600`). They contain the full digest plus per-step results and bounded read bodies, retained for seven days. Every URL and credential-bearing field is redacted before writing, and again when the artifact is read. Redaction on read re-applies the rules in this contract, so a credential the rules recognise is not let through by an older file; page-derived text can still hold sensitive data the rules cannot recognise, so a read artifact is not fully de-identified. Credential query parameters (`xsec_token`, `sessionid`, …), URL userinfo, `Authorization` headers and sensitive `key=value`/JSON fields are recognised and replaced before the file is written. See [Redaction](#redaction) for the full surface list, key rules, truncation order and what is deliberately not covered. `runs list` shows metadata (no page bodies), `runs show RUN_ID` prints one artifact, and `runs clear` deletes every artifact; `list`/`write`/`read` also prune expired files automatically. Artifacts are local state and are never added to git.
+
+## Redaction
+
+TabFerre redacts credentials before host-generated data leaves the process or is written to disk. It does not redact page content you explicitly asked to read. This section is the contract: the surfaces covered, what counts as a credential, the placeholder, truncation order, and what is deliberately out of scope. The host rules live in `src/redact.js`; the extension keeps a parallel copy of the URL key rules in `extension/native-page.js` because it is a separate bundle.
+
+### Redacted surfaces
+
+| Surface | What is redacted |
+| --- | --- |
+| `read_many` | Each item's `url`, `text` and error `error`/`details`; the top-level halt `error`/`details`. `title` is not redacted. `code`/`hasSecret` are kept. |
+| `close_many` | Each item's error `error`/`details`. `code`/`hasSecret` are kept. |
+| `open_many` | Each session's `url` and error `error`/`details`; the halt `error`/`details`; `cleanup.failures[].error`/`details`. `code`/`hasSecret` are kept. |
+| Workflow digest | `cards[]`; `reads[].title`/`url`/`snippet`; `errors[].error`; `errors[].failures[].error`; `phases[].errors[].error`. `code`/`hasSecret` are kept, and `details` is not part of the digest schema. |
+| Workflow artifact | The full digest plus every `steps[].result` (sessions, reads, batch results, rows, failures, cleanup): URLs, read bodies and opaque values are redacted. Protocol `code`/`hasSecret` are kept; `details` keeps its keys with redacted values. |
+| `runs show` / `workflow_status` | `runs show` returns the stored artifact redacted again on read; `workflow_status` returns the digest view without `details`; `runs list` returns metadata only. |
+| Host error reply | The `error` message and `details`; `code` and `status` are kept. |
+| `host.log` | Every line goes through the text redactor; plain status lines are unchanged. |
+| Archive state | `autoCloseError` and `roundEndError` in the saved state, plus the failure messages returned by round close. The action log stores only action/outcome, not messages. |
+| `run` / `for_each` | Host replies are already redacted; when a failure happens locally, the MCP layer redacts the error before returning it. |
+| Extension URLs | `extract` and `snapshot` `href`/`src` values, using the same query/fragment key rules. |
+
+### Not redacted
+
+Page-derived text can still contain sensitive data: TabFerre does not redact the page content it returns directly, so treat any `read`, `extract`, `snapshot` or `inspect` output as untrusted.
+
+- The body of a direct `read` (`text`): you asked for the whole page, and redacting it would change the content. Batch `read_many.text` is different and is redacted.
+- `read_many` `title`: page content, like the body.
+- `extract` text fields: page text; only `href`/`src` values are sanitized.
+- `snapshot` accessibility names/text and the page title: page semantics; only link and image URLs are sanitized.
+- `inspect` console, errors and AX: diagnostics you ask for, kept in memory only.
+- Text inside screenshots and PDFs: it cannot be reliably detected in an image.
+- Tokens in a path segment (`https://e.org/notes/<token>`): they cannot be told apart from ordinary path text.
+- Relative and non-HTTP(S) URLs: the extension resolves a relative `href`/`src` against the current page URL first, then keeps only HTTP(S); a value that resolves to a non-HTTP(S) scheme (for example `javascript:` or `data:`) or cannot be parsed is dropped by `snapshot` and returned as `null` by `extract`. The host's own URL redactor only parses absolute HTTP(S) URLs.
+- Arbitrary high-entropy strings with no key, URL or `Bearer` marker.
+- Caller-supplied names and ids (workflow `name`, round `name`, session id). Do not put secrets there.
+
+### Placeholder
+
+The placeholder is `redacted`, lowercase and URL-safe.
+
+- A sensitive key whose value is an object or array is replaced by the whole string `redacted`; the nested structure is not kept.
+- `null` and `undefined` are left as they are (there is nothing to hide). Any other non-string value (number, boolean) under a sensitive key becomes `redacted`.
+- For `Authorization`, `Proxy-Authorization`, `Cookie` and `Set-Cookie`, the header name and separator are kept and the value is replaced.
+
+### What counts as a credential (keys)
+
+Keys are normalised first: camelCase/PascalCase boundaries become separators, the key is lowercased and split into segments, and array indices or a trailing numeric segment are dropped (`access_token[0]`, `token_0`). A key is sensitive when any of these holds, after the metadata exemption below:
+
+- A segment anywhere is a strong credential word, for example `auth`, `authorization`, `sessionid`, `csrf`, `xsrf`, `apikey`, `accesskey`, `secret`, `password`, `passwd`, `pwd`, `passcode`, `credential`, `otp`, `jwt`, `bearer`, `cookie`, `nonce`, `signature` or `sign`.
+- The whole key is a credential name, for example `token`, `tokens`, `code`, `state`, `session`, `sid`, `key`, `ticket`, `sso`, `api_key`, `access_key`, `private_key` or `verification_code`.
+- The joined key ends in a credential suffix, for example `token`, `tokens`, `secret`, `passwd`, `pwd`, `passcode`, `sessionid`, `signature`, `credential`, `apikey`, `accesskey`, `privatekey` or `oauth`. This covers `xsec_token`, `access_token`, `refresh_token`, `client_secret` and `x-api-key`.
+- `token` or `tokens` is followed by `value`, `string`, `hash`, `secret` or `key`, as in `accessTokenValue`.
+
+The metadata exemption runs first. A key that only describes a credential (`hasSecret`, `tokenCount`, `tokenType`, `secretCount`, `cookieCount`, `authStatus`, `sessionExpiresAt`, or a key ending in `_count`, `_type`, `_status`, `_enabled`, `_present`, `_detected`, `_required`, `_length`, `_expiry`, `_expires_at`, `_ttl`, `_age` or `_size`) is not a credential and keeps its value. The result is that `statusCode`, `country_code`, `coupon_code`, `zip_code`, `sortKey`, `sessionCount`, `design`, `author` and `monkey` all keep their values. Generic protocol plurals such as `sessions`, `codes` and `keys` are not treated as credentials either. The lists are not reproduced here; `src/redact.js` is the source of truth.
+
+### Values in URLs and free text
+
+- URLs: the host only parses absolute HTTP(S) URLs. URL userinfo is removed, and query or fragment parameters whose name matches the key rules become `redacted`. A fragment with a query keeps its route (`#/route?code=...`); a fragment that starts with `key=value` is treated as parameters; plain anchors and path-style fragments such as `#/route/access_token=...` are left alone.
+- `Authorization` and `Proxy-Authorization` values are replaced as a whole; `Cookie` and `Set-Cookie` values are replaced as a whole.
+- A bare `Bearer <token>` keeps the `Bearer ` scheme and replaces the token; the rule needs a token of at least 4 characters, so a shorter fragment is left unchanged.
+- A string that is entirely JSON is parsed, redacted by key and serialised again; JSON blocks embedded in prose are found by balanced scanning and redacted the same way, including nested objects.
+- `key=value` and `key: value` pairs (quoted or bare) with a sensitive key become `key=redacted`, keeping the key and separator.
+- A credential with no key, no URL and no `Bearer` marker cannot be recognised and is left as it is.
+
+### Truncation order
+
+Redaction runs on the complete, untruncated value first and the cut is applied afterwards, so a credential the rules recognise is replaced before any truncation can shorten it.
+
+- Error messages (batch items, digests, host replies, archive state) are redacted and then cut to 500 characters.
+- A digest `snippet` is redacted and then cut to `maxChars` (default 1200). An over-long snippet gets a trailing `…`, so it can be `maxChars + 1` characters.
+- A batch `read_many.text` is redacted and then cut to `maxChars` (default 2000), with `truncated` set when it was cut.
+- Extension `href`/`src` values are resolved against the current page URL, sanitized (redacted) and then cut to 2048 characters; a value that resolves to a non-HTTP(S) scheme or cannot be parsed is dropped by `snapshot` and set to `null` by `extract`.
+- Artifact `read.text` is the exception: it is cut to the step's `maxChars` (default 2000) first, then redacted, then cut back to the truncated length and capped at `maxChars`. This keeps the body from growing past `maxChars` and keeps a credential the rules recognise from surviving at the cut; a `Bearer` fragment shorter than 4 characters does not match the rule, which is a known boundary.
+- Artifacts are not truncated otherwise by redaction.
+
+### `code`, `hasSecret` and `details`
+
+- Protocol `code` is the machine-readable error code wherever the schema defines it: error envelopes, batch items, cleanup failures, digest error and phase entries, and artifact step results. It is kept verbatim so retry, stop and handoff decisions do not change.
+- Data `code` is a `code` inside `details`, cards, extract rows or page JSON. It is treated as a credential and replaced with `redacted`, because it may be an OAuth authorization code or a verification code. Use `coupon_code` for coupon codes.
+- `hasSecret` is a boolean set by the producer. Redaction keeps it and never adds or clears it. A `redacted` value is the visible sign that something was replaced.
+- `details` is opaque producer data. In artifacts and in host/batch error replies it keeps its keys and its values go through key-based redaction, so `details.code` is redacted while the envelope `code` is not. The workflow digest and `workflow_status` read-back do not include `details` at all, because the digest schema has no such field.
+
+Keeping `hasSecret` in digests and `details` in artifacts is about not inventing keys outside each schema. It does not mean every key set is byte-for-byte what it was before redaction: a sensitive value under an existing key may become the string `redacted`, and that is the one structural change.
+
+### Older artifacts and hostile data
+
+- Artifacts are redacted when written and again when read, so reading an artifact written by an older build or edited by hand re-applies the rules in this contract: a credential the rules recognise is not let through. Page-derived text can still contain sensitive data the rules cannot recognise, so the result is not fully de-identified. The file on disk is not rewritten. Use `runs clear` to delete old artifacts.
+- `sessions[].read.text` and `sessions[].read.url` are strings by schema. A non-string value in an old artifact is replaced entirely with `redacted` (fail closed); `null` stays `null`, and `undefined` or a missing key stays missing.
+- `rawHrefs` and `_raws` are never returned; an old artifact containing them has those keys dropped.
+- Keys named `__proto__`, `constructor`, `prototype`, `toString`, `valueOf` or `hasOwnProperty` are copied as ordinary own properties and never change an object's prototype.
+- The generic `redactDeep` data path (error `details`, cards, extract rows and other opaque values) fails closed to `redacted` on a cycle or on nesting deeper than 12 levels instead of throwing. The schema adapters that walk fixed structures (`reads[]`, `steps[].result.sessions[]`, their nested `read`) recurse through their own fields and are not covered by that depth cap.
+
+### Defaults
+
+| Setting | Default | Note |
+| --- | ---: | --- |
+| Workflow `budgetMs` | 90000 (1000–120000) | unchanged by redaction |
+| Workflow step `timeoutMs` | none (optional; 1–30000 ms) | unchanged by redaction |
+| Workflow `batchSize` | one full batch (`maxBatch`, 10), lowered to the free tab slots | unchanged by redaction |
+| Digest snippet `maxChars` | 1200 (1–100000) | |
+| Artifact `read.text` `maxChars` | 2000 | |
+| `read_many` `maxChars` | 2000 | |
+| Maximum redaction depth | 12 | deeper values become `redacted` |
+| Error message cap | 500 characters | applied after redaction |
+| Extension URL cap | 2048 characters | applied after redaction |
+
+Redaction does not change any of these defaults; it only rewrites values that match the rules above.
 
 ## YAML workflows (internal)
 
@@ -240,6 +347,7 @@ Run `tab-ferre skill run search-manual@1.0.0 SESSION`. Available steps include r
 | Not sure what is misconfigured | Run `tab-ferre doctor` and follow the commands for failing checks; it checks Node, build, extension connection, extension files, native host and skill. |
 | Chrome restricts page access | In the extension details, set **Site access** to **On all sites**. |
 | Service will not start | Check `~/.tab-ferre/host.log`, or the same file under a custom state directory. |
+| Why is the body of a direct `read` not redacted? | Redaction covers host-generated data (batch snippets, digests, artifacts, errors, logs). A direct `read` returns the page you asked for, which may contain sensitive data, so treat it as untrusted. |
 | MCP cannot find the command | Use the MCP configuration example above with `npx` or absolute Node/script paths. |
 | Need to remove TabFerre completely | Run `tab-ferre uninstall`; finish active tasks first. Then remove the extension in `chrome://extensions` and restart Chrome; for a global install also run `npm uninstall -g tab-ferre`. |
 
