@@ -7,6 +7,7 @@ import {
   manyMaxConcurrency, manyMaxTabs, manyMaxTotalChars, mapLimit, openManyProperties, rampWaves,
   readManyProperties, redactUrl, sameOriginReferrer
 } from './many.js';
+import { redactError, redactText } from './redact.js';
 import { createSafety } from './safety.js';
 
 const summary = ({ id, origin, name, mode, created, roundId, roundName, roundEnded, closedReason, axAt }) =>
@@ -35,6 +36,21 @@ const withDeadline = async (promise, milliseconds) => {
   return outcome;
 };
 const compactNode = ({ ref, role, name, depth, frame }) => ({ ref, role, name, depth, frame });
+// Every error string that leaves the host or lands in state.json goes redact-first, then cut to
+// the protocol's 500-char ceiling (plan §3.5). Redacting after a cut could emit half a token.
+const errorText = value => redactText(value ?? '').slice(0, 500);
+// A batch halt keeps every protocol field `redactError` produces: `code`/`hasSecret` as the
+// producer set them, `details` in data-mode, and only the message redacted. Missing fields stay
+// missing (§3.2.10), so callers can tell "no details" from "empty details".
+const batchHalt = (reason, error, fallbackCode = codes.ACTION_FAILED) => ({
+  reason, ...redactError(error, fallbackCode)
+});
+// The halt's protocol fields without the internal `reason` tag, ready to spread onto a result
+// envelope. Only present fields are spread, so hasSecret/details are never invented.
+const haltFields = halt => {
+  const { reason, ...fields } = halt;
+  return fields;
+};
 // Raw detail URLs for internal callers such as a workflow's openReadClose. The values live in
 // a module-private WeakMap, so no property walk, symbol registry, JSON or structured clone can
 // reach them; only rawHrefsOf() can. The host strips the extension's rawHrefs before any
@@ -113,6 +129,18 @@ export function createWorkspace({
   // concurrent and consecutive batches of the same owner.
   let batchReserved = 0;
   const ownerReserved = new Map();
+  // The last raw close error per session. Only `closeSession` writes it; the persisted
+  // autoCloseError string cannot carry the producer's code/hasSecret/details, so cleanup
+  // reads the original object here and hands it to redactError. Module-private: nothing
+  // serializes it and it is dropped as soon as a close succeeds. Bounded so a long-lived host
+  // that accumulates failed closes cannot grow the map without limit.
+  const closeErrors = new Map();
+  const closeErrorsMax = 64;
+  const rememberCloseError = (id, error) => {
+    closeErrors.delete(id);
+    closeErrors.set(id, error);
+    while (closeErrors.size > closeErrorsMax) closeErrors.delete(closeErrors.keys().next().value);
+  };
 
   const sessions = () => archive.all();
   const active = () => sessions().filter(item => item.mode !== 'closed');
@@ -129,6 +157,9 @@ export function createWorkspace({
   async function closeSession(session, reason) {
     if (!['agent', 'opening'].includes(session.mode) || busy.has(session.id)) return false;
     if (!bridge.ws) return false;
+    // Drop any error from an earlier attempt before this one can fail: a caller that asks why
+    // the close failed must get this attempt's producer error, never a stale one.
+    closeErrors.delete(session.id);
     busy.add(session.id);
     try {
       await bridge.call(session.id, 'close');
@@ -137,12 +168,18 @@ export function createWorkspace({
       session.lastUsed = now();
       session.leaseExpired = false;
       session.autoCloseError = undefined;
+      closeErrors.delete(session.id);
       archive.log(session, 'auto-close', reason);
       archive.prune();
       return true;
     } catch (error) {
-      if (session.autoCloseError !== error.message) archive.log(session, 'auto-close', 'failed');
-      session.autoCloseError = error.message;
+      // Redact before the message reaches state.json or the failures list; the comparison uses
+      // the redacted form so a repeated identical failure still logs only once. The raw error
+      // is kept aside so cleanup can still report the producer's code/hasSecret/details.
+      const message = errorText(error.message);
+      rememberCloseError(session.id, error);
+      if (session.autoCloseError !== message) archive.log(session, 'auto-close', 'failed');
+      session.autoCloseError = message;
       return false;
     } finally {
       busy.delete(session.id);
@@ -202,10 +239,11 @@ export function createWorkspace({
             archive.log(session, 'round-end', reason);
             result.kept++;
           } catch (error) {
-            if (session.roundEndError !== error.message) archive.log(session, 'round-end', 'failed');
-            session.roundEndError = error.message;
+            const message = errorText(error.message);
+            if (session.roundEndError !== message) archive.log(session, 'round-end', 'failed');
+            session.roundEndError = message;
             result.failed++;
-            failures.push({ session: session.id, error: error.message });
+            failures.push({ session: session.id, error: message });
           }
           continue;
         }
@@ -228,7 +266,10 @@ export function createWorkspace({
           result.closed++;
         } else {
           result.failed++;
-          failures.push({ session: session.id, error: session.autoCloseError || 'close failed' });
+          failures.push({
+            session: session.id,
+            error: errorText(session.autoCloseError || 'close failed')
+          });
         }
       }
       if (failures.length) result.failures = failures;
@@ -740,7 +781,7 @@ export function createWorkspace({
       if (guard) {
         try { await guard({ action: 'read', count: 0 }); }
         catch (error) {
-          halt = halt || { reason: 'guard', error: error.message, code: error.code || codes.ACTION_FAILED };
+          halt = halt || batchHalt('guard', error);
         }
       }
       if (halt) return { ...item, skipped: 'stopped' };
@@ -754,17 +795,21 @@ export function createWorkspace({
         try {
           await safety.guardNavigation(actor.owner, { origin: session.origin, count: 0 });
         } catch (error) {
-          halt = halt || { reason: 'guard', error: error.message, code: error.code || codes.ACTION_FAILED };
+          halt = halt || batchHalt('guard', error);
           return { ...item, skipped: 'stopped', elapsedMs: now() - itemStarted };
         }
         const read = await readWithLoadingRetry(actor, id, options);
         const text = typeof read?.text === 'string' ? read.text : '';
+        // A batch read is a snippet surface: redact first, then cut to maxChars, so a cut can
+        // never expose half a credential. `title` is deliberately left as the page reported it
+        // (AC-17): only the bulk text copy is redacted, the direct read is not.
+        const safeText = includeText ? redactText(text) : '';
         return {
           ...item, ok: true,
           title: read?.title ?? '', url: redactUrl(read?.url ?? ''),
-          ...(includeText ? { text: text.length > maxChars ? text.slice(0, maxChars) : text } : {}),
+          ...(includeText ? { text: safeText.length > maxChars ? safeText.slice(0, maxChars) : safeText } : {}),
           ...(read?.readyState ? { readyState: read.readyState } : {}),
-          truncated: Boolean(read?.truncated) || (includeText && text.length > maxChars),
+          truncated: Boolean(read?.truncated) || (includeText && safeText.length > maxChars),
           elapsedMs: now() - itemStarted
         };
       } catch (error) {
@@ -774,13 +819,13 @@ export function createWorkspace({
           // Its closed tabs belong to this call's accounting; closing them again is skipped.
           closedByChallenge += Number.isInteger(error.closedTabs) ? error.closedTabs : 0;
           notifyChallenge(error, options.onChallenge);
-          halt = halt || { reason: 'challenge', error: error.message, code: error.code };
+          halt = halt || batchHalt('challenge', error);
         } else if (error.code === codes.HUMAN_CONTROL) {
           return { ...item, skipped: 'human', elapsedMs: now() - itemStarted };
         } else if (args.failFast) {
-          halt = halt || { reason: 'fail_fast', error: error.message, code: error.code || codes.ACTION_FAILED };
+          halt = halt || batchHalt('fail_fast', error);
         }
-        return { ...item, error: error.message, code: error.code || codes.ACTION_FAILED, elapsedMs: now() - itemStarted };
+        return { ...item, ...redactError(error), elapsedMs: now() - itemStarted };
       }
     });
     // Cap the payload in input order: ten full reads would otherwise flood the model context.
@@ -805,7 +850,9 @@ export function createWorkspace({
       ...(challenge ? { challenge: true } : {}),
       ...(closedByChallenge ? { closedByChallenge } : {}),
       ...(halt ? { stopped: true } : {}),
-      ...(halt?.reason === 'guard' ? { error: halt.error, code: halt.code } : {}),
+      // Every halt form (guard/fail_fast/challenge) exposes the producer's protocol fields, not
+      // just guard: AC-10 requires code/hasSecret/details on the halt envelope itself.
+      ...(halt ? haltFields(halt) : {}),
       results
     };
   };
@@ -822,7 +869,7 @@ export function createWorkspace({
       let session;
       try { session = sessionFor(actor, id); }
       catch (error) {
-        return { ...item, error: error.message, code: error.code || codes.UNKNOWN_SESSION, elapsedMs: now() - itemStarted };
+        return { ...item, ...redactError(error, codes.UNKNOWN_SESSION), elapsedMs: now() - itemStarted };
       }
       if (session.mode === 'closed') return { ...item, ok: true, skipped: 'closed', elapsedMs: now() - itemStarted };
       if (session.mode === 'human' && keepHuman)
@@ -836,7 +883,7 @@ export function createWorkspace({
         }
         return { ...item, ok: true, closed: true, elapsedMs: now() - itemStarted };
       } catch (error) {
-        return { ...item, error: error.message, code: error.code || codes.ACTION_FAILED, elapsedMs: now() - itemStarted };
+        return { ...item, ...redactError(error), elapsedMs: now() - itemStarted };
       }
     });
     const failed = results.filter(item => !item.ok && !item.skipped).length;
@@ -978,7 +1025,7 @@ export function createWorkspace({
             chargeId = grant.chargeId;
             if (explicitGuard) await explicitGuard({ action: 'open', count: 1 });
           } catch (error) {
-            halt = halt || { reason: 'guard', error: error.message, code: error.code || codes.ACTION_FAILED };
+            halt = halt || batchHalt('guard', error);
             if (charged) {
               safety.refundNavigation(owner, chargeId);
               charged = false;
@@ -1027,18 +1074,18 @@ export function createWorkspace({
               // not treat them as still open.
               closedByChallenge += Number.isInteger(error.closedTabs) ? error.closedTabs : 0;
               notifyChallenge(error, options.onChallenge);
-              halt = { reason: 'challenge', error: error.message, code: error.code };
-            } else halt = halt || { reason: 'open_failed', error: error.message, code: error.code || codes.ACTION_FAILED };
+              halt = batchHalt('challenge', error);
+            } else halt = halt || batchHalt('open_failed', error);
             entries[index] = {
               index, url: redactUrl(url.href), ok: false,
               ...(attempts[index] ? { id: attempts[index].id } : {}),
-              error: error.message, code: error.code || codes.ACTION_FAILED, elapsedMs: now() - itemStarted
+              ...redactError(error), elapsedMs: now() - itemStarted
             };
           }
         }));
       }
     } catch (error) {
-      halt = halt || { reason: 'guard', error: error.message, code: error.code || codes.ACTION_FAILED };
+      halt = halt || batchHalt('guard', error);
     } finally {
       // Give back the slots this call reserved but never handed to an open.
       if (remaining > 0) {
@@ -1067,25 +1114,30 @@ export function createWorkspace({
         if (!['agent', 'opening'].includes(session.mode))
           return { session: session.id, ok: true, skipped: true };
         const attempt = closeSession(session, 'batch-cleanup');
-        if (deadlineMs === null)
-          return { session: session.id, ok: await attempt, error: session.autoCloseError };
+        if (deadlineMs === null) {
+          const ok = await attempt;
+          return { session: session.id, ok, error: closeErrors.get(session.id) };
+        }
         if (deadlineMs <= 0) {
           // Re-check the mode: the handoff/close may have completed while we waited.
           if (!['agent', 'opening'].includes(session.mode))
             return { session: session.id, ok: true, skipped: true };
-          return { session: session.id, ok: false, timedOut: true, error: 'close timed out' };
+          return { session: session.id, ok: false, timedOut: true };
         }
         const done = await withDeadline(attempt, deadlineMs);
         if (done.timedOut)
           return !['agent', 'opening'].includes(session.mode)
             ? { session: session.id, ok: true, skipped: true }
-            : { session: session.id, ok: false, timedOut: true, error: 'close timed out' };
-        return { session: session.id, ok: done.value, error: session.autoCloseError };
+            : { session: session.id, ok: false, timedOut: true };
+        return { session: session.id, ok: done.value, error: closeErrors.get(session.id) };
       });
+      // A cleanup failure keeps the producer's code/hasSecret/details through redactError; a
+      // timed-out close has no producer error, so it reports OUTCOME_UNKNOWN instead.
       const failures = outcomes.filter(item => !item.ok).map(item => ({
         session: item.session,
-        error: item.error || (item.timedOut ? 'close timed out' : 'close failed'),
-        code: item.timedOut ? codes.OUTCOME_UNKNOWN : codes.ACTION_FAILED
+        ...(item.timedOut
+          ? redactError({ message: 'close timed out', code: codes.OUTCOME_UNKNOWN })
+          : redactError(item.error || { message: 'close failed' }, codes.ACTION_FAILED))
       }));
       cleanupResult = {
         policy: cleanup,
@@ -1116,7 +1168,7 @@ export function createWorkspace({
       failed: entries.filter(item => !item.ok && !item.skipped).length,
       skipped: entries.filter(item => item.skipped).length,
       concurrency, elapsedMs: now() - startedAt, roundId: round.id, round: round.name,
-      ...(halt ? { stopped: true, ...(partial ? { partial: true } : {}), error: halt.error, code: halt.code } : {}),
+      ...(halt ? { stopped: true, ...(partial ? { partial: true } : {}), ...haltFields(halt) } : {}),
       ...(quotaStopped ? {
         stopped: true, partial: true, code: codes.QUOTA_EXCEEDED, error: quotaError
       } : {}),
