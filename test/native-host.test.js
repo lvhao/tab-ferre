@@ -13,12 +13,13 @@ const home = mkdtempSync(join(tmpdir(), 'tab-ferre-native-host-'));
 process.env.TAB_FERRE_HOME = home;
 const { nativeHost } = await import('../src/host.js');
 const { createFrameDecoder, encodeFrame } = await import('../src/framing.js');
-
+const { protocolVersion } = await import('../src/config.js');
+// Requests default to the current protocol; mismatch tests pass an explicit `protocol`.
 function request(socketPath, message) {
   return new Promise((resolve, reject) => {
     const socket = connect(socketPath);
     const decode = createFrameDecoder(resolve);
-    socket.on('connect', () => socket.write(encodeFrame(message)));
+    socket.on('connect', () => socket.write(encodeFrame({ protocol: protocolVersion, ...message })));
     socket.on('data', decode);
     socket.on('error', reject);
   });
@@ -40,7 +41,7 @@ test('native host bridges Chrome messages and serves CLI requests over a user so
   });
   assert.equal(host.listening, true);
   try {
-    stdin.write(encodeFrame({ type: 'hello', version: '0.1.0', sessions: [] }));
+    stdin.write(encodeFrame({ type: 'hello', version: '0.1.0', protocol: 2, sessions: [] }));
     await wait(20);
     assert.equal(frames[0].type, 'ready');
 
@@ -48,9 +49,25 @@ test('native host bridges Chrome messages and serves CLI requests over a user so
     assert.equal(status.value.extension, true);
     assert.equal(status.value.transport, 'native');
     assert.equal(status.value.extensionVersion, '0.1.0');
+    // The host reports its own protocol/version so a refused client can see both sides.
+    assert.equal(status.value.hostProtocol, 2);
+    assert.equal(status.value.hostVersion, '0.3.0');
+    assert.equal(status.value.extensionProtocol, 2);
 
     const list = await request(socketPath, { id: 's2', action: 'list', owner });
     assert.deepEqual(list.value, []);
+
+    // A full 0.3.0 ↔ 0.3.0 open + read round trip: socket request, native command, native result.
+    const opening = request(socketPath, { action: 'open', owner, args: { url: 'https://example.org' } });
+    await wait(20);
+    const openCommand = frames.find(item => item.type === 'command' && item.action === 'open');
+    stdin.write(encodeFrame({ type: 'result', id: openCommand.id, value: { mode: 'agent', windowId: 1 } }));
+    const opened = await opening;
+    const reading = request(socketPath, { action: 'read', owner, session: opened.value.id });
+    await wait(20);
+    const readCommand = frames.filter(item => item.type === 'command' && item.action === 'read').at(-1);
+    stdin.write(encodeFrame({ type: 'result', id: readCommand.id, value: { title: 'ok' } }));
+    assert.deepEqual((await reading).value, { title: 'ok' });
 
     const forbidden = await request(socketPath, { id: 's3', action: 'list', owner: 'short' });
     assert.equal(forbidden.code, 'FORBIDDEN');
@@ -85,7 +102,7 @@ test('maintenance reserves an idle host, blocks commands and checks reservation 
   stdout.on('data', createFrameDecoder(message => frames.push(message)));
   const host = await nativeHost({ stdin, stdout, socketPath, handleSignals: false, exit: () => {} });
   try {
-    stdin.write(encodeFrame({ type: 'hello', version: '0.1.0', sessions: [] }));
+    stdin.write(encodeFrame({ type: 'hello', version: '0.1.0', protocol: 2, sessions: [] }));
     const begin = await request(socketPath, { action: 'maintenance', owner, args: { operation: 'begin' } });
     assert.ok(begin.value.token);
     const blocked = await request(socketPath, { action: 'open', owner, args: { url: 'https://example.org' } });
@@ -127,7 +144,7 @@ test('a safety cooldown reaches CLI clients with structured details', async () =
   stdout.on('data', createFrameDecoder(message => frames.push(message)));
   const host = await nativeHost({ stdin, stdout, socketPath, handleSignals: false, exit: () => {} });
   try {
-    stdin.write(encodeFrame({ type: 'hello', version: '0.1.0', sessions: [] }));
+    stdin.write(encodeFrame({ type: 'hello', version: '0.1.0', protocol: 2, sessions: [] }));
     await wait(20);
     const reply = await request(socketPath, {
       action: 'open', owner, args: { url: 'https://www.xiaohongshu.com/explore', name: '冷却' }
@@ -143,13 +160,87 @@ test('a safety cooldown reaches CLI clients with structured details', async () =
   }
 });
 
+test('a protocol-1 client is refused on every action except status', async () => {
+  const socketPath = socketPathFor('gate');
+  const stdin = new PassThrough(), stdout = new PassThrough(), frames = [];
+  stdout.on('data', createFrameDecoder(message => frames.push(message)));
+  const host = await nativeHost({ stdin, stdout, socketPath, handleSignals: false, exit: () => {} });
+  try {
+    stdin.write(encodeFrame({ type: 'hello', version: '0.3.0', protocol: 2, sessions: [] }));
+    await wait(20);
+    // status always answers, even across a protocol mismatch.
+    const status = await request(socketPath, { id: 'g0', action: 'status', owner, protocol: 1 });
+    assert.equal(status.value.hostProtocol, 2);
+    assert.equal(status.value.extension, true);
+    for (const action of ['maintenance', 'list', 'open']) {
+      const reply = await request(socketPath, {
+        id: `g-${action}`, action, owner, protocol: 1,
+        args: action === 'maintenance' ? { operation: 'begin' } : action === 'open' ? { url: 'https://example.org' } : {}
+      });
+      assert.equal(reply.code, 'VERSION_MISMATCH', action);
+      assert.equal(reply.status, 503, action);
+      assert.deepEqual(reply.details, { expected: 2, received: 1 }, action);
+    }
+    // A missing protocol is a legacy protocol-1 client and is refused the same way.
+    const legacy = await request(socketPath, { id: 'g-legacy', action: 'list', owner, protocol: undefined });
+    assert.equal(legacy.code, 'VERSION_MISMATCH');
+    assert.deepEqual(legacy.details, { expected: 2, received: 1 });
+    // A hostile protocol value never echoes as text.
+    const hostile = await request(socketPath, { id: 'g-hostile', action: 'list', owner, protocol: '<script>' });
+    assert.equal(hostile.code, 'VERSION_MISMATCH');
+    assert.deepEqual(hostile.details, { expected: 2, received: null });
+    assert.equal(JSON.stringify(hostile).includes('<script>'), false);
+    // The gate never dispatched a command to the extension for any refused action.
+    assert.equal(frames.some(item => item.type === 'command'), false);
+  } finally {
+    host.stop();
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('a protocol-1 extension is refused and a second hello cannot hijack the connection', async () => {
+  const socketPath = socketPathFor('mismatch');
+  const stdin = new PassThrough(), stdout = new PassThrough(), frames = [];
+  stdout.on('data', createFrameDecoder(message => frames.push(message)));
+  const host = await nativeHost({ stdin, stdout, socketPath, handleSignals: false, exit: () => {} });
+  try {
+    stdin.write(encodeFrame({ type: 'hello', version: '0.2.0', protocol: 1, sessions: [] }));
+    await wait(20);
+    const incompatible = frames.find(item => item.type === 'incompatible');
+    assert.deepEqual(incompatible, {
+      type: 'incompatible', code: 'VERSION_MISMATCH',
+      message: 'Extension and host protocols differ; update TabFerre', protocol: 2, received: 1
+    });
+    assert.equal(frames.some(item => item.type === 'ready'), false);
+    const status = await request(socketPath, { id: 'm1', action: 'status', owner });
+    assert.equal(status.value.extension, false);
+    assert.equal(status.value.extensionError.code, 'VERSION_MISMATCH');
+    assert.equal(status.value.extensionError.received, 1);
+
+    // A valid hello after a refusal connects normally (the refusal never set `ws`).
+    stdin.write(encodeFrame({ type: 'hello', version: '0.3.0', protocol: 2, sessions: [] }));
+    await wait(20);
+    assert.equal(frames.filter(item => item.type === 'ready').length, 1);
+    // A second hello while connected is refused and does not replace the live connection.
+    stdin.write(encodeFrame({ type: 'hello', version: '9.9.9', protocol: 2, sessions: [] }));
+    await wait(20);
+    assert.equal(frames.filter(item => item.type === 'ready').length, 1);
+    const live = await request(socketPath, { id: 'm2', action: 'status', owner });
+    assert.equal(live.value.extensionVersion, '0.3.0');
+    assert.equal(live.value.extensionError.code, 'EXTENSION_UNAUTHORIZED');
+  } finally {
+    host.stop();
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test('an action error crosses the socket and host.log without its URL credentials', async () => {
   const socketPath = socketPathFor('redact-error');
   const stdin = new PassThrough(), stdout = new PassThrough(), frames = [];
   stdout.on('data', createFrameDecoder(message => frames.push(message)));
   const host = await nativeHost({ stdin, stdout, socketPath, handleSignals: false, exit: () => {} });
   try {
-    stdin.write(encodeFrame({ type: 'hello', version: '0.1.0', sessions: [] }));
+    stdin.write(encodeFrame({ type: 'hello', version: '0.1.0', protocol: 2, sessions: [] }));
     await wait(20);
     const opening = request(socketPath, { action: 'open', owner, args: { url: 'https://example.org', name: 'redact' } });
     await wait(20);

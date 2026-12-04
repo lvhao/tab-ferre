@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { NativeBridge } from '../src/native-bridge.js';
+import { protocolVersion } from '../src/config.js';
 
 test('hello enables calls, results resolve, and disconnect reports outcome unknown', async () => {
   const sent = [], events = [];
@@ -8,9 +9,9 @@ test('hello enables calls, results resolve, and disconnect reports outcome unkno
   assert.equal(bridge.ws, null);
   assert.throws(() => bridge.call('session', 'read'), /offline/i);
 
-  bridge.handle({ type: 'hello', version: '1.2.3', sessions: [{ id: 'one' }] });
-  assert.deepEqual(sent[0], { type: 'ready', protocol: 1 });
-  assert.deepEqual(bridge.info, { version: '1.2.3', protocol: 1 });
+  bridge.handle({ type: 'hello', version: '1.2.3', protocol: protocolVersion, sessions: [{ id: 'one' }] });
+  assert.deepEqual(sent[0], { type: 'ready', protocol: protocolVersion });
+  assert.deepEqual(bridge.info, { version: '1.2.3', protocol: protocolVersion });
   assert.equal(bridge.ws !== null, true);
   assert.equal(events[0].type, 'inventory');
 
@@ -30,11 +31,11 @@ test('hello enables calls, results resolve, and disconnect reports outcome unkno
 test('different release versions interoperate while incompatible protocols cannot connect', () => {
   const sent = [];
   const bridge = new NativeBridge(() => {}, { send: value => sent.push(value) });
-  bridge.handle({ type: 'hello', version: '8.4.2', protocol: 2, sessions: [] });
+  bridge.handle({ type: 'hello', version: '8.4.2', protocol: 1, sessions: [] });
   assert.equal(bridge.ws, null);
   assert.equal(bridge.error.code, 'VERSION_MISMATCH');
   assert.equal(sent[0].type, 'incompatible');
-  bridge.handle({ type: 'hello', version: '8.4.2', protocol: 1, sessions: [] });
+  bridge.handle({ type: 'hello', version: '8.4.2', protocol: protocolVersion, sessions: [] });
   assert.ok(bridge.ws);
   assert.equal(bridge.info.version, '8.4.2');
   bridge.close();
@@ -43,8 +44,8 @@ test('different release versions interoperate while incompatible protocols canno
 test('a second hello does not replace a live extension', () => {
   const sent = [];
   const bridge = new NativeBridge(() => {}, { send: message => sent.push(message) });
-  bridge.handle({ type: 'hello', sessions: [] });
-  bridge.handle({ type: 'hello', sessions: [] });
+  bridge.handle({ type: 'hello', protocol: protocolVersion, sessions: [] });
+  bridge.handle({ type: 'hello', protocol: protocolVersion, sessions: [] });
   assert.equal(sent.filter(message => message.type === 'ready').length, 1);
   assert.equal(bridge.error.code, 'EXTENSION_UNAUTHORIZED');
 });
@@ -52,7 +53,7 @@ test('a second hello does not replace a live extension', () => {
 test('an aborted call rejects as outcome unknown and drops its pending entry', async () => {
   const sent = [];
   const bridge = new NativeBridge(() => {}, { send: message => sent.push(message), timeoutMs: 5000 });
-  bridge.handle({ type: 'hello', sessions: [] });
+  bridge.handle({ type: 'hello', protocol: protocolVersion, sessions: [] });
   const controller = new AbortController();
   const pending = bridge.call('session', 'read', {}, { signal: controller.signal });
   controller.abort();
@@ -66,7 +67,7 @@ test('an aborted call rejects as outcome unknown and drops its pending entry', a
 test('an extension error is redacted before the 300-character cut', async () => {
   const sent = [];
   const bridge = new NativeBridge(() => {}, { send: message => sent.push(message), timeoutMs: 5000 });
-  bridge.handle({ type: 'hello', sessions: [] });
+  bridge.handle({ type: 'hello', protocol: protocolVersion, sessions: [] });
   const rejectWith = async message => {
     const pending = bridge.call('session', 'read', {});
     const command = sent.filter(item => item.type === 'command').at(-1);

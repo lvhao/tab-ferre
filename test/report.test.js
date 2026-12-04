@@ -58,6 +58,13 @@ test('update reports current, updated and deferred states readably', () => {
   assert.match(updated, /0\.1\.0 → 0\.2\.0 — 更新完成/);
   assert.match(updated, /在 chrome:\/\/extensions 重新加载 TabFerre/);
 
+  const store = updateReport({
+    state: 'updated', version: '0.3.0', previousVersion: '0.2.0',
+    next: [{ actor: 'human', code: 'UPDATE_STORE_EXTENSION', url: 'https://chromewebstore.google.com/detail/abc' }]
+  });
+  assert.match(store, /更新 TabFerre 扩展/);
+  assert.match(store, /协议版本不一致/);
+
   const deferred = updateReport({ state: 'deferred', version: '0.1.0', available: '0.2.0' });
   assert.match(deferred, /推迟更新到 0\.2\.0/);
   assert.match(deferred, /任务结束后重新运行 update/);

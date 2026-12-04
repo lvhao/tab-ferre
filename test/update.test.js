@@ -107,9 +107,12 @@ test('registry metadata must identify the expected stable package and compatible
   const release = metadata => latestRelease({ fetcher: async () => ({ ok: true, json: async () => metadata }) });
   await assert.rejects(release({ name: 'other', version: '1.1.0' }), /invalid/);
   await assert.rejects(release({ name: 'tab-ferre', version: '1.1.0-beta.1' }), /invalid/);
-  await assert.rejects(release({ name: 'tab-ferre', version: '1.1.0', tabFerre: { protocol: 2 } }),
+  await assert.rejects(release({ name: 'tab-ferre', version: '1.1.0', tabFerre: { protocol: 1 } }),
     error => error.code === 'VERSION_MISMATCH');
-  assert.equal((await release({ name: 'tab-ferre', version: '1.1.0' })).version, '1.1.0');
+  // Metadata without a protocol is a legacy protocol-1 release, which this protocol-2 host refuses.
+  await assert.rejects(release({ name: 'tab-ferre', version: '1.1.0' }),
+    error => error.code === 'VERSION_MISMATCH');
+  assert.equal((await release({ name: 'tab-ferre', version: '1.1.0', tabFerre: { protocol: 2 } })).version, '1.1.0');
   assert.equal(newerVersion('1.10.0', '1.9.9'), true);
   assert.equal(newerVersion('1.0.0', '1.1.0'), false);
 });
