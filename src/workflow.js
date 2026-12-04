@@ -13,7 +13,7 @@ import { webUrl } from './actions.js';
 import { home } from './config.js';
 import { codes, fail } from './errors.js';
 import { manyMaxTabs, rampWaves } from './many.js';
-import { redactDeep, redactError, redactText, redactUrl } from './redact.js';
+import { REDACTED, redactDeep, redactError, redactText, redactUrl, sensitiveKey } from './redact.js';
 import { rawHrefsOf } from './workspace.js';
 import { profileOf } from './safety.js';
 
@@ -329,12 +329,19 @@ const snippet = (text, maxChars) => typeof text === 'string'
 // and an OAuth code inside `details`, and only the schema can tell them apart.
 //
 // `project` walks one object against a field table; a key missing from the table falls back to
-// data-mode, so a field added later cannot leak by default.
+// data-mode, so a field added later cannot leak by default. The fallback still applies the
+// key-based rule first: `redactDeep` only sees the value, so a `token`/`access_token`/`code`
+// produced as an extract field would otherwise keep its text.
+//
+// Lookup uses `Object.hasOwn` because `table[key]` also finds `Object.prototype` members
+// (`toString`, `valueOf`, `constructor`, `__proto__`) and would call them as handlers. The
+// copy defines every key as an own property: assigning `copy['__proto__'] = value` would
+// change the prototype instead of copying the field.
 const keep = value => value;
 const keepFields = keys => Object.fromEntries(keys.map(key => [key, keep]));
 const bounded = value => redactText(value ?? '').slice(0, 500);
-// A read body is bounded before it reaches this adapter; redact first, then re-bound so the
-// placeholder can never grow an artifact past the body it replaced.
+// Redact first, then re-bound to the input length: `redacted` may be longer than the text it
+// replaced, and an already-bounded body must not grow past its budget.
 const body = text => {
   if (typeof text !== 'string') return text;
   const redacted = redactText(text);
@@ -344,8 +351,11 @@ const project = (value, table) => {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return redactDeep(value);
   const copy = {};
   for (const [key, item] of Object.entries(value)) {
-    const handler = table[key];
-    copy[key] = handler ? handler(item) : redactDeep(item);
+    let next;
+    if (Object.hasOwn(table, key)) next = table[key](item);
+    else if (sensitiveKey(key)) next = item == null ? item : REDACTED
+    else next = redactDeep(item);
+    Object.defineProperty(copy, key, { value: next, enumerable: true, writable: true, configurable: true });
   }
   return copy;
 };
@@ -419,16 +429,42 @@ const redactArtifact = value => project(value, {
   ...keepFields(['code', 'hasSecret', 'ok', 'partial'])
 });
 
-// The digest/artifact error envelope: the producer's `code`/`hasSecret` survive verbatim and
-// the opaque `details` is data-mode (so a `details.code` is redacted while the envelope `code`
+// The artifact error envelope: the producer's `code`/`hasSecret` survive verbatim and the
+// opaque `details` is data-mode (so a `details.code` is redacted while the envelope `code`
 // is not). Only the message is text-redacted and bounded.
-const errorOf = error => redactError(error, codes.ACTION_FAILED);
+const artifactError = error => redactError(error, codes.ACTION_FAILED);
 
-// Runtime read copy for the artifact: redact first, then cap to the step's snippet budget.
+// The digest error envelope has its own, narrower schema: S4 keeps `details` out of the digest
+// (AC-19: no new keys), while `code`/`hasSecret` are producer protocol fields. Reuse
+// `redactError` and drop only `details`, so message redaction and the 500 bound stay shared.
+const digestError = (error, fallbackCode = codes.ACTION_FAILED) => {
+  const { details, ...rest } = redactError(error, fallbackCode);
+  return rest;
+};
+// Errors are built once with the full artifact envelope, then the digest view drops `details`.
+// A digest `phases[]` entry keeps its own `errors[]` list, so both lists are stripped together.
+const digestEntry = entry => {
+  if (!entry || typeof entry !== 'object') return entry;
+  const { details, ...rest } = entry;
+  return rest;
+};
+const digestPhase = phase => ({ ...phase, errors: Array.isArray(phase.errors) ? phase.errors.map(digestEntry) : phase.errors });
+
+// Runtime read copy for the artifact: truncate first, then redact, then re-bound to the
+// truncated length. Redacting first would let `redacted` grow a short body (and the whole
+// artifact) past the step's `maxChars`; `body` re-cuts to the original length, so the body
+// never grows and a token split at the cut can never leave a prefix behind. The final slice
+// keeps the ellipsis `snippet` adds for an over-long body from pushing it past `maxChars`.
+const artifactText = (text, maxChars) => {
+  const cut = snippet(text, maxChars);
+  const redacted = body(cut);
+  return typeof redacted === 'string' && redacted.length > maxChars
+    ? redacted.slice(0, maxChars) : redacted;
+};
 const redactRead = (read, maxChars) => ({
   ...redactReadItem(read),
   title: redactText(read.title || ''), url: redactUrl(read.url || ''),
-  text: snippet(redactText(read.text), maxChars)
+  text: artifactText(read.text, maxChars)
 });
 
 // Runs artifacts are plain local JSON with a seven-day retention window. Both directions go
@@ -579,12 +615,13 @@ export function createWorkflow({
         safety.stop(ownerId, { reason, origin: definition.steps[0]?.url });
       }
     };
-    // Batch failure lists keep the session id (protocol) and a redacted message; a producer
-    // `hasSecret` flag survives and `details` stays data-mode (T1 contract), so the digest
-    // failure item has the same shape as the batch item it came from.
+    // Batch failure lists keep the session id (protocol) and a redacted message. A producer
+    // `hasSecret` flag survives; the opaque `details` is dropped because the digest schema
+    // (S4) has no `details`. A nested `details` is still data-mode inside an artifact envelope,
+    // so passing it here is safe — `digestError` strips it from the digest item.
     const failureDetails = items => items.map(item => ({
       session: item.session || item.id || '',
-      ...redactError({
+      ...digestError({
         message: item.error || item.code || 'failed',
         code: item.code,
         ...(item.hasSecret !== undefined ? { hasSecret: item.hasSecret } : {}),
@@ -949,8 +986,12 @@ export function createWorkflow({
                 if (readFailures.length) {
                   digest.errors.push({
                     step: index + 1, type: step.type, phase: 'read',
-                    error: read.error || `${readFailures.length} read(s) failed`,
-                    code: read.code || readFailures[0].code || codes.ACTION_FAILED,
+                    // `readMany`'s top-level error is a producer error too: a guard message can
+                    // carry the page URL, so it goes through the same digest adapter.
+                    ...artifactError({
+                      message: read.error || `${readFailures.length} read(s) failed`,
+                      code: read.code || readFailures[0].code
+                    }),
                     failures: failureDetails(readFailures)
                   });
                   batchFailures.push(...failureDetails(readFailures));
@@ -960,7 +1001,7 @@ export function createWorkflow({
                   rememberReason(externalCancel ? 'CANCELLED' : stopCode);
                   digest.errors.push({
                     step: index + 1, type: step.type, phase: 'read',
-                    ...errorOf({ message: read.error || stopCode, code: read.code || stopCode })
+                    ...artifactError({ message: read.error || stopCode, code: read.code || stopCode })
                   });
                   if (stopCode === codes.COOLDOWN)
                     digest.cooldownUntil = safety.status(ownerId).cooldownUntil || digest.cooldownUntil;
@@ -1003,7 +1044,7 @@ export function createWorkflow({
                 } else if (externalCancel) {
                   // An external cancel during the last read still makes the run partial.
                   rememberReason('CANCELLED');
-                  digest.errors.push({ step: index + 1, type: step.type, ...errorOf(abortError()) });
+                  digest.errors.push({ step: index + 1, type: step.type, ...artifactError(abortError()) });
                 }
               } else sessions.push(...okSessions.map(item => ({ ...item, url: redactUrl(item.url) })));
               digest.peakTabs = Math.max(digest.peakTabs, digest.counts.opened - digest.counts.closed);
@@ -1083,7 +1124,7 @@ export function createWorkflow({
             if (readStopped || readFailures.length) {
               digest.errors.push({
                 step: index + 1, type: 'read_batch',
-                ...errorOf({ message: read.error || read.code || `${readFailures.length} read(s) failed`, code: read.code }),
+                ...artifactError({ message: read.error || read.code || `${readFailures.length} read(s) failed`, code: read.code }),
                 ...(readFailures.length ? { failures: failureDetails(readFailures) } : {})
               });
               // A stop/cancel closes the whole read set. A single item failure must not close
@@ -1134,7 +1175,7 @@ export function createWorkflow({
           const phaseErrors = result && Array.isArray(result.failures) && result.failures.length
             ? result.failures
             : result && result.ok === false
-              ? [errorOf({ message: result.error || result.code || 'partial', code: result.code })] : [];
+              ? [artifactError({ message: result.error || result.code || 'partial', code: result.code })] : [];
           digest.phases.push(phaseOf(label, step.type, stepStart, result, {
             navigations: digest.navigations - navBefore, errors: phaseErrors
           }));
@@ -1173,17 +1214,19 @@ export function createWorkflow({
           if (error.workflowReason) {
             rememberReason(error.workflowReason);
             if (error.code === 'BUDGET_EXCEEDED') {
-              digest.errors.push({ step: index + 1, type: step.type, ...errorOf(error) });
+              digest.errors.push({ step: index + 1, type: step.type, ...artifactError(error) });
             }
           } else if (externalCancel) rememberReason('CANCELLED');
           else if (error.code === codes.STOPPED) rememberReason('STOPPED');
           else if (error.code === codes.CHALLENGE) rememberReason('CHALLENGE');
           else rememberReason(error.code || 'FAILED');
-          digest.errors.push({ step: index + 1, type: step.type, ...errorOf(reported) });
-          digest.phases.push(phaseOf(label, step.type, stepStart, { ok: false, ...errorOf(reported) }, {
-            navigations: digest.navigations - navBefore, errors: [errorOf(reported)]
+          digest.errors.push({ step: index + 1, type: step.type, ...artifactError(reported) });
+          digest.phases.push(phaseOf(label, step.type, stepStart, { ok: false, ...artifactError(reported) }, {
+            navigations: digest.navigations - navBefore, errors: [artifactError(reported)]
           }));
-          steps.push({ index: index + 1, type: step.type, name: label, ok: false, durationMs: now() - stepStart.at, ...errorOf(reported) });
+          // The digest keeps its S4 shape; the artifact step entry is the full envelope, so it
+          // keeps the producer's opaque `details` (data-mode) that the digest drops.
+          steps.push({ index: index + 1, type: step.type, name: label, ok: false, durationMs: now() - stepStart.at, ...artifactError(reported) });
           fatal = error;
           break;
         }
@@ -1193,7 +1236,7 @@ export function createWorkflow({
       rememberReason(error.workflowReason || error.code || 'FAILED');
       if (error.code === codes.COOLDOWN || error.code === codes.STOPPED) {
         digest.cooldownUntil = error.details?.cooldownUntil || digest.cooldownUntil;
-      } else digest.errors.push({ step: 0, ...errorOf(error) });
+      } else digest.errors.push({ step: 0, ...artifactError(error) });
     } finally {
       // Always clean up this workflow's own round. Challenge tabs were handed off by the
       // workspace and are left for the human; all other agent tabs are closed here.
@@ -1215,7 +1258,7 @@ export function createWorkflow({
           code: codes.OUTCOME_UNKNOWN
         });
       } else if (ended.error) {
-        digest.errors.push({ step: 0, phase: 'cleanup', ...errorOf(ended.error) });
+        digest.errors.push({ step: 0, phase: 'cleanup', ...artifactError(ended.error) });
       } else cleanup = ended.value;
       // An external cancel can arrive while the final close is running; it still decides the
       // outcome, even when every step and every close succeeded.
@@ -1238,15 +1281,22 @@ export function createWorkflow({
       digest.reason = halted || null;
       if (digest.reason && !digest.reasons.includes(digest.reason)) digest.reasons.unshift(digest.reason);
       digest.navigationsPerMinute = digest.elapsedMs ? Math.round(digest.navigations * 60_000 / digest.elapsedMs) : 0;
+      // Errors are accumulated with the full artifact envelope (so the artifact keeps a
+      // producer `details`), then the digest view drops `details` from its own errors and from
+      // each phase's error list. The artifact is assembled from the unstripped lists.
       const allErrors = digest.errors;
-      digest.errors = allErrors.slice(0, 3);
+      const allPhases = digest.phases;
+      digest.errors = allErrors.map(digestEntry).slice(0, 3);
+      digest.phases = allPhases.map(digestPhase);
       const artifact = {
-        ...digest, errors: allErrors, name: definition.name, profile: definition.profile,
+        ...digest, errors: allErrors, phases: allPhases, name: definition.name, profile: definition.profile,
         steps: steps.map(step => ({ ...step, result: stepResults.get(step.index) })),
         finishedAt: new Date(startedAt + digest.elapsedMs).toISOString()
       };
       try { digest.artifact = runs.write(runId, artifact); }
-      catch (error) { digest.errors.push({ step: 0, phase: 'artifact', ...errorOf(error) }); }
+      // The write error is a digest error too: it must not reintroduce the `details` key that
+      // the digest schema just dropped.
+      catch (error) { digest.errors.push({ step: 0, phase: 'artifact', ...digestError(error) }); }
       entry.state = 'done';
       entry.status = digest.ok ? 'done' : 'partial';
       entry.digest = digest;
@@ -1259,7 +1309,7 @@ export function createWorkflow({
         if (entry.state === 'running') {
           entry.state = 'done';
           entry.status = 'failed';
-          entry.digest = { ok: false, runId, state: 'failed', ...errorOf(error) };
+          entry.digest = { ok: false, runId, state: 'failed', ...digestError(error) };
           pending--;
         }
       });
