@@ -104,6 +104,7 @@ Full command reference: [docs/reference.md](docs/reference.md).
 | Extension not connected | Confirm it is enabled; reload it in `chrome://extensions`; rerun setup if it still fails |
 | Install reports `UPDATE_BUSY` | Wait for the current task to finish, then retry |
 | Upgrade reports `HOST_MIGRATION_REQUIRED` | Quit Chrome, run setup, then reopen |
+| Setup or doctor reports `VERSION_MISMATCH` | Reload the unpacked extension (or update the store one), then rerun `doctor`; the local program and extension must share a protocol |
 | Chrome restricts page access | Extension details → Site access → On all sites |
 | Service will not start | Check `~/.tab-ferre/host.log`; run `tab-ferre doctor` |
 

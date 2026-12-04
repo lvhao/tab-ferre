@@ -100,6 +100,7 @@ including retention, deletion, the connected client's role and publisher contact
 
 | Version | Date | Changes | Status |
 | --- | --- | --- | --- |
+| 0.3.0 (unreleased) | 2026-12-04 | Protocol 2: strict version gate between extension and local program, one-time protocol-1 upgrade path for existing installs | Draft |
 | Unreleased | 2026-12-02 | Stop agent actions on detected verification challenges, start human handoff and report incomplete handoffs clearly | Draft |
 | 0.2.0 | 2026-12-02 | Windows support: HKCU native-host registration, `.cmd` launcher, PowerShell bootstrap, Windows Chrome/client integration and tests | Draft |
 | 0.1.1 | 2026-12-01 | Bilingual documentation and extension UI, uninstall command, package-content hygiene, dependency fix and explicit Windows-unsupported messaging | Draft |

@@ -36,7 +36,7 @@ Chrome 运行时，host 每天最多检查一次发行版；网络失败后每�
 
 手动更新时，运行已安装 CLI 的 `update --json`。`state: deferred` 表示下载已就绪，激活会等待空闲；`state: previous_failure` 表示上次安装或启动失败后自动更新器保留了可用版本，检查 `~/.tab-ferre/updates.json` 并修复后再手动重试。重跑 `npx -y tab-ferre@latest setup --json` 也会修复集成文件并刷新 skill。
 
-上一版运行时会保留。激活失败会恢复它；新 host 在初始化 socket 前退出时，稳定的 native launcher 也会恢复它。扩展与本地程序会协商协议版本，因此兼容的发行版本号可以不同。`VERSION_MISMATCH` 需要 Agent 协助同时升级扩展和本地程序。商店扩展通过 Chrome 更新；解压的开发版仍需人工重载。
+上一版运行时会保留。激活失败会恢复它；新 host 在初始化 socket 前退出时，稳定的 native launcher 也会恢复它。扩展与本地程序会协商协议版本，因此兼容的发行版本号可以不同。`VERSION_MISMATCH` 表示双方协议不一致：自动更新不会跨协议，升级方式是重跑 `npx -y tab-ferre@latest setup --json`。安装器通过一次性的 protocol-1 预留停掉旧 host、激活新运行时，然后返回 `needs_human` 与 `RELOAD_UNPACKED_EXTENSION`（开发版）或 `UPDATE_STORE_EXTENSION`（商店版），因为仍在运行的扩展已被拒绝。重载或更新扩展后重跑 `doctor`。商店扩展通过 Chrome 更新；解压的开发版仍需人工重载。重载扩展会清空标签绑定，升级前打开的会话会变 `closed`，需要重新 `open`。保留的 `runtime.previous` 只回滚本地程序，不回滚已重载到新协议的扩展。
 
 ## 卸载
 

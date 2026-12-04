@@ -96,9 +96,18 @@ repairs integration files and refreshes the skill.
 The previous runtime is retained. Activation errors restore it; the stable native
 launcher also restores it if a new host exits before initializing its socket.
 The extension and local program negotiate a protocol version, so compatible
-release numbers can differ. `VERSION_MISMATCH` needs an agent-assisted upgrade of
-both components. Store extensions update through Chrome; unpacked development
-extensions still need a human reload.
+release numbers can differ. `VERSION_MISMATCH` means the two speak different
+protocols: automatic updates never cross a protocol boundary, so upgrade by
+running `npx -y tab-ferre@latest setup --json` again. The installer stops the old
+host through a one-time protocol-1 reservation, activates the new runtime, then
+reports `needs_human` with `RELOAD_UNPACKED_EXTENSION` (unpacked) or
+`UPDATE_STORE_EXTENSION` (store) because the running extension is now refused.
+Reload or update the extension, then rerun `doctor`. Store extensions update
+through Chrome; unpacked development extensions still need a human reload.
+Reloading the extension clears its tab bindings, so sessions opened before an
+upgrade become `closed` and must be reopened. Retained `runtime.previous` rolls
+back only the local program, not an extension already reloaded to the new
+protocol.
 
 ## Uninstall
 
