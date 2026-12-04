@@ -226,6 +226,25 @@ test('redaction happens before the 2048 cut so no partial token remains', async 
   assert.doesNotMatch(result.rows[0].href, /tok-late/);
 });
 
+test('extract keeps non-credential query names verbatim while redacting credentials', async context => {
+  // AC-16 through the extension's own sanitizer: a code/state/key-named parameter that is not
+  // a whole-key credential must survive the extract path untouched.
+  const f = fixture(context, `<section class="card">
+      <a class="note" href="/a?statusCode=200&coupon_code=SAVE10&sessionCount=3&country_code=CN&sortKey=name">A</a>
+    </section>
+    <section class="card">
+      <a class="note" href="/b?accesskey=TOK_ACCESS&code=TOK_CODE&state=TOK_STATE&q=keep">B</a>
+    </section>`);
+  const result = JSON.parse(JSON.stringify(await f.page.extract(f.identity(), {
+    root:'section.card', fields:{ href:{ selector:'.note', kind:'attr', attribute:'href' } }
+  })));
+  assert.equal(result.rows[0].href,
+    'https://fixture.test/a?statusCode=200&coupon_code=SAVE10&sessionCount=3&country_code=CN&sortKey=name');
+  assert.equal(result.rows[1].href,
+    'https://fixture.test/b?accesskey=redacted&code=redacted&state=redacted&q=keep');
+  assert.doesNotMatch(JSON.stringify(result), /TOK_ACCESS|TOK_CODE|TOK_STATE/);
+});
+
 test('extract internal raw hrefs are returned only when the caller asks for them', async context => {
   const f = fixture(context,
     '<section class="card"><a class="note" href="/n/1?xsec_token=tok-raw">x</a></section>');

@@ -32,6 +32,22 @@ test('an unreadable session record is quarantined and volatile views stay out of
     assert.equal('console' in state, false);
     assert.equal('errors' in state, false);
     assert.equal(archive.get(live.id).ax.nodes.length, 1);
+
+    // A corrupt record can quote its own text inside the JSON parse error. The quarantine
+    // log line must not repeat a credential from it, while the record itself is renamed as-is.
+    const seeded = randomUUID();
+    mkdirSync(join(sessions, seeded), { recursive: true });
+    writeFileSync(join(sessions, seeded, 'state.json'), 'token=TOK_ARCHIVE');
+    const logged = [];
+    const original = console.error;
+    console.error = (...parts) => logged.push(parts.join(' '));
+    try { new Archive(); } finally { console.error = original; }
+    const line = logged.find(text => text.includes(seeded));
+    assert.ok(line, 'the skipped record is reported');
+    assert.match(line, /skipped unreadable session/);
+    assert.equal(line.includes('TOK_ARCHIVE'), false);
+    assert.equal(existsSync(join(sessions, seeded, 'state.corrupt.json')), true);
+    assert.equal(readFileSync(join(sessions, seeded, 'state.corrupt.json'), 'utf8'), 'token=TOK_ARCHIVE');
   } finally {
     rmSync(home, { recursive: true, force: true });
   }

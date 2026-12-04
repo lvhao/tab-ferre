@@ -2,6 +2,7 @@ import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync } from 'node:f
 import { join } from 'node:path';
 import { home } from './config.js';
 import { retrySync, writePrivate } from './files.js';
+import { redactText } from './redact.js';
 
 const dir = join(home, 'sessions');
 const idPattern = /^[a-f0-9-]{36}$/;
@@ -25,9 +26,11 @@ export class Archive {
         this.#sessions.set(id, session);
       } catch (error) {
         // One unreadable record must not keep the whole host from starting. Keep it aside
-        // instead of retrying the same parse on every boot.
+        // instead of retrying the same parse on every boot. The quarantined file is left as
+        // it is (a corrupt record may still hold the last leaked value), but the message is
+        // redacted: a JSON parse error can quote the state text verbatim.
         try { renameSync(path, join(dir, id, 'state.corrupt.json')); } catch {}
-        console.error(`tab-ferre: skipped unreadable session ${id}: ${error.message}`);
+        console.error(`tab-ferre: skipped unreadable session ${id}: ${redactText(error?.message)}`);
       }
     }
   }
