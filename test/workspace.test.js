@@ -16,7 +16,7 @@ function memoryArchive() {
     prune() {}
   };
 }
-function fakeBridge() {
+function fakeBridge({ navUrl, clickResult, dialogResult } = {}) {
   const calls = [], snapshots = [];
   return {
     ws: {},
@@ -30,8 +30,24 @@ function fakeBridge() {
       if (action === 'handoff') return { mode: 'human' };
       if (action === 'keep_live') return { keepLive: Boolean(args.enabled) };
       if (action === 'click' && args.new_tab)
-        return { newTabUrl: 'https://fixture.test/child', referrer: 'https://fixture.test/' };
+        return clickResult ?? { newTabUrl: 'https://fixture.test/child', referrer: 'https://fixture.test/' };
+      if (action === 'reload' || action === 'back' || action === 'forward')
+        return { ok: true, url: navUrl ?? 'https://fixture.test/next' };
+      if (action === 'dialog') return dialogResult ?? { dialog: null };
       if (action === 'snapshot') return snapshots.length ? snapshots.shift() : { nodes: [] };
+      // URL-bearing replies mirror the extension: raw page URLs (path and query tokens) that
+      // the host must redact only on the public exit.
+      if (action === 'read')
+        return { title: 'Fixture', text: 'Body',
+          url: 'https://fixture.test/notes/tok-path?token=tok-read#access_token=tok-hash' };
+      if (action === 'get')
+        return args.kind === 'url'
+          ? { kind: 'url', value: 'https://fixture.test/page?token=tok-get' }
+          : { kind: args.kind, value: 'value' };
+      if (action === 'wait' && args.condition === 'url')
+        return { ok: true, condition: 'url', value: args.value, url: 'https://fixture.test/page?token=tok-wait' };
+      if (action === 'frame' || action === 'frame_main')
+        return { main: true, frame: { id: 'frame-1', url: 'https://fixture.test/child?access_token=tok-frame', origin: 'https://fixture.test' } };
       if (action === 'extract') {
         const rows = args.root === 'two'
           ? [
@@ -49,8 +65,8 @@ function fakeBridge() {
     }
   };
 }
-function fixture(env = {}) {
-  const archive = memoryArchive(), bridge = fakeBridge();
+function fixture(env = {}, bridgeOptions = {}) {
+  const archive = memoryArchive(), bridge = fakeBridge(bridgeOptions);
   let current = 1000;
   const workspace = createWorkspace({
     archive, bridge, policy: lifecyclePolicy({ TAB_FERRE_MAX_TABS_PER_ROUND: '2', ...env }),
@@ -183,6 +199,125 @@ test('snapshot deltas report added, removed and changed nodes', async () => {
   const stale = await workspace.perform({ owner }, opened.id, 'snapshot', { since: 'expired' });
   assert.equal(stale.sinceStale, true);
   assert.ok(Array.isArray(stale.nodes));
+});
+
+// AC-13 / D3: every public URL exit redacts credentials, while the stored snapshot keeps the
+// raw URL so `snapshot --since` still matches. A token in a path segment stays as it is: that
+// is the documented boundary (docs/reference.md "Not redacted"), not an omission.
+test('AC-13: public URL exits redact credentials without touching the stored snapshot', async () => {
+  const { workspace, bridge, archive, now } = fixture();
+  const opened = await workspace.open(owner, { url: 'https://fixture.test/one', name: '轮次', new_round: true }, now());
+
+  const read = await workspace.perform({ owner }, opened.id, 'read', {});
+  assert.equal(read.url, 'https://fixture.test/notes/tok-path?token=redacted#access_token=redacted');
+  assert.match(read.url, /\/notes\/tok-path/, 'a path-segment token is out of scope and stays');
+  assert.equal(read.text, 'Body');
+  assert.doesNotMatch(JSON.stringify(read), /tok-read|tok-hash/);
+
+  const got = await workspace.perform({ owner }, opened.id, 'get', { kind: 'url' });
+  assert.deepEqual(got, { kind: 'url', value: 'https://fixture.test/page?token=redacted' });
+
+  const framed = await workspace.perform({ owner }, opened.id, 'frame', {});
+  assert.equal(framed.frame.url, 'https://fixture.test/child?access_token=redacted');
+  assert.equal(framed.frame.origin, 'https://fixture.test');
+  const main = await workspace.perform({ owner }, opened.id, 'frame_main', {});
+  assert.equal(main.frame.url, 'https://fixture.test/child?access_token=redacted');
+
+  const waited = await workspace.perform({ owner }, opened.id, 'wait', {
+    condition: 'url', value: 'https://fixture.test/*'
+  });
+  assert.equal(waited.url, 'https://fixture.test/page?token=redacted');
+  assert.equal(waited.value, 'https://fixture.test/*', 'the caller-supplied pattern is not page data');
+
+  const rawUrl = 'https://fixture.test/page?token=A&token=B';
+  bridge.snapshot([{ ref: 'a', role: 'link', name: 'One', depth: 0 }], { url: rawUrl, document: 'document-1' });
+  const snap = await workspace.perform({ owner }, opened.id, 'snapshot', {});
+  assert.equal(snap.url, 'https://fixture.test/page?token=redacted&token=redacted');
+  assert.doesNotMatch(JSON.stringify(snap), /token=[AB]\b/);
+  assert.equal(archive.get(opened.id).ax.url, rawUrl, 'the stored snapshot keeps the raw URL');
+
+  const inspected = workspace.inspect({ owner }, opened.id, { sections: ['ax'] });
+  assert.equal(inspected.ax.url, 'https://fixture.test/page?token=redacted&token=redacted');
+  assert.equal(archive.get(opened.id).ax.url, rawUrl, 'inspect returns a redacted copy, not a mutation');
+
+  bridge.snapshot([{ ref: 'a', role: 'link', name: 'One', depth: 0 }], { url: rawUrl, document: 'document-1' });
+  const delta = await workspace.perform({ owner }, opened.id, 'snapshot', { since: snap.snapshotId });
+  assert.equal(delta.delta, true);
+  assert.equal(delta.sinceStale, undefined, 'the stored snapshot still matches --since');
+  assert.equal(delta.url, 'https://fixture.test/page?token=redacted&token=redacted');
+});
+
+// B-1: navigation actions are public URL exits too. reload/back/forward report the page URL,
+// and a new-tab click reports both the target and the parent referrer. All four are redacted
+// on the returned copy, while the child tab still opens with the raw target and referrer.
+test('B-1: navigation URL exits redact tokens after the new-tab open', async () => {
+  const shapes = [
+    { name: 'query token', raw: 'https://fixture.test/next?token=NAV_TOK',
+      safe: 'https://fixture.test/next?token=redacted' },
+    { name: 'fragment token', raw: 'https://fixture.test/next#access_token=NAV_HASH',
+      safe: 'https://fixture.test/next#access_token=redacted' },
+    { name: 'duplicate pairs', raw: 'https://fixture.test/next?token=A&token=B',
+      safe: 'https://fixture.test/next?token=redacted&token=redacted' },
+    { name: 'plain URL', raw: 'https://fixture.test/Plain/Path?q=a&q=b#Section-2',
+      safe: 'https://fixture.test/Plain/Path?q=a&q=b#Section-2' }
+  ];
+  for (const shape of shapes) {
+    const { workspace, now } = fixture({}, { navUrl: shape.raw });
+    const opened = await workspace.open(owner, { url: 'https://fixture.test/one', name: '轮次', new_round: true }, now());
+    for (const action of ['reload', 'back', 'forward']) {
+      const result = await workspace.perform({ owner }, opened.id, action, {});
+      assert.equal(result.url, shape.safe, `${action} must redact a ${shape.name}`);
+    }
+  }
+
+  for (const shape of shapes) {
+    const { workspace, bridge, archive, now } = fixture({}, {
+      clickResult: { newTabUrl: shape.raw, referrer: shape.raw }
+    });
+    const parent = await workspace.open(owner, { url: 'https://fixture.test/one', name: '轮次', new_round: true }, now());
+    const clicked = await workspace.perform({ owner }, parent.id, 'click', { ref: 'a', new_tab: true });
+    assert.equal(clicked.newTabUrl, shape.safe, `newTabUrl must redact a ${shape.name}`);
+    assert.equal(clicked.referrer, shape.safe, `referrer must redact a ${shape.name}`);
+    assert.ok(clicked.newTab?.id, 'the child tab is still opened');
+    const child = archive.get(clicked.newTab.id);
+    assert.notEqual(child.mode, 'closed', 'the child session is live');
+    const opening = bridge.calls.find(call => call.session === clicked.newTab.id && call.action === 'open');
+    assert.equal(opening.args.url, shape.raw, 'the child opens with the raw target');
+    assert.equal(opening.args.referrer, shape.raw, 'the child opens with the raw referrer');
+  }
+});
+
+// NB-4: a JavaScript dialog reports the page URL that opened it. `dialog.url` is a URL exit
+// and is redacted on the returned copy; `message`/`defaultPrompt` stay page text, and a status
+// call with nothing open keeps the exact `{dialog: null}` shape (never a redacted placeholder).
+test('NB-4: dialog.url is redacted for status, accept and dismiss, and a null dialog stays null', async () => {
+  const shapes = [
+    { name: 'query token', raw: 'https://fixture.test/next?token=DIALOG_TOK',
+      safe: 'https://fixture.test/next?token=redacted' },
+    { name: 'fragment token', raw: 'https://fixture.test/next#access_token=DIALOG_HASH',
+      safe: 'https://fixture.test/next#access_token=redacted' },
+    { name: 'duplicate pairs', raw: 'https://fixture.test/next?token=A&token=B',
+      safe: 'https://fixture.test/next?token=redacted&token=redacted' },
+    { name: 'plain URL', raw: 'https://fixture.test/Plain/Path?q=a&q=b#Section-2',
+      safe: 'https://fixture.test/Plain/Path?q=a&q=b#Section-2' }
+  ];
+  for (const shape of shapes) {
+    const dialog = { type: 'alert', message: 'Saved', defaultPrompt: '', url: shape.raw };
+    const { workspace, now } = fixture({}, { dialogResult: { dialog } });
+    const opened = await workspace.open(owner, { url: 'https://fixture.test/one', name: '轮次', new_round: true }, now());
+    for (const action of ['status', 'accept', 'dismiss']) {
+      const result = await workspace.perform({ owner }, opened.id, 'dialog', { action });
+      assert.equal(result.dialog.url, shape.safe, `dialog ${action} must redact a ${shape.name}`);
+      assert.equal(result.dialog.type, 'alert');
+      assert.equal(result.dialog.message, 'Saved', 'the page-derived message is not redacted');
+    }
+    assert.equal(dialog.url, shape.raw, 'the extension-side dialog object keeps the raw URL');
+  }
+
+  const { workspace, now } = fixture();
+  const opened = await workspace.open(owner, { url: 'https://fixture.test/one', name: '轮次', new_round: true }, now());
+  const status = await workspace.perform({ owner }, opened.id, 'dialog', { action: 'status' });
+  assert.deepEqual(status, { dialog: null }, 'no dialog is returned exactly as null');
 });
 
 test('extract keeps raw hrefs off the public result and only offers them to an internal caller', async () => {

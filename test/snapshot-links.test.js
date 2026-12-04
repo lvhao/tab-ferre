@@ -197,6 +197,8 @@ test('host redactUrl and extension sanitizeUrl reach the same URL for the same i
     'https://e.org/x#foo=bar&token=TOK',
     'https://user:pw@e.org/x?token=TOK',
     'https://e.org/notes/TOK',
+    'https://e.org/x?token=A&token=B',
+    'https://e.org/x#/route?token=A&token=B',
     'https://e.org/x#section-2',
     'https://e.org/x#q=keep'
   ];
@@ -220,6 +222,26 @@ test('host redactUrl and extension sanitizeUrl reach the same URL for the same i
   // known boundary.
   assert.equal(redactUrl('https://e.org/x#/route/access_token=TOK'), 'https://e.org/x#/route/access_token=TOK');
   assert.equal(sanitizeUrl('https://e.org/x#/route/access_token=TOK'), 'https://e.org/x#/route/access_token=TOK');
+});
+
+// AC-13: a repeated credential parameter keeps one pair per original pair. The extension used
+// to fold names through a Set (one `token=...`), while the host appended every pair, so the
+// two implementations returned different URLs for the same page.
+test('AC-13: duplicate credential parameters stay as separate redacted pairs in both sanitizers', () => {
+  for (const url of [
+    'https://e.org/x?token=A&token=B',
+    'https://e.org/x#/route?token=A&token=B'
+  ]) {
+    const host = redactUrl(url), extension = sanitizeUrl(url);
+    assert.equal(extension, host, `the two sanitizers disagree on ${url}`);
+    assert.equal((extension.match(/token=redacted/g) || []).length, 2,
+      `expected two redacted pairs for ${url}`);
+    assert.doesNotMatch(extension, /[?&]token=(?:A|B)(?:&|$)/);
+  }
+  // Pair order is preserved and non-sensitive duplicates are untouched.
+  const mixed = 'https://e.org/x?q=1&q=2&token=A&token=B';
+  assert.equal(sanitizeUrl(mixed), redactUrl(mixed));
+  assert.equal(sanitizeUrl(mixed), 'https://e.org/x?q=1&q=2&token=redacted&token=redacted');
 });
 
 test('snapshot href/src stay within the 64 KiB budget and report linksTruncated', async context => {

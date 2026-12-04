@@ -128,14 +128,19 @@ export function sensitiveQueryParam(name) {
   return false;
 }
 
+// Mirrors the host's redactParams: iterate the pairs instead of a Set of names, so a repeated
+// parameter keeps its position and count (`?token=A&token=B` becomes two `token=redacted`
+// pairs) and the rebuilt query is byte-identical to what src/redact.js produces.
 function redactParams(params) {
   let changed = false;
-  for (const name of new Set(params.keys())) {
-    if (!sensitiveQueryParam(name)) continue;
-    params.set(name, 'redacted');
-    changed = true;
+  const next = new URLSearchParams();
+  for (const [name, value] of params) {
+    if (sensitiveQueryParam(name)) {
+      next.append(name, 'redacted');
+      changed = true;
+    } else next.append(name, value);
   }
-  return changed;
+  return { changed, query: next.toString() };
 }
 // OAuth implicit flows and some signed links put credentials in the fragment. A hash with a
 // query (`#/route?code=...`) keeps its route and redacts the pairs after the first `?`; a hash
@@ -153,8 +158,8 @@ function redactHash(hash) {
     source = raw.slice(split + 1);
   } else if (!/^[^/?#]+=/.test(raw)) return hash;
   const params = new URLSearchParams(source);
-  if (!redactParams(params)) return hash;
-  const query = params.toString();
+  const { changed, query } = redactParams(params);
+  if (!changed) return hash;
   return `#${route}${route ? '?' : ''}${query}`;
 }
 
@@ -171,7 +176,8 @@ export function sanitizeUrl(value) {
   if (!['http:', 'https:'].includes(url.protocol)) return null;
   url.username = '';
   url.password = '';
-  redactParams(url.searchParams);
+  const { changed, query } = redactParams(url.searchParams);
+  if (changed) url.search = query;
   const hash = redactHash(url.hash);
   if (hash !== url.hash) url.hash = hash;
   return url.href.slice(0, 2048);

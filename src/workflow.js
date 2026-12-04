@@ -1470,8 +1470,11 @@ export function createWorkflow({
     // step payload; the status reply keeps only the digest surface, never full bodies. The
     // artifact legally keeps `details` (S5), so the disk branch applies the same digest view
     // the live run does before returning it (S4: the digest schema has no `details`).
+    // The live digest is capped at three errors, but the artifact stores every error it
+    // recorded (with the digest view applied). Re-slicing here dropped the fourth error on
+    // read-back, so a status call after a restart told a different story than the live run.
     const { steps, ...stored } = entry;
-    const errors = Array.isArray(stored.errors) ? stored.errors.map(digestEntry).slice(0, 3) : stored.errors;
+    const errors = Array.isArray(stored.errors) ? stored.errors.map(digestEntry) : stored.errors;
     const phases = Array.isArray(stored.phases) ? stored.phases.map(digestPhase) : stored.phases;
     return { ok: true, state: 'done', ...stored, errors, phases };
   }

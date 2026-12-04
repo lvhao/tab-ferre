@@ -39,6 +39,39 @@ const compactNode = ({ ref, role, name, depth, frame }) => ({ ref, role, name, d
 // Every error string that leaves the host or lands in state.json goes redact-first, then cut to
 // the protocol's 500-char ceiling (plan §3.5). Redacting after a cut could emit half a token.
 const errorText = value => redactText(value ?? '').slice(0, 500);
+// Public URL exits. The extension reports raw page URLs because its own logic needs them
+// (history targets, a new-tab target and referrer, `wait url` matching, the next snapshot's
+// document identity); the host redacts only the copy a client receives. `snapshot` must not
+// mutate the object stored as `session.ax`: the stored snapshot keeps the raw URL, so
+// `snapshot --since` still compares against the same page rather than turning into
+// `sinceStale`. A new-tab click is redacted here only after perform has opened the child tab
+// with the raw target and referrer.
+const redactUrlField = (value, field = 'url') =>
+  value && typeof value === 'object' && typeof value[field] === 'string'
+    ? { ...value, [field]: redactUrl(value[field]) }
+    : value;
+// A result with more than one public URL field, such as a new-tab click's target and referrer.
+const redactUrlFields = (value, fields) => {
+  const copy = { ...value };
+  for (const field of fields)
+    if (typeof value[field] === 'string') copy[field] = redactUrl(value[field]);
+  return copy;
+};
+const publicResult = (action, args, result) => {
+  if (!result || typeof result !== 'object') return result;
+  if (action === 'read' || action === 'snapshot' ||
+    action === 'reload' || action === 'back' || action === 'forward') return redactUrlField(result);
+  if (action === 'wait' && args?.condition === 'url') return redactUrlField(result);
+  if ((action === 'frame' || action === 'frame_main') && result.frame)
+    return { ...result, frame: redactUrlField(result.frame) };
+  if (action === 'get' && args?.kind === 'url') return redactUrlField(result, 'value');
+  if (action === 'click' && args?.new_tab) return redactUrlFields(result, ['newTabUrl', 'referrer']);
+  // A dialog's `url` is a URL exit; its page-derived `message`/`defaultPrompt` are not. No
+  // dialog (status with nothing open) stays exactly `{dialog: null}`.
+  if (action === 'dialog' && result.dialog && typeof result.dialog === 'object')
+    return { ...result, dialog: redactUrlField(result.dialog) };
+  return result;
+};
 // A batch halt keeps every protocol field `redactError` produces: `code`/`hasSecret` as the
 // producer set them, `details` in data-mode, and only the message redacted. Missing fields stay
 // missing (§3.2.10), so callers can tell "no details" from "empty details".
@@ -510,7 +543,7 @@ export function createWorkspace({
       return {
         ...summary(session),
         ...(include('logs') ? { logs: session.logs } : {}),
-        ...(include('ax') ? { ax: session.ax } : {}),
+        ...(include('ax') ? { ax: redactUrlField(session.ax) } : {}),
         keepLive: session.keepLive || false,
         settings: session.settings || {},
         ...(include('console') ? { console: session.console || [] } : {}),
@@ -664,7 +697,7 @@ export function createWorkspace({
         if (action === 'errors') session.errors = args.clear ? [] : (result.errors || []);
         archive.log(session, action);
         if (session.mode === 'closed') archive.prune();
-        return result;
+        return publicResult(action, args, result);
       } catch (error) {
         archive.log(session, action, 'failed');
         if (error.code === codes.CHALLENGE) {
