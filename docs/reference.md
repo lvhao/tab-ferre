@@ -350,7 +350,7 @@ TabFerre redacts credentials before host-generated data leaves the process or is
 | Archive state | `autoCloseError` and `roundEndError` in the saved state, plus the failure messages returned by round close. The action log stores only action/outcome, not messages. |
 | `run` / `for_each` | Host replies are already redacted; when a failure happens locally, the MCP layer redacts the error before returning it. |
 | Extension URLs | `extract` and `snapshot` `href`/`src` values, using the same query/fragment key rules. |
-| Page URL exits | `read.url`, `get` with `kind=url`, `snapshot.url`, `frame`/`frame-main` `frame.url`, `wait` with `condition=url`, and the `ax.url` returned by `inspect`. They use the same URL rules, and a repeated parameter keeps one `redacted` pair per original pair. The stored snapshot is not modified, so `snapshot --since` keeps matching. |
+| Page URL exits | `read.url`, `get` with `kind=url`, `snapshot.url`, `frame`/`frame-main` `frame.url`, `wait` with `condition=url`, `reload`/`back`/`forward` `url`, the `newTabUrl` and `referrer` of a `click` with `new-tab`, and the `ax.url` returned by `inspect`. They use the same URL rules, and a repeated parameter keeps one `redacted` pair per original pair. The stored snapshot is not modified, so `snapshot --since` keeps matching; a new-tab click redacts its copy only after the child tab has been opened with the raw target and referrer. |
 
 ### Not redacted
 

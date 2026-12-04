@@ -16,7 +16,7 @@ function memoryArchive() {
     prune() {}
   };
 }
-function fakeBridge() {
+function fakeBridge({ navUrl, clickResult } = {}) {
   const calls = [], snapshots = [];
   return {
     ws: {},
@@ -30,7 +30,9 @@ function fakeBridge() {
       if (action === 'handoff') return { mode: 'human' };
       if (action === 'keep_live') return { keepLive: Boolean(args.enabled) };
       if (action === 'click' && args.new_tab)
-        return { newTabUrl: 'https://fixture.test/child', referrer: 'https://fixture.test/' };
+        return clickResult ?? { newTabUrl: 'https://fixture.test/child', referrer: 'https://fixture.test/' };
+      if (action === 'reload' || action === 'back' || action === 'forward')
+        return { ok: true, url: navUrl ?? 'https://fixture.test/next' };
       if (action === 'snapshot') return snapshots.length ? snapshots.shift() : { nodes: [] };
       // URL-bearing replies mirror the extension: raw page URLs (path and query tokens) that
       // the host must redact only on the public exit.
@@ -62,8 +64,8 @@ function fakeBridge() {
     }
   };
 }
-function fixture(env = {}) {
-  const archive = memoryArchive(), bridge = fakeBridge();
+function fixture(env = {}, bridgeOptions = {}) {
+  const archive = memoryArchive(), bridge = fakeBridge(bridgeOptions);
   let current = 1000;
   const workspace = createWorkspace({
     archive, bridge, policy: lifecyclePolicy({ TAB_FERRE_MAX_TABS_PER_ROUND: '2', ...env }),
@@ -242,6 +244,46 @@ test('AC-13: public URL exits redact credentials without touching the stored sna
   assert.equal(delta.delta, true);
   assert.equal(delta.sinceStale, undefined, 'the stored snapshot still matches --since');
   assert.equal(delta.url, 'https://fixture.test/page?token=redacted&token=redacted');
+});
+
+// B-1: navigation actions are public URL exits too. reload/back/forward report the page URL,
+// and a new-tab click reports both the target and the parent referrer. All four are redacted
+// on the returned copy, while the child tab still opens with the raw target and referrer.
+test('B-1: navigation URL exits redact tokens after the new-tab open', async () => {
+  const shapes = [
+    { name: 'query token', raw: 'https://fixture.test/next?token=NAV_TOK',
+      safe: 'https://fixture.test/next?token=redacted' },
+    { name: 'fragment token', raw: 'https://fixture.test/next#access_token=NAV_HASH',
+      safe: 'https://fixture.test/next#access_token=redacted' },
+    { name: 'duplicate pairs', raw: 'https://fixture.test/next?token=A&token=B',
+      safe: 'https://fixture.test/next?token=redacted&token=redacted' },
+    { name: 'plain URL', raw: 'https://fixture.test/Plain/Path?q=a&q=b#Section-2',
+      safe: 'https://fixture.test/Plain/Path?q=a&q=b#Section-2' }
+  ];
+  for (const shape of shapes) {
+    const { workspace, now } = fixture({}, { navUrl: shape.raw });
+    const opened = await workspace.open(owner, { url: 'https://fixture.test/one', name: '轮次', new_round: true }, now());
+    for (const action of ['reload', 'back', 'forward']) {
+      const result = await workspace.perform({ owner }, opened.id, action, {});
+      assert.equal(result.url, shape.safe, `${action} must redact a ${shape.name}`);
+    }
+  }
+
+  for (const shape of shapes) {
+    const { workspace, bridge, archive, now } = fixture({}, {
+      clickResult: { newTabUrl: shape.raw, referrer: shape.raw }
+    });
+    const parent = await workspace.open(owner, { url: 'https://fixture.test/one', name: '轮次', new_round: true }, now());
+    const clicked = await workspace.perform({ owner }, parent.id, 'click', { ref: 'a', new_tab: true });
+    assert.equal(clicked.newTabUrl, shape.safe, `newTabUrl must redact a ${shape.name}`);
+    assert.equal(clicked.referrer, shape.safe, `referrer must redact a ${shape.name}`);
+    assert.ok(clicked.newTab?.id, 'the child tab is still opened');
+    const child = archive.get(clicked.newTab.id);
+    assert.notEqual(child.mode, 'closed', 'the child session is live');
+    const opening = bridge.calls.find(call => call.session === clicked.newTab.id && call.action === 'open');
+    assert.equal(opening.args.url, shape.raw, 'the child opens with the raw target');
+    assert.equal(opening.args.referrer, shape.raw, 'the child opens with the raw referrer');
+  }
 });
 
 test('extract keeps raw hrefs off the public result and only offers them to an internal caller', async () => {
