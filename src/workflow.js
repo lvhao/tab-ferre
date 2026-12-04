@@ -341,9 +341,11 @@ const keep = value => value;
 const keepFields = keys => Object.fromEntries(keys.map(key => [key, keep]));
 const bounded = value => redactText(value ?? '').slice(0, 500);
 // Redact first, then re-bound to the input length: `redacted` may be longer than the text it
-// replaced, and an already-bounded body must not grow past its budget.
+// replaced, and an already-bounded body must not grow past its budget. A non-string body (a
+// malformed old artifact) is data-mode: `redactDeep` keeps its shape but redacts its values
+// instead of passing an object through untouched.
 const body = text => {
-  if (typeof text !== 'string') return text;
+  if (typeof text !== 'string') return redactDeep(text);
   const redacted = redactText(text);
   return redacted.length > text.length ? redacted.slice(0, text.length) : redacted;
 };
@@ -351,9 +353,12 @@ const project = (value, table) => {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return redactDeep(value);
   const copy = {};
   for (const [key, item] of Object.entries(value)) {
+    // Raw hrefs never leave the workflow: `redactDeep` drops them, and this adapter must not
+    // resurrect them through the unknown-field fallback on an old artifact.
+    if (key === 'rawHrefs' || key === '_raws') continue;
     let next;
     if (Object.hasOwn(table, key)) next = table[key](item);
-    else if (sensitiveKey(key)) next = item == null ? item : REDACTED
+    else if (sensitiveKey(key)) next = item == null ? item : REDACTED;
     else next = redactDeep(item);
     Object.defineProperty(copy, key, { value: next, enumerable: true, writable: true, configurable: true });
   }
@@ -364,9 +369,11 @@ const project = (value, table) => {
 const redactRow = row => project(row, { index: keep, missing: keep, valid: keep });
 
 // A read item (`read_many.results[]`, a batch session, or its nested `read`): title/url/text
-// are page data, code/hasSecret/ok are protocol.
+// are page data, code/hasSecret/ok are protocol. A non-string `url`/`text` (a malformed old
+// artifact) is data-mode through `redactDeep`, never passed through untouched.
 const readTable = {
-  title: value => redactText(value ?? ''), url: value => redactUrl(value ?? ''),
+  title: value => redactText(value ?? ''),
+  url: value => typeof value === 'string' ? redactUrl(value) : redactDeep(value),
   text: body, snippet: value => redactText(value ?? ''), error: bounded,
   read: value => redactReadItem(value),
   ...keepFields(['code', 'hasSecret', 'ok', 'skipped', 'index', 'session', 'id', 'elapsedMs',
@@ -463,7 +470,6 @@ const artifactText = (text, maxChars) => {
 };
 const redactRead = (read, maxChars) => ({
   ...redactReadItem(read),
-  title: redactText(read.title || ''), url: redactUrl(read.url || ''),
   text: artifactText(read.text, maxChars)
 });
 
@@ -1330,9 +1336,13 @@ export function createWorkflow({
     }
     if (entry.state === 'done') return { ok: true, state: 'done', ...entry.digest };
     // A run read back from an artifact has the digest fields at its top level plus the full
-    // step payload; the status reply keeps only the digest surface, never full bodies.
+    // step payload; the status reply keeps only the digest surface, never full bodies. The
+    // artifact legally keeps `details` (S5), so the disk branch applies the same digest view
+    // the live run does before returning it (S4: the digest schema has no `details`).
     const { steps, ...stored } = entry;
-    return { ok: true, state: 'done', ...stored, errors: (stored.errors || []).slice(0, 3) };
+    const errors = Array.isArray(stored.errors) ? stored.errors.map(digestEntry).slice(0, 3) : stored.errors;
+    const phases = Array.isArray(stored.phases) ? stored.phases.map(digestPhase) : stored.phases;
+    return { ok: true, state: 'done', ...stored, errors, phases };
   }
 
   return { run, status, get running() { return pending; }, store: runs };

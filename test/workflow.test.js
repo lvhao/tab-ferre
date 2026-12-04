@@ -1588,6 +1588,21 @@ test('B1: digest errors keep code/hasSecret but never add details; the artifact 
   assert.equal(envelope.details.nested.access_token, 'redacted');
   assert.equal(envelope.details.note, 'ok');
   assert.deepEqual([envelope.code, envelope.hasSecret], ['ACTION_FAILED', true]);
+
+  // `workflow_status` after a restart reads the artifact from disk, so it must apply the same
+  // digest view: the artifact keeps `details`, the status reply is a digest and must not.
+  const reopened = createWorkflow({
+    workspace: f.workspace, safety: f.safety, stateDir: f.stateDir,
+    now: f.now, ownerForRun: () => owner
+  });
+  const status = reopened.status(digest.runId);
+  assert.equal(status.state, 'done');
+  scan(status, [token]);
+  const readBack = status.errors.find(item => item.type === 'open');
+  assert.deepEqual(Object.keys(readBack).sort(), ['code', 'error', 'hasSecret', 'step', 'type']);
+  assert.deepEqual([readBack.code, readBack.hasSecret], ['ACTION_FAILED', true]);
+  for (const phase of status.phases) for (const item of phase.errors || [])
+    assert.equal(Object.hasOwn(item, 'details'), false, 'status phases must not carry details');
 });
 
 // B2: `readMany`'s top-level error is a producer error too. A guard message carrying the page
@@ -1723,33 +1738,57 @@ test('B4: prototype-named fields are safe in a live workflow and in an old artif
 });
 
 // B5: the artifact read body is truncated first, then redacted, then re-bound to the truncated
-// length. A short body may not grow, and a body at the budget may not exceed it.
+// length. A short body may not grow, and a body at the budget may not exceed it. This stubs
+// `readMany` to return a raw page body, because the real T2 `readMany` redacts and truncates
+// before the workflow sees the text — the live path would never exercise `artifactText`.
 test('B5: artifact read.text never grows past its truncated length', async context => {
-  const token = seed('b5', 'T3r');
-  // The live path caps the body at maxChars; snippet's ellipsis must not push it past that.
-  const long = fixture(context, { bridgeOptions: {
-    rowHref: n => url(`/note/${n}`, `card-${n}`), readText: `${'C'.repeat(5000)} token=${token}` } });
-  const capped = await run(long, { steps: readSteps(1, { maxChars: 200 }) });
-  const cappedText = JSON.parse(readFileSync(capped.artifact, 'utf8'))
-    .steps.find(step => step.type === 'open_batch').result.sessions[0].read.text;
-  assert.equal(cappedText.length, 200);
-  assert.ok(!cappedText.includes(token));
+  const f = fixture(context, { bridgeOptions: { rowHref: n => url(`/note/${n}`, `card-${n}`) } });
+  const original = f.workspace.readMany;
+  try {
+    for (const [size, maxChars] of [[101, 200], [200, 200], [5000, 200]]) {
+      // The space gives `token` a key boundary; glued to the filler it is one long identifier.
+      const raw = `${'D'.repeat(size - 8)} token=a`;
+      f.workspace.readMany = async (actor, args) => ({
+        ok: true, count: args.sessions.length, concurrency: 1, elapsedMs: 1, errors: 0,
+        results: args.sessions.map((id, index) => ({
+          index, session: id, ok: true, elapsedMs: 1,
+          title: 'T', url: url('/detail/x'), text: raw, readyState: 'complete', truncated: false
+        }))
+      });
+      const digest = await run(f, { steps: readSteps(1, { maxChars }) });
+      const stored = JSON.parse(readFileSync(digest.artifact, 'utf8'))
+        .steps.find(step => step.type === 'open_batch').result.sessions[0].read.text;
+      // 101/200 keep their raw length; 5000 is capped at maxChars. Never larger than either.
+      assert.equal(stored.length, Math.min(size, maxChars), `${size}-char raw body became ${stored.length}`);
+      assert.ok(!stored.includes('token=a'), `${size}-char body kept the raw token`);
+    }
+  } finally { f.workspace.readMany = original; }
+});
 
-  // Directly through the store at the boundary and above it: the adapter truncates first, then
-  // redacts, then re-bounds to the truncated length, so the placeholder never grows the body.
-  // The space gives `token` a key boundary; glued to the filler it is one long identifier.
-  const stateDir = mkdtempSync(join(tmpdir(), 'tab-ferre-b5-'));
-  context.after(() => rmSync(stateDir, { recursive: true, force: true }));
-  const store = createRunStore({ stateDir });
-  for (const size of [101, 200, 5000]) {
-    const text = `${'D'.repeat(size - 9)} token=a`;
-    const written = JSON.parse(readFileSync(store.write(`${size}`.padStart(36, '0'), {
-      ok: true, steps: [{ index: 1, type: 'open_batch', result: { sessions: [{
-        index: 0, id: 'e'.repeat(36), ok: true, read: { text, url: '', title: '' }
-      }] } }]
-    }), 'utf8'));
-    const stored = written.steps[0].result.sessions[0].read.text;
-    assert.ok(stored.length <= text.length, `${size}-char body grew to ${stored.length}`);
-    assert.ok(!stored.includes('token=a'), `${size}-char body kept the raw token`);
-  }
+// Hardening: `rawHrefs`/`_raws` are raw-URL isolation keys and must never leave the workflow,
+// even when an old or hand-written artifact still carries them.
+test('hardening: rawHrefs and _raws are dropped from an old artifact', context => {
+  const token = seed('raw', 'T3q');
+  const { read } = readLegacy(context, 'c5'.repeat(18), {
+    ok: true, _raws: { x: token },
+    cards: [{ index: 0, valid: true, rawHrefs: { href: url('/x', token) }, _raws: { x: token } }]
+  });
+  assert.ok(read);
+  scan(read, [token]);
+  assert.equal(Object.hasOwn(read, '_raws'), false);
+  assert.equal(Object.hasOwn(read.cards[0], 'rawHrefs'), false);
+  assert.equal(Object.hasOwn(read.cards[0], '_raws'), false);
+});
+
+// Hardening: a malformed old artifact may carry non-string read fields. They must be redacted
+// as data (key-aware) instead of being passed through untouched.
+test('hardening: non-string read.text and read.url in an old artifact are redacted as data', context => {
+  const token = seed('type', 'T3q');
+  const { read } = readLegacy(context, 'd5'.repeat(18), {
+    ok: true, reads: [{ index: 0, ok: true, text: { token }, url: { token } }]
+  });
+  assert.ok(read);
+  scan(read, [token]);
+  assert.equal(read.reads[0].text.token, 'redacted');
+  assert.equal(read.reads[0].url.token, 'redacted');
 });
