@@ -58,7 +58,7 @@ README 讲定位与快速开始；安装、修复、升级与卸载见 [INSTALL.
 
 ## 批量原语
 
-批量结果会 redact 返回的 URL：query 与 fragment 中的凭据参数（`token`、`auth`、`code`、`state`、`csrf`、`session` 等）变成 `redacted`，URL userinfo 被去除。调用方需要重新打开页面时保留自己的原始输入。
+批量结果会 redact 返回的 URL 与 error 文本：query 与 fragment 中的凭据参数（`token`、`auth`、`code`、`state`、`csrf`、`session` 等）变成 `redacted`，URL userinfo 被去除，所有 `error`/`details` 值走同一 redactor，`code` 和 `hasSecret` 保持原语义。嵌在路径段里的凭据（例如 `/notes/<token>`）无法与普通路径文本区分，不会 redact。调用方需要重新打开页面时保留自己的原始输入。
 
 ### extract
 
@@ -89,9 +89,9 @@ tab-ferre extract SESSION 'section.card' --fields '{
 
 `read-many SESSION...`（MCP `tab_ferre_read_many`）并行读取最多 10 个会话，按输入顺序返回结果，每项截到 `maxChars`（默认 2000，最大 100000）。整批共享 100000 字符预算，按输入顺序填充；超出的正文被截断并置 `truncated`。传 `includeText: false`（CLI `--no-text`）只取标题和 URL。结果里的 URL 一律 redact。加载中的标签用 250ms 间隔最多重试 12 次（约 3 秒），不会 reload。人工控制的标签跳过。单条读取失败不影响其他项，除非 `failFast: true`；`CHALLENGE` 会停止调度新的读取，host 会清理被挑战轮次的其他 Agent 标签。只有整批停止时 `ok` 才为 `false`；读取属于观察，不消耗导航 pacing。
 
-返回 `{ok, count, concurrency, elapsedMs, errors, skipped, results, truncated?, challenge?, closedByChallenge?, stopped?, error?, code?}`；每项为 `{index, session, ok, elapsedMs, title?, url?, text?, readyState?, truncated?, error?, code?, skipped?}`。
+返回 `{ok, count, concurrency, elapsedMs, errors, skipped, results, truncated?, challenge?, closedByChallenge?, stopped?, error?, code?, details?, hasSecret?}`；每项为 `{index, session, ok, elapsedMs, title?, url?, text?, readyState?, truncated?, error?, code?, details?, hasSecret?, skipped?}`。
 
-`close-many SESSION...`（MCP `tab_ferre_close_many`）并行关闭最多 10 个会话。`keepHuman` 默认 true：人工控制的标签跳过、不关闭；已关闭的会话按 `closed` 跳过。关闭永远不受治理器拦截，因为清理必须能执行。返回 `{ok, count, closed, skipped, failed, concurrency, elapsedMs, results}`，没有硬失败时 `ok` 为 true。
+`close-many SESSION...`（MCP `tab_ferre_close_many`）并行关闭最多 10 个会话。`keepHuman` 默认 true：人工控制的标签跳过、不关闭；已关闭的会话按 `closed` 跳过。关闭永远不受治理器拦截，因为清理必须能执行。返回 `{ok, count, closed, skipped, failed, concurrency, elapsedMs, results}`，没有硬失败时 `ok` 为 true；失败项带同样的 redact 后 `{error, code, details?, hasSecret?}` 字段。
 
 ### open_many
 
@@ -101,7 +101,7 @@ tab-ferre extract SESSION 'section.card' --fields '{
 - `concurrency`（1-10）是并发通道数；`ramp` 指定前几波的批量；`batchPauseMs`（默认 1200）是波间等待。
 - 打开前会检查全部配额。轮次配额和浏览器全局配额是 all-or-nothing：整个 `urls` 放不进目标轮次或浏览器时，调用在打开任何标签前直接 `QUOTA_EXCEEDED`。`urls` 数量超过档位总标签预算时也整批拒绝。只有剩余档位预算和并发调用共享的 host 级批量预算会让请求缩水；放不下的 URL 以 `skipped: "quota"` 返回，同时 `ok: false`、`partial: true`，已经打开的标签保留给调用方。
 - 每次真实打开前都从安全治理器领取一个导航额度，需要时等待补充。发生停止（挑战、stop-all、冷却、打开失败）时，`cleanup: "close_opened"`（默认）关闭本次调用已打开的标签；`cleanup: "keep_opened"` 留给调用方。配额缩水不是 halt：它不会关闭已打开的标签，`cleanup` 也报告没有关闭。
-- 返回 `{ok, count, opened, createdTabs, failed, skipped, concurrency, elapsedMs, roundId, round, cleanup, sessions, stopped?, partial?, error?, code?, challenge?, closedByChallenge?}`；`cleanup` 为 `{policy, closed, failed, timedOut?, failures?}`，每个会话为 `{index, id?, url, ok, skipped?, error?, code?, elapsedMs}`，URL 已 redact。
+- 返回 `{ok, count, opened, createdTabs, failed, skipped, concurrency, elapsedMs, roundId, round, cleanup, sessions, stopped?, partial?, error?, code?, details?, hasSecret?, challenge?, closedByChallenge?}`；`cleanup` 为 `{policy, closed, failed, timedOut?, failures?}`，其中失败项为 redact 后的 `{session, error, code}`；每个会话为 `{index, id?, url, ok, skipped?, error?, code?, details?, hasSecret?, elapsedMs}`，URL 已 redact。
 
 `open_many` 没有单次调用的档位参数；它使用当前 owner 已选的档位，未选择时是 `safe`。需要更宽的批量时放进 `workflow`：`safe` 下同一时间最多 4 个活跃标签（含 feed），导航速率 6/分钟。
 
@@ -135,7 +135,7 @@ tab-ferre extract SESSION 'section.card' --fields '{
 
 | 定义字段 | 类型 | 含义 |
 | --- | --- | --- |
-| `name` | string | 1-24 字符；作为 workflow 轮次标题 |
+| `name` | string | 1-24 字符；workflow 轮次的默认标题（第一个 `open` 步骤可覆盖） |
 | `budgetMs` | integer | 1000-120000，默认 90000；每步、每个 `open` 步骤和每个 `open_batch` 批次前检查 |
 | `safety` | object | `{profile: "safe" \| "balanced" \| "fast", allowFast?: boolean}`；`fast` 必须带 `allowFast: true` |
 | `steps` | array | 1-32 个步骤对象 |
@@ -146,7 +146,7 @@ tab-ferre extract SESSION 'section.card' --fields '{
 
 | `type` | 必填 | 可选 | 行为 |
 | --- | --- | --- | --- |
-| `open` | `url` | `name`（1-24 字符；覆盖本轮的定义名） | 打开一个标签，计 1 次导航；所有 workflow URL 必须同源 |
+| `open` | `url` | `name`（1-24 字符；仅当该 open 创建轮次时生效，即第一个 open） | 打开一个标签，计 1 次导航；所有 workflow URL 必须同源 |
 | `scroll` | `session`（`$ref`） | `dy`、`dx`、`waitMs` | 拟人滚动，单轴距离 ≤4000，可选等待最多 10 秒 |
 | `extract` | `session`、`root`、`fields` | `limit`、`frames`、`required`、`append`、`dedupeBy` | 语义同 `extract` 动作。未达到 `limit` 时会自行滚动（1200px + 400ms），最多 4 轮，直到达标或某一轮为空；`append` 合并前一个 `as` 结果，`dedupeBy` 去重，整条链最多 100 行 |
 | `open_batch` | `from`（`$rows`）或 `urls` | `field`（默认 `href`）、`batchSize`（默认 10）、`concurrency`、`ramp`、`referrer`、`keepLive`、`batchPauseMs`、`noRound`、`read` | 按每批最多 `batchSize` 打开详情，实际会缩减到轮次/档位的空闲槽位。每批 all-or-nothing：某个 open 失败会停止该批剩余打开，并由 `close_opened` 关闭本批已开标签；后续批继续。`read` 会对打开的会话执行 `read_many`，随后关闭 |
@@ -155,7 +155,7 @@ tab-ferre extract SESSION 'section.card' --fields '{
 | `pause` | `ms` | | 等待 1-10000ms |
 | `assert` | `from`（`$ref`）、`atLeast` | | 引用结果少于 `atLeast` 项（1-50）时让运行失败 |
 
-`open_batch` 和 `read_batch` 的 `read` 取 `{maxChars, includeText, concurrency}`，会传给 `read_many`。显式 `timeoutMs` 是该步骤的硬截止：超时后 host 不再等待在途浏览器调用（页面动作可能已经执行），运行以 `STEP_TIMEOUT` 停止并执行清理。省略 `timeoutMs` 时只有 `budgetMs` 约束该步骤，因为批量步骤可能合法地花时间在 pacing 等待上。变量只能是引用前序 `as` 结果的字面量 `$name`。`session`、`from`、`sessions` 必须是 `$name`；`field` 是 `href` 这类字面字段名。没有表达式、算术、条件、循环或 JavaScript：任何条件判断都由 Agent 在多次调用之间决定。
+`open_batch` 和 `read_batch` 的 `read` 取 `{maxChars, includeText, concurrency}`，会传给 `read_many`。显式 `timeoutMs` 是该步骤的硬截止：超时后 host 不再等待在途浏览器调用（页面动作可能已经执行），运行以 `STEP_TIMEOUT` 停止并开始清理；仍在途的关闭会在后台完成。省略 `timeoutMs` 时只有 `budgetMs` 约束该步骤，因为批量步骤可能合法地花时间在 pacing 等待上。变量只能是引用前序 `as` 结果的字面量 `$name`。`session`、`from`、`sessions` 必须是 `$name`；`field` 是 `href` 这类字面字段名。没有表达式、算术、条件、循环或 JavaScript：任何条件判断都由 Agent 在多次调用之间决定。
 
 | 边界 | 值 |
 | --- | --- |
@@ -487,7 +487,7 @@ steps:
 
 领域词汇见 [CONTEXT.md](../CONTEXT.md)。`src/workspace.js` 统一拥有轮次、会话、配额、租约、控制权转移和回收；`src/host.js` 同时承载 Chrome native messaging 适配器和 CLI/MCP 使用的本机 socket，`src/native-bridge.js` 把扩展消息接到 Workspace，`src/framing.js` 负责两种通道共用的帧格式，`src/client.js` 是 socket 客户端。
 
-能力层与这些模块并列：`src/many.js` 负责批量上限、URL redact、ramp 和 `mapLimit`；`src/safety.js` 负责档位、pacing token bucket、host 全局 120/分钟窗口、stop-all 和持久化 24 小时冷却；`src/workflow.js` 负责声明式 DSL、运行 digest 和 `runs/` artifact 存储；`src/workspace.js` 在原有单会话路径之上提供 `readMany`/`closeMany`/`openMany`。`scripts/bench.js` 是本地 R1/G fixture 基准（`npm run bench`）：它让生产 workflow、safety、workspace 模块跑在内存 bridge 上，不触网、不启动 Chrome；计时反映调度、pacing、批处理和 digest 成本（页面延迟为模拟值），不代表真实站点耗时。
+能力层与这些模块并列：`src/many.js` 负责批量上限、ramp 和 `mapLimit`；`src/redact.js` 负责所有出口共用的凭据规则；`src/safety.js` 负责档位、pacing token bucket、host 全局 120/分钟窗口、stop-all 和持久化 24 小时冷却；`src/workflow.js` 负责声明式 DSL、运行 digest 和 `runs/` artifact 存储；`src/workspace.js` 在原有单会话路径之上提供 `readMany`/`closeMany`/`openMany`。`scripts/bench.js` 是本地 R1/G fixture 基准（`npm run bench`）：它让生产 workflow、safety、workspace 模块跑在内存 bridge 上，不触网、不启动 Chrome；计时反映调度、pacing、批处理和 digest 成本（页面延迟为模拟值），不代表真实站点耗时。
 
 安装与更新由 `src/setup.js`、`src/update.js` 编排，`src/runtime.js` 负责暂存、切换和恢复运行时，`src/install-state.js` 负责安装锁。JSON 读取和私有文件的原子写入统一在 `src/files.js`；稳定启动器 `src/native-launcher.cjs` 保持独立，以便在运行时无法加载时恢复旧版。Node 端协议号由 `src/config.js` 从 `package.json` 的 `tabFerre.protocol` 读取；扩展协议通过测试检查一致性。
 

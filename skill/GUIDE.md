@@ -154,6 +154,7 @@ Avoid screenshots on login, captcha, payment and personal pages: the image is pa
 | `RATE_LIMITED` | This profile's pacing is exhausted. Wait for the retry hint or use a smaller batch; do not parallelize to bypass it. |
 | `STOPPED` | Stop-all is active for this workflow after a challenge. Close or hand off its tabs, end the round, and do not continue; stop-all ends with the round. |
 | `BUDGET_EXCEEDED` | The workflow ran out of `budgetMs`. The digest is partial and cleanup ran; narrow the scope or raise the budget (maximum 120000). |
+| `STEP_TIMEOUT` | A workflow step exceeded its explicit `timeoutMs`. The run is partial and cleanup starts; a slow in-flight close may finish in the background. Raise that step's deadline or split the step. |
 | `QUOTA_EXCEEDED` | The round, profile or host tab quota is full. Close tabs or lower the batch; retrying unchanged fails the same way. |
 | `INVALID_REQUEST` | Bad DSL, a missing `allowFast`, mixed origins, or a high-risk `open-many` without a referrer. Fix the request. |
 | `TAB_BUSY` | Another command is running; wait and retry. |

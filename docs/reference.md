@@ -58,7 +58,7 @@ Use the smallest primitive that finishes the job. `workflow` is not a scripting 
 
 ## Batch primitives
 
-Batch results redact returned URLs: credential query and fragment parameters (`token`, `auth`, `code`, `state`, `csrf`, `session`, …) become `redacted`, and URL userinfo is stripped. The caller keeps the original input when it needs to reopen a page.
+Batch results redact returned URLs and error text: credential query and fragment parameters (`token`, `auth`, `code`, `state`, `csrf`, `session`, …) become `redacted`, URL userinfo is stripped, and every `error`/`details` value passes the same redactor while `code` and `hasSecret` keep their meaning. Credentials embedded in a path segment (for example `/notes/<token>`) cannot be told apart from ordinary path text and are not redacted. The caller keeps the original input when it needs to reopen a page.
 
 ### extract
 
@@ -89,9 +89,9 @@ tab-ferre extract SESSION 'section.card' --fields '{
 
 `read-many SESSION...` (MCP `tab_ferre_read_many`) reads up to 10 sessions in parallel and returns results in input order, each capped at `maxChars` (default 2000, max 100000). The whole batch shares a 100000-character budget filled in input order; later bodies are cut and `truncated` is set. Pass `includeText: false` (CLI `--no-text`) for titles and URLs only. URLs in results are always redacted. A loading tab is observed with a bounded 250 ms retry up to 12 times (about 3 seconds) and is never reloaded. Human-controlled tabs are skipped. One failed read does not stop the others unless `failFast` is true; a `CHALLENGE` stops scheduling new reads and the host sweeps the challenged round's other agent tabs. The batch reports `ok: false` only for a whole-batch stop, and never charges navigation pacing (reads are observation).
 
-Result: `{ok, count, concurrency, elapsedMs, errors, skipped, results, truncated?, challenge?, closedByChallenge?, stopped?, error?, code?}`; each result is `{index, session, ok, elapsedMs, title?, url?, text?, readyState?, truncated?, error?, code?, skipped?}`.
+Result: `{ok, count, concurrency, elapsedMs, errors, skipped, results, truncated?, challenge?, closedByChallenge?, stopped?, error?, code?, details?, hasSecret?}`; each result is `{index, session, ok, elapsedMs, title?, url?, text?, readyState?, truncated?, error?, code?, details?, hasSecret?, skipped?}`.
 
-`close-many SESSION...` (MCP `tab_ferre_close_many`) closes up to 10 sessions in parallel. `keepHuman` is true by default: a human-controlled tab is skipped, not closed; an already-closed session is skipped as `closed`. Closing is never blocked by the governor, because cleanup must run. Result: `{ok, count, closed, skipped, failed, concurrency, elapsedMs, results}`, with `ok` true when no hard failure occurred.
+`close-many SESSION...` (MCP `tab_ferre_close_many`) closes up to 10 sessions in parallel. `keepHuman` is true by default: a human-controlled tab is skipped, not closed; an already-closed session is skipped as `closed`. Closing is never blocked by the governor, because cleanup must run. Result: `{ok, count, closed, skipped, failed, concurrency, elapsedMs, results}`, with `ok` true when no hard failure occurred; a failed item carries the same redacted `{error, code, details?, hasSecret?}` fields.
 
 ### open_many
 
@@ -101,7 +101,7 @@ Result: `{ok, count, concurrency, elapsedMs, errors, skipped, results, truncated
 - `concurrency` (1-10) is the lane count; `ramp` gives the sizes of the first waves; `batchPauseMs` (default 1200) waits between waves.
 - Quotas are checked before any tab opens. The round quota and the browser-wide quota are all-or-nothing: if the whole `urls` list does not fit the target round or the browser, the call fails with `QUOTA_EXCEEDED` before any tab opens. A list larger than the profile's total-tab budget is also rejected outright. Only the remaining profile budget and the host-wide batch budget shared by concurrent calls can shrink a request; URLs that do not fit there are returned as `skipped: "quota"` with `ok: false` and `partial: true`, and the tabs that did open stay open for the caller.
 - Every actual open consumes one navigation from the safety governor before it runs, waiting for a token when necessary. On a halt (challenge, stop-all, cooldown, open failure), `cleanup: "close_opened"` (the default) closes the tabs this call opened; `cleanup: "keep_opened"` leaves them for the caller. A quota partial is not a halt: it does not close the tabs already opened, and `cleanup` reports no closes.
-- Result: `{ok, count, opened, createdTabs, failed, skipped, concurrency, elapsedMs, roundId, round, cleanup, sessions, stopped?, partial?, error?, code?, challenge?, closedByChallenge?}`; `cleanup` is `{policy, closed, failed, timedOut?, failures?}`, each session is `{index, id?, url, ok, skipped?, error?, code?, elapsedMs}`, and URLs are redacted.
+- Result: `{ok, count, opened, createdTabs, failed, skipped, concurrency, elapsedMs, roundId, round, cleanup, sessions, stopped?, partial?, error?, code?, details?, hasSecret?, challenge?, closedByChallenge?}`; `cleanup` is `{policy, closed, failed, timedOut?, failures?}` with redacted `{session, error, code}` failures, each session is `{index, id?, url, ok, skipped?, error?, code?, details?, hasSecret?, elapsedMs}`, and URLs are redacted.
 
 `open_many` has no per-call profile argument; it runs at the owner's selected profile, which is `safe` unless a workflow selected another one. Use a workflow to run a wider batch: under `safe`, at most four tabs are active at once (feed included) and navigation is paced at 6/minute.
 
@@ -135,7 +135,7 @@ Hard rules, not overridable by environment variables or callers:
 
 | Definition field | Type | Meaning |
 | --- | --- | --- |
-| `name` | string | 1-24 characters; titles the workflow round |
+| `name` | string | 1-24 characters; default title of the workflow round (the first `open` step may override it) |
 | `budgetMs` | integer | 1000-120000, default 90000; checked before every step, every `open` step and every `open_batch` chunk |
 | `safety` | object | `{profile: "safe" \| "balanced" \| "fast", allowFast?: boolean}`; `fast` requires `allowFast: true` |
 | `steps` | array | 1-32 step objects |
@@ -146,7 +146,7 @@ Each step has a `type`, may set `as` (variable name, `[A-Za-z][A-Za-z0-9_-]{0,39
 
 | `type` | Required | Optional | Behavior |
 | --- | --- | --- | --- |
-| `open` | `url` | `name` (1-24 characters; overrides the definition name for this round) | Opens one tab and counts one navigation; every workflow URL must share one origin |
+| `open` | `url` | `name` (1-24 characters; names the round only when this open creates it, i.e. the first open) | Opens one tab and counts one navigation; every workflow URL must share one origin |
 | `scroll` | `session` (`$ref`) | `dy`, `dx`, `waitMs` | Humanized scroll, distance ≤4000 per axis, optional wait up to 10 seconds |
 | `extract` | `session`, `root`, `fields` | `limit`, `frames`, `required`, `append`, `dedupeBy` | Same semantics as the `extract` action. It keeps scrolling (1200 px + 400 ms) for up to 4 passes until `limit` is reached or a pass returns no rows; `append` merges a previous `as` result, `dedupeBy` drops duplicate values, and the chain holds at most 100 rows |
 | `open_batch` | `from` (`$rows`) or `urls` | `field` (default `href`), `batchSize` (default 10), `concurrency`, `ramp`, `referrer`, `keepLive`, `batchPauseMs`, `noRound`, `read` | Opens detail tabs in chunks of at most `batchSize`, shrunk to the free round/profile slots. Each chunk is all-or-nothing: a failed open stops the rest of that chunk and `close_opened` closes what it opened; later chunks continue. `read` runs `read_many` on the opened sessions and then closes them |
@@ -155,7 +155,7 @@ Each step has a `type`, may set `as` (variable name, `[A-Za-z][A-Za-z0-9_-]{0,39
 | `pause` | `ms` | | Waits 1-10000 ms |
 | `assert` | `from` (`$ref`), `atLeast` | | Fails the run when the referenced result has fewer than `atLeast` items (1-50) |
 
-`read` on `open_batch` and `read_batch` takes `{maxChars, includeText, concurrency}` and is passed to `read_many`. An explicit `timeoutMs` is a hard per-step deadline: on expiry the host stops waiting for the in-flight browser call (the page action may already have run), the run stops with `STEP_TIMEOUT`, and cleanup runs. When `timeoutMs` is omitted, only `budgetMs` bounds the step, because batch steps can legitimately spend their time in pacing waits. Variables are literal `$name` references to earlier `as` results. `session`, `from` and `sessions` must be `$name`; `field` is a literal field name such as `href`. There are no expressions, arithmetic, conditions, loops or JavaScript: anything conditional is the agent's decision between separate calls.
+`read` on `open_batch` and `read_batch` takes `{maxChars, includeText, concurrency}` and is passed to `read_many`. An explicit `timeoutMs` is a hard per-step deadline: on expiry the host stops waiting for the in-flight browser call (the page action may already have run), the run stops with `STEP_TIMEOUT`, and cleanup starts; a close that is still in flight finishes in the background. When `timeoutMs` is omitted, only `budgetMs` bounds the step, because batch steps can legitimately spend their time in pacing waits. Variables are literal `$name` references to earlier `as` results. `session`, `from` and `sessions` must be `$name`; `field` is a literal field name such as `href`. There are no expressions, arithmetic, conditions, loops or JavaScript: anything conditional is the agent's decision between separate calls.
 
 | Bound | Value |
 | --- | --- |
@@ -487,7 +487,7 @@ Run `tab-ferre skill run search-manual@1.0.0 SESSION`. Available steps include r
 
 Domain vocabulary is in [CONTEXT.md](../CONTEXT.md). `src/workspace.js` owns rounds, sessions, quotas, leases, control transfer and reclamation; `src/host.js` carries both the Chrome native messaging adapter and the local socket used by CLI/MCP; `src/native-bridge.js` connects extension messages to the Workspace; `src/framing.js` defines the shared frame format; `src/client.js` is the socket client.
 
-The capability layer lives beside those modules: `src/many.js` holds the batch caps, URL redaction, ramp and `mapLimit`; `src/safety.js` owns profiles, the pacing token bucket, the host-wide 120/minute window, stop-all and the persisted 24-hour cooldown; `src/workflow.js` owns the declarative DSL, the run digest and the `runs/` artifact store; `src/workspace.js` exposes `readMany`/`closeMany`/`openMany` on top of the ordinary single-session path. `scripts/bench.js` runs the local R1/G fixture benchmark (`npm run bench`); it drives the production workflow, safety and workspace modules against an in-memory bridge, so it uses no network and no Chrome. Its timings measure scheduling, pacing, batching and digest cost with simulated page latency, not real-site latency.
+The capability layer lives beside those modules: `src/many.js` holds the batch caps, ramp and `mapLimit`; `src/redact.js` holds the credential rules every surface shares; `src/safety.js` owns profiles, the pacing token bucket, the host-wide 120/minute window, stop-all and the persisted 24-hour cooldown; `src/workflow.js` owns the declarative DSL, the run digest and the `runs/` artifact store; `src/workspace.js` exposes `readMany`/`closeMany`/`openMany` on top of the ordinary single-session path. `scripts/bench.js` runs the local R1/G fixture benchmark (`npm run bench`); it drives the production workflow, safety and workspace modules against an in-memory bridge, so it uses no network and no Chrome. Its timings measure scheduling, pacing, batching and digest cost with simulated page latency, not real-site latency.
 
 Installation and updates are orchestrated by `src/setup.js` and `src/update.js`; `src/runtime.js` stages, switches and restores runtimes; `src/install-state.js` owns the installation lock. JSON reading and atomic private-file writes live in `src/files.js`; the stable launcher `src/native-launcher.cjs` stays independent so it can restore the previous version when the runtime cannot load. The Node protocol number is read by `src/config.js` from `tabFerre.protocol` in `package.json`; tests check that the extension protocol matches.
 
