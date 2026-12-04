@@ -7,6 +7,7 @@ import {
   manyMaxConcurrency, manyMaxTabs, manyMaxTotalChars, mapLimit, openManyProperties, rampWaves,
   readManyProperties, redactUrl, sameOriginReferrer
 } from './many.js';
+import { redactError, redactText } from './redact.js';
 import { createSafety } from './safety.js';
 
 const summary = ({ id, origin, name, mode, created, roundId, roundName, roundEnded, closedReason, axAt }) =>
@@ -35,6 +36,13 @@ const withDeadline = async (promise, milliseconds) => {
   return outcome;
 };
 const compactNode = ({ ref, role, name, depth, frame }) => ({ ref, role, name, depth, frame });
+// A batch halt keeps its protocol fields (`reason`, `code`) exactly as the producer set them
+// and exposes only the redacted message. `redactError` supplies the same `code || fallback`
+// rule the hand-built object used, so callers branching on the code are unaffected.
+const batchHalt = (reason, error, fallbackCode = codes.ACTION_FAILED) => {
+  const redacted = redactError(error, fallbackCode);
+  return { reason, error: redacted.error, code: redacted.code };
+};
 // Raw detail URLs for internal callers such as a workflow's openReadClose. The values live in
 // a module-private WeakMap, so no property walk, symbol registry, JSON or structured clone can
 // reach them; only rawHrefsOf() can. The host strips the extension's rawHrefs before any
@@ -141,8 +149,11 @@ export function createWorkspace({
       archive.prune();
       return true;
     } catch (error) {
-      if (session.autoCloseError !== error.message) archive.log(session, 'auto-close', 'failed');
-      session.autoCloseError = error.message;
+      // Redact before the message reaches state.json or the failures list; the comparison uses
+      // the redacted form so a repeated identical failure still logs only once.
+      const message = redactText(error.message);
+      if (session.autoCloseError !== message) archive.log(session, 'auto-close', 'failed');
+      session.autoCloseError = message;
       return false;
     } finally {
       busy.delete(session.id);
@@ -202,10 +213,11 @@ export function createWorkspace({
             archive.log(session, 'round-end', reason);
             result.kept++;
           } catch (error) {
-            if (session.roundEndError !== error.message) archive.log(session, 'round-end', 'failed');
-            session.roundEndError = error.message;
+            const message = redactText(error.message);
+            if (session.roundEndError !== message) archive.log(session, 'round-end', 'failed');
+            session.roundEndError = message;
             result.failed++;
-            failures.push({ session: session.id, error: error.message });
+            failures.push({ session: session.id, error: message });
           }
           continue;
         }
@@ -228,7 +240,10 @@ export function createWorkspace({
           result.closed++;
         } else {
           result.failed++;
-          failures.push({ session: session.id, error: session.autoCloseError || 'close failed' });
+          failures.push({
+            session: session.id,
+            error: redactText(session.autoCloseError || 'close failed')
+          });
         }
       }
       if (failures.length) result.failures = failures;
@@ -740,7 +755,7 @@ export function createWorkspace({
       if (guard) {
         try { await guard({ action: 'read', count: 0 }); }
         catch (error) {
-          halt = halt || { reason: 'guard', error: error.message, code: error.code || codes.ACTION_FAILED };
+          halt = halt || batchHalt('guard', error);
         }
       }
       if (halt) return { ...item, skipped: 'stopped' };
@@ -754,17 +769,21 @@ export function createWorkspace({
         try {
           await safety.guardNavigation(actor.owner, { origin: session.origin, count: 0 });
         } catch (error) {
-          halt = halt || { reason: 'guard', error: error.message, code: error.code || codes.ACTION_FAILED };
+          halt = halt || batchHalt('guard', error);
           return { ...item, skipped: 'stopped', elapsedMs: now() - itemStarted };
         }
         const read = await readWithLoadingRetry(actor, id, options);
         const text = typeof read?.text === 'string' ? read.text : '';
+        // A batch read is a snippet surface: redact first, then cut to maxChars, so a cut can
+        // never expose half a credential. `title` is deliberately left as the page reported it
+        // (AC-17): only the bulk text copy is redacted, the direct read is not.
+        const safeText = includeText ? redactText(text) : '';
         return {
           ...item, ok: true,
           title: read?.title ?? '', url: redactUrl(read?.url ?? ''),
-          ...(includeText ? { text: text.length > maxChars ? text.slice(0, maxChars) : text } : {}),
+          ...(includeText ? { text: safeText.length > maxChars ? safeText.slice(0, maxChars) : safeText } : {}),
           ...(read?.readyState ? { readyState: read.readyState } : {}),
-          truncated: Boolean(read?.truncated) || (includeText && text.length > maxChars),
+          truncated: Boolean(read?.truncated) || (includeText && safeText.length > maxChars),
           elapsedMs: now() - itemStarted
         };
       } catch (error) {
@@ -774,13 +793,13 @@ export function createWorkspace({
           // Its closed tabs belong to this call's accounting; closing them again is skipped.
           closedByChallenge += Number.isInteger(error.closedTabs) ? error.closedTabs : 0;
           notifyChallenge(error, options.onChallenge);
-          halt = halt || { reason: 'challenge', error: error.message, code: error.code };
+          halt = halt || batchHalt('challenge', error);
         } else if (error.code === codes.HUMAN_CONTROL) {
           return { ...item, skipped: 'human', elapsedMs: now() - itemStarted };
         } else if (args.failFast) {
-          halt = halt || { reason: 'fail_fast', error: error.message, code: error.code || codes.ACTION_FAILED };
+          halt = halt || batchHalt('fail_fast', error);
         }
-        return { ...item, error: error.message, code: error.code || codes.ACTION_FAILED, elapsedMs: now() - itemStarted };
+        return { ...item, ...redactError(error), elapsedMs: now() - itemStarted };
       }
     });
     // Cap the payload in input order: ten full reads would otherwise flood the model context.
@@ -822,7 +841,7 @@ export function createWorkspace({
       let session;
       try { session = sessionFor(actor, id); }
       catch (error) {
-        return { ...item, error: error.message, code: error.code || codes.UNKNOWN_SESSION, elapsedMs: now() - itemStarted };
+        return { ...item, ...redactError(error, codes.UNKNOWN_SESSION), elapsedMs: now() - itemStarted };
       }
       if (session.mode === 'closed') return { ...item, ok: true, skipped: 'closed', elapsedMs: now() - itemStarted };
       if (session.mode === 'human' && keepHuman)
@@ -836,7 +855,7 @@ export function createWorkspace({
         }
         return { ...item, ok: true, closed: true, elapsedMs: now() - itemStarted };
       } catch (error) {
-        return { ...item, error: error.message, code: error.code || codes.ACTION_FAILED, elapsedMs: now() - itemStarted };
+        return { ...item, ...redactError(error), elapsedMs: now() - itemStarted };
       }
     });
     const failed = results.filter(item => !item.ok && !item.skipped).length;
@@ -978,7 +997,7 @@ export function createWorkspace({
             chargeId = grant.chargeId;
             if (explicitGuard) await explicitGuard({ action: 'open', count: 1 });
           } catch (error) {
-            halt = halt || { reason: 'guard', error: error.message, code: error.code || codes.ACTION_FAILED };
+            halt = halt || batchHalt('guard', error);
             if (charged) {
               safety.refundNavigation(owner, chargeId);
               charged = false;
@@ -1027,18 +1046,18 @@ export function createWorkspace({
               // not treat them as still open.
               closedByChallenge += Number.isInteger(error.closedTabs) ? error.closedTabs : 0;
               notifyChallenge(error, options.onChallenge);
-              halt = { reason: 'challenge', error: error.message, code: error.code };
-            } else halt = halt || { reason: 'open_failed', error: error.message, code: error.code || codes.ACTION_FAILED };
+              halt = batchHalt('challenge', error);
+            } else halt = halt || batchHalt('open_failed', error);
             entries[index] = {
               index, url: redactUrl(url.href), ok: false,
               ...(attempts[index] ? { id: attempts[index].id } : {}),
-              error: error.message, code: error.code || codes.ACTION_FAILED, elapsedMs: now() - itemStarted
+              ...redactError(error), elapsedMs: now() - itemStarted
             };
           }
         }));
       }
     } catch (error) {
-      halt = halt || { reason: 'guard', error: error.message, code: error.code || codes.ACTION_FAILED };
+      halt = halt || batchHalt('guard', error);
     } finally {
       // Give back the slots this call reserved but never handed to an open.
       if (remaining > 0) {
@@ -1084,7 +1103,9 @@ export function createWorkspace({
       });
       const failures = outcomes.filter(item => !item.ok).map(item => ({
         session: item.session,
-        error: item.error || (item.timedOut ? 'close timed out' : 'close failed'),
+        // autoCloseError was already redacted when it was recorded; redactText is idempotent,
+        // so the fallback path is covered without a second rule.
+        error: redactText(item.error || (item.timedOut ? 'close timed out' : 'close failed')),
         code: item.timedOut ? codes.OUTCOME_UNKNOWN : codes.ACTION_FAILED
       }));
       cleanupResult = {

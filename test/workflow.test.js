@@ -768,7 +768,7 @@ test('P0-2: prefixed and bare sensitive keys are redacted in errors, read snippe
   assert.match(read.reads[0].snippet, /xsec_token=redacted/);
   assert.match(read.reads[0].snippet, /auth_code=redacted/);
   assert.match(read.reads[0].snippet, /next=keep/);
-  assert.match(read.reads[0].snippet, /\{"token":\{"inner":"keep"\}\}/);
+  assert.match(read.reads[0].snippet, /\{"token":"redacted"\}/);
   for (const kept of ['statusCode=200', 'sortKey=name', 'sessionCount=3', 'design=ok', 'country_code=CN'])
     assert.ok(read.reads[0].snippet.includes(kept), `${kept} was over-redacted`);
 });

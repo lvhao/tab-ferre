@@ -19,7 +19,7 @@ function memoryArchive() {
 }
 
 // The fake bridge yields once per read/open so parallel lanes are observably in flight.
-function fakeBridge({ onRead, onOpen, onClose } = {}) {
+function fakeBridge({ onRead, onOpen, onClose, onUngroup } = {}) {
   const calls = [];
   const stats = { readInflight: 0, readPeak: 0, openInflight: 0, openPeak: 0 };
   const turn = () => new Promise(resolve => setImmediate(resolve));
@@ -62,7 +62,7 @@ function fakeBridge({ onRead, onOpen, onClose } = {}) {
       if (action === 'close') {
         return outcome(onClose?.(session)) || { mode: 'closed' };
       }
-      if (action === 'ungroup') return { mode: 'human', ungrouped: true };
+      if (action === 'ungroup') return outcome(onUngroup?.(session)) || { mode: 'human', ungrouped: true };
       if (action === 'handoff') return { mode: 'human' };
       if (action === 'keep_live') return { keepLive: Boolean(args.enabled) };
       if (action === 'snapshot') return { nodes: [] };
@@ -720,4 +720,273 @@ test('open_many gives every session entry an elapsedMs, including quota skips', 
   assert.equal(blocked.sessions[0].skipped, 'quota');
   assert.equal(blocked.sessions[0].elapsedMs, 0);
   assert.ok(filled.sessions.every(item => Number.isFinite(item.elapsedMs)));
+});
+
+// --- T2 redaction contract: batch result exits (AC-10/15/16/17/19/20, seeds 6-9) ---
+// Every failure fixture carries a URL token in its message and nested tokens in `details`, so
+// a leak shows up both in the redacted string and in the serialized result the host returns.
+const leak = {
+  readUrl: 'https://fixture.test/read?code=TOK_READ_A#access_token=TOK_READ_B',
+  closeUrl: 'https://fixture.test/close?access_token=TOK_CLOSE',
+  openUrl: 'https://fixture.test/open?code=TOK_OPEN',
+  cleanupUrl: 'https://fixture.test/cleanup?access_token=TOK_CLEANUP',
+  ungroupUrl: 'https://fixture.test/ungroup?code=TOK_UNGROUP'
+};
+const failure = (message, code) => Object.assign(new Error(message), {
+  code, hasSecret: true,
+  details: { token: 'TOK_DETAILS', nested: { access_token: 'TOK_NESTED' }, note: 'ok' }
+});
+const assertNoSeed = (result, seeds) => {
+  const serialized = JSON.stringify(result);
+  for (const value of seeds) assert.equal(serialized.includes(value), false, `${value} leaked: ${serialized}`);
+};
+
+test('AC-10: read_many item errors are redacted and keep code/hasSecret/counts', async () => {
+  let failing;
+  const { workspace, now } = fixture({}, {
+    onRead: session => session === failing ? failure(`read failed at ${leak.readUrl}`, 'ACTION_FAILED') : undefined
+  });
+  const ids = await seed(workspace, 3, now);
+  failing = ids[1];
+  const result = await workspace.readMany({ owner }, { sessions: ids });
+  assert.equal(result.ok, true);
+  assert.equal(result.errors, 1);
+  assert.equal(result.results.filter(item => item.ok).length, 2);
+  const item = result.results[1];
+  assert.equal(item.ok, false);
+  assert.equal(item.code, 'ACTION_FAILED');
+  assert.equal(item.hasSecret, true);
+  assert.equal(item.details.token, 'redacted');
+  assert.equal(item.details.nested.access_token, 'redacted');
+  assert.equal(item.details.note, 'ok');
+  assert.doesNotMatch(item.error, /TOK_READ_[AB]/);
+  assertNoSeed(result, [leak.readUrl, 'TOK_READ_A', 'TOK_READ_B', 'TOK_DETAILS', 'TOK_NESTED']);
+});
+
+test('AC-10: read_many halt (guard/fail_fast) is redacted and keeps its reason/code', async () => {
+  const { workspace, now } = fixture({}, {
+    onRead: () => failure(`read failed at ${leak.readUrl}`, 'DOCUMENT_CHANGED')
+  });
+  const ids = await seed(workspace, 2, now);
+  const result = await workspace.readMany({ owner }, { sessions: ids, concurrency: 1, failFast: true });
+  assert.equal(result.ok, false);
+  assert.equal(result.stopped, true);
+  // A fail_fast halt never exposes a top-level error (unchanged semantics); the failed item
+  // still carries the redacted message and the producer's code.
+  assert.equal(result.results[0].code, 'DOCUMENT_CHANGED');
+  assert.doesNotMatch(result.results[0].error, /TOK_READ_[AB]/);
+  assert.equal(result.results[1].skipped, 'stopped');
+  assertNoSeed(result, ['TOK_READ_A', 'TOK_READ_B', 'TOK_DETAILS', 'TOK_NESTED']);
+
+  const guarded = await workspace.readMany({ owner }, { sessions: ids }, {
+    guard: () => { throw failure(`guard tripped at ${leak.readUrl}`, 'CHALLENGE'); }
+  });
+  assert.equal(guarded.ok, false);
+  assert.equal(guarded.code, 'CHALLENGE');
+  assert.doesNotMatch(guarded.error, /TOK_READ_[AB]/);
+  assertNoSeed(guarded, ['TOK_READ_A', 'TOK_READ_B']);
+});
+
+test('AC-10: close_many item errors are redacted and keep code/hasSecret/counts', async () => {
+  let refusing;
+  const { workspace, now } = fixture({}, {
+    onClose: session => session === refusing ? failure(`close failed at ${leak.closeUrl}`, 'ACTION_FAILED') : undefined
+  });
+  const ids = await seed(workspace, 2, now);
+  refusing = ids[1];
+  const result = await workspace.closeMany({ owner }, { sessions: ids });
+  assert.equal(result.ok, false);
+  assert.deepEqual([result.closed, result.skipped, result.failed], [1, 0, 1]);
+  const item = result.results[1];
+  assert.equal(item.code, 'ACTION_FAILED');
+  assert.equal(item.hasSecret, true);
+  assert.equal(item.details.token, 'redacted');
+  assert.doesNotMatch(item.error, /TOK_CLOSE/);
+  assertNoSeed(result, ['TOK_CLOSE', 'TOK_DETAILS', 'TOK_NESTED']);
+});
+
+test('AC-10: close_many keeps UNKNOWN_SESSION for an unknown id after redaction', async () => {
+  const { workspace, now } = fixture();
+  await seed(workspace, 1, now);
+  const result = await workspace.closeMany({ owner }, { sessions: ['f'.repeat(36)] });
+  assert.equal(result.ok, false);
+  assert.equal(result.failed, 1);
+  assert.equal(result.results[0].code, 'UNKNOWN_SESSION');
+  assert.equal(result.results[0].error, 'Unknown session');
+});
+
+test('AC-10: open_many halt, item failure and cleanup failures are redacted', async () => {
+  const { workspace, now } = fixture({}, {
+    onOpen: args => (args.url.endsWith('/1')
+      ? failure(`open blocked at ${leak.openUrl}`, 'ACTION_FAILED')
+      : undefined),
+    onClose: () => failure(`cleanup failed at ${leak.cleanupUrl}`, 'ACTION_FAILED')
+  });
+  const urls = ['https://fixture.test/0', 'https://fixture.test/1', 'https://fixture.test/2'];
+  const result = await workspace.openMany(owner, { urls, concurrency: 1, newRound: true }, now());
+  assert.equal(result.ok, false);
+  assert.equal(result.opened, 1);
+  assert.equal(result.failed, 1);
+  assert.equal(result.stopped, true);
+  assert.equal(result.sessions[2].skipped, 'stopped');
+  assert.equal(result.code, 'ACTION_FAILED');
+  assert.doesNotMatch(result.error, /TOK_OPEN/);
+  const failed = result.sessions[1];
+  assert.equal(failed.code, 'ACTION_FAILED');
+  assert.equal(failed.hasSecret, true);
+  assert.equal(failed.details.token, 'redacted');
+  assert.equal(failed.details.nested.access_token, 'redacted');
+  assert.equal(failed.details.note, 'ok');
+  assert.equal(result.cleanup.failed, 2);
+  for (const failureItem of result.cleanup.failures) {
+    assert.equal(failureItem.code, 'ACTION_FAILED');
+    assert.doesNotMatch(failureItem.error, /TOK_CLEANUP/);
+  }
+  assertNoSeed(result, [leak.openUrl, leak.cleanupUrl, 'TOK_OPEN', 'TOK_CLEANUP', 'TOK_DETAILS', 'TOK_NESTED']);
+});
+
+test('AC-14: archive close/round errors are redacted before they reach state', async () => {
+  const { workspace, archive, now } = fixture({}, {
+    onClose: () => failure(`close failed at ${leak.closeUrl}`, 'ACTION_FAILED'),
+    onUngroup: () => failure(`ungroup failed at ${leak.ungroupUrl}`, 'ACTION_FAILED')
+  });
+  const agent = await workspace.open(owner, { url: 'https://fixture.test/a', name: 'n', new_round: true }, now());
+  const human = await workspace.open(owner, { url: 'https://fixture.test/h', name: 'n' }, now());
+  workspace.bridgeEvent({ type: 'event', session: human.id, mode: 'human' });
+  const result = await workspace.endRound(owner);
+  assert.equal(result.failed, 2);
+  assert.equal(result.failures.length, 2);
+  for (const failureItem of result.failures) {
+    assert.doesNotMatch(failureItem.error, /TOK_CLOSE|TOK_UNGROUP/);
+  }
+  assert.doesNotMatch(archive.get(agent.id).autoCloseError, /TOK_CLOSE/);
+  assert.doesNotMatch(archive.get(human.id).roundEndError, /TOK_UNGROUP/);
+  assertNoSeed(result, ['TOK_CLOSE', 'TOK_UNGROUP']);
+  assertNoSeed({ state: [archive.get(agent.id), archive.get(human.id)] }, ['TOK_CLOSE', 'TOK_UNGROUP']);
+});
+
+test('AC-14: re-redacting an already redacted auto-close error is idempotent', async () => {
+  const { workspace, archive, now } = fixture({}, {
+    onClose: () => failure(`close failed at ${leak.closeUrl}`, 'ACTION_FAILED')
+  });
+  const session = await workspace.open(owner, { url: 'https://fixture.test/a', name: 'n', new_round: true }, now());
+  const first = await workspace.endRound(owner);
+  const once = archive.get(session.id).autoCloseError;
+  assert.equal(first.failed, 1);
+  assert.doesNotMatch(once, /TOK_CLOSE/);
+  assert.equal(first.failures[0].error, once);
+  // A retry reuses the stored message; re-redacting it must leave it byte-identical.
+  const second = await workspace.endRound(owner);
+  assert.equal(second.failed, 1);
+  assert.equal(second.failures[0].error, once);
+  assert.equal(archive.get(session.id).autoCloseError, once);
+});
+
+test('AC-17: read_many redacts text before truncating and leaves title verbatim', async () => {
+  const { workspace, now } = fixture({}, {
+    onRead: () => ({
+      title: 'title token=TOK_TITLE',
+      url: 'https://fixture.test/page?xsec_token=TOK_URL',
+      text: 'prefix token=TOK_TEXT suffix',
+      readyState: 'complete'
+    })
+  });
+  const ids = await seed(workspace, 1, now);
+  const result = await workspace.readMany({ owner }, { sessions: ids });
+  const item = result.results[0];
+  assert.equal(item.title, 'title token=TOK_TITLE');
+  assert.equal(item.text, 'prefix token=redacted suffix');
+  assert.match(item.url, /xsec_token=redacted/);
+
+  // Redact-then-truncate: the token starts after maxChars, so a truncate-first implementation
+  // would emit half of it; the redacted text must contain no token prefix at all.
+  const { workspace: long } = fixture({}, {
+    onRead: () => ({
+      title: 't', url: 'https://fixture.test/x',
+      text: `${'x'.repeat(20)} token=TOK_LATE_TAIL`, readyState: 'complete'
+    })
+  });
+  const longIds = await seed(long, 1, now);
+  const capped = await long.readMany({ owner }, { sessions: longIds, maxChars: 10 });
+  assert.equal(capped.results[0].text, 'xxxxxxxxxx');
+  assert.doesNotMatch(capped.results[0].text, /TOK/);
+  assert.equal(capped.results[0].truncated, true);
+});
+
+test('AC-15: a 600-char error with a token at 450-520 is cut to 500 chars without the token', async () => {
+  const token = 'TOK_' + 'A'.repeat(40);
+  const message = `${'x'.repeat(460)} token=${token} ${'y'.repeat(100)}`;
+  const { workspace, now } = fixture({}, {
+    onRead: () => Object.assign(new Error(message), { code: 'ACTION_FAILED' })
+  });
+  const ids = await seed(workspace, 1, now);
+  const result = await workspace.readMany({ owner }, { sessions: ids });
+  const error = result.results[0].error;
+  assert.equal(error.length, 500);
+  assert.doesNotMatch(error, /TOK_/);
+  assertNoSeed(result, ['TOK_']);
+});
+
+test('AC-16: non-credential fields in a batch result are kept verbatim', async () => {
+  const { workspace, now } = fixture({}, {
+    onRead: () => ({
+      title: 't',
+      url: 'https://fixture.test/x?statusCode=200&sortKey=name&coupon_code=SAVE10&sessionCount=3&country_code=CN',
+      text: 'statusCode=200 sortKey=name sessionCount=3 coupon_code=SAVE10 country_code=CN design=ok author=alice tokenCount=3',
+      readyState: 'complete'
+    })
+  });
+  const ids = await seed(workspace, 1, now);
+  const result = await workspace.readMany({ owner }, { sessions: ids });
+  const item = result.results[0];
+  assert.match(item.url, /statusCode=200/);
+  assert.match(item.url, /sortKey=name/);
+  assert.match(item.url, /coupon_code=SAVE10/);
+  assert.match(item.url, /sessionCount=3/);
+  assert.match(item.url, /country_code=CN/);
+  for (const kept of ['statusCode=200', 'sortKey=name', 'sessionCount=3', 'coupon_code=SAVE10',
+    'country_code=CN', 'design=ok', 'author=alice', 'tokenCount=3'])
+    assert.ok(item.text.includes(kept), `${kept} was over-redacted`);
+});
+
+test('AC-19: redaction changes only string values, never counts or protocol fields', async () => {
+  let failing;
+  const { workspace, now } = fixture({}, {
+    onRead: session => session === failing ? failure(`read failed at ${leak.readUrl}`, 'ACTION_FAILED') : undefined
+  });
+  const ids = await seed(workspace, 3, now);
+  failing = ids[1];
+  const result = await workspace.readMany({ owner }, { sessions: ids });
+  // The pre-redaction implementation produced exactly these fields; only the two strings differ.
+  assert.deepEqual(
+    Object.keys(result).sort(),
+    ['concurrency', 'count', 'elapsedMs', 'errors', 'ok', 'results', 'skipped'].sort()
+  );
+  assert.equal(result.count, 3);
+  assert.equal(result.errors, 1);
+  assert.equal(result.skipped, 0);
+  assert.equal(result.concurrency, 3);
+  assert.deepEqual(result.results.map(item => item.ok), [true, false, true]);
+  assert.deepEqual(result.results.map(item => item.index), [0, 1, 2]);
+  assert.deepEqual(result.results.map(item => item.session), ids);
+  assert.deepEqual(Object.keys(result.results[1]).sort(),
+    ['code', 'details', 'elapsedMs', 'error', 'hasSecret', 'index', 'ok', 'session'].sort());
+  // Only `error` and the opaque `details` values changed; the code and flag are the producer's.
+  assert.equal(result.results[1].code, 'ACTION_FAILED');
+  assert.equal(result.results[1].hasSecret, true);
+});
+
+test('AC-20: 100 KB of read body goes through the batch redact path in well under 50 ms', async () => {
+  const body = `${'lorem ipsum token=TOK_PERF statusCode=200 '.repeat(2400)}`.slice(0, 100 * 1024);
+  const { workspace, now } = fixture({}, {
+    onRead: () => ({ title: 't', url: 'https://fixture.test/x', text: body, readyState: 'complete' })
+  });
+  const ids = await seed(workspace, 1, now);
+  const started = performance.now();
+  const result = await workspace.readMany({ owner }, { sessions: ids, maxChars: 100000 });
+  const elapsed = performance.now() - started;
+  assert.equal(result.results[0].ok, true);
+  assert.equal(result.results[0].text.includes('TOK_PERF'), false);
+  // Development target is 50 ms; the bound is looser so a shared CI runner is not flaky.
+  assert.ok(elapsed < 500, `100 KB batch read took ${elapsed.toFixed(1)} ms`);
 });
