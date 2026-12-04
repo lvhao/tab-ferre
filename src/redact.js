@@ -100,15 +100,27 @@ function isMetadataKey(snake, joined) {
   return false;
 }
 
-// Plural fallback applies to strong segments only. A generic word that is a credential just
-// as a complete key (`session`, `key`, `code`, `state`, `ticket`, `sig`, `sso`) must not gain
-// a plural form: `sessions`/`keys`/`codes` are protocol field names (`open_many.sessions`,
-// `steps[].result.sessions`, the `keys` schema), and turning them into `redacted` would
-// destroy structure that AC-19 requires to survive.
+// Plural fallback applies to strong segments (any position) and to composite exact keys. A
+// generic word that is a credential only as a complete key (`session`, `key`, `code`, `state`,
+// `ticket`, `sig`, `sso`) never takes the plural: `sessions`/`keys`/`codes` are protocol field
+// names (`open_many.sessions`, `steps[].result.sessions`, the `keys` schema), and turning them
+// into `redacted` would destroy structure that AC-19 requires to survive. `sid` is deliberately
+// absent from this list: `sids`/`connect_sids` are credential keys, so their plural still hits.
+const nonPluralGenericKeys = new Set([
+  'session', 'key', 'code', 'state', 'ticket', 'sig', 'sso'
+]);
+
 function isStrongSegment(segment) {
   if (strongSegments.has(segment)) return true;
   return segment.length > 1 && segment.endsWith('s') &&
     strongSegments.has(segment.slice(0, -1));
+}
+
+// True only for a key that is exactly one of the generic words (or its plural), such as
+// `sessions` or `codes`. A composite key (`session_keys`, `ticket_ids`) is not this.
+function isNonPluralGeneric(segments) {
+  return segments.length === 1 &&
+    singularCandidates(segments[0]).some(form => nonPluralGenericKeys.has(form));
 }
 
 const hasSensitiveSuffix = form => sensitiveSuffixes.some(suffix => form.endsWith(suffix));
@@ -119,6 +131,13 @@ export function sensitiveKey(key) {
   if (isMetadataKey(snake, joined)) return false;
   if (segments.some(isStrongSegment)) return true;
   if (exactKeys.has(snake) || exactKeys.has(joined)) return true;
+  // Composite credential keys keep their meaning in the plural (`verification_codes`,
+  // `session_keys`, `ticket_ids`, `oauth_states`, `token_values`): drop one trailing s/es
+  // from the whole key and look the singular up in the exact list. The generic words above
+  // are excluded so the protocol plurals stay intact, while `sids`/`connect_sids` are hit.
+  if (!isNonPluralGeneric(segments) &&
+    (singularCandidates(snake).some(form => exactKeys.has(form)) ||
+      singularCandidates(joined).some(form => exactKeys.has(form)))) return true;
   if (hasSensitiveSuffix(joined)) return true;
   // Suffix rules also accept a plural: `apiKeys`, `accessTokens`, `privateKeys`. This stays a
   // suffix rule, so it cannot revive the complete-key-only words above.
@@ -295,10 +314,12 @@ function redactKeyedBlocks(text) {
 // quote and may contain escapes. Keys allow dots so `details.token=...` is recognised.
 const keyValueDouble = /(?<![A-Za-z0-9_$.-])([A-Za-z_$][A-Za-z0-9_$.-]{0,255})(\s*=\s*)(")((?:\\[\s\S]|[^"\\])*)"/g;
 const keyValueSingle = /(?<![A-Za-z0-9_$.-])([A-Za-z_$][A-Za-z0-9_$.-]{0,255})(\s*=\s*)(')((?:\\[\s\S]|[^'\\])*)'/g;
-// A bare value stops at a brace or bracket: an object/array literal under a sensitive key is
-// the keyed-block rule's job, and letting this pattern eat the opening `[` would leave the
-// rest of the literal (and any secret in it) in the output.
-const keyValueBare = /(?<![A-Za-z0-9_$.-])([A-Za-z_$][A-Za-z0-9_$.-]{0,255})(\s*=\s*)([^&\s"'<>{}[\]#]+)/g;
+// A brace/bracket only opens a keyed block when it is the *first* character of the value (the
+// keyed-block rule and the masked JSON sentinel handle that case). Once a bare value has
+// started, `[`/`]`/`{`/`}` are ordinary characters and the value runs to the usual terminators
+// (whitespace, `&`, quotes, `<`, `>`, `#`). Excluding brackets from the whole value is what
+// truncated `token=abc]S3CR3T` to `token=redacted]S3CR3T` (QA r3 B5).
+const keyValueBare = /(?<![A-Za-z0-9_$.-])([A-Za-z_$][A-Za-z0-9_$.-]{0,255})(\s*=\s*)([^&\s"'<>{}[\]#][^&\s"'<>#]*)/g;
 
 const redactKeyValue = (match, key, separator, quote) =>
   sensitiveKey(key) ? `${key}${separator}${quote}${REDACTED}${quote}` : match;
@@ -307,7 +328,9 @@ const redactKeyValueBare = (match, key, separator) =>
 
 const keyColonDouble = /(?<![A-Za-z0-9_$.-])(["']?)([A-Za-z_$][A-Za-z0-9_$.-]{0,255})\1(\s*:\s*)(")((?:\\[\s\S]|[^"\\])*)"/g;
 const keyColonSingle = /(?<![A-Za-z0-9_$.-])(["']?)([A-Za-z_$][A-Za-z0-9_$.-]{0,255})\1(\s*:\s*)(')((?:\\[\s\S]|[^'\\])*)'/g;
-const keyColonBare = /(?<![A-Za-z0-9_$.-])(["']?)([A-Za-z_$][A-Za-z0-9_$.-]{0,255})\1(\s*:\s*)([^\s"',<>&{}[\]]+)/g;
+// Same start-only bracket rule as keyValueBare: a value that *begins* with `[`/`{` is a keyed
+// block; a value that merely contains a bracket runs to the usual terminators.
+const keyColonBare = /(?<![A-Za-z0-9_$.-])(["']?)([A-Za-z_$][A-Za-z0-9_$.-]{0,255})\1(\s*:\s*)([^\s"',<>&{}[\]])([^\s"',<>&]*)/g;
 
 // These regexes must stay linear on hostile input. Three properties keep them so: identifier
 // runs are bounded, the lookbehind makes a key start only at a non-identifier boundary (so a
@@ -357,11 +380,19 @@ function redactProse(text) {
 
 // A sentinel that cannot collide with the input. A fixed NUL+digit scheme can be typed or
 // smuggled into a page body, and a collision would splice a raw block back into the output.
-// The prefix is a run of NULs that does not occur in the text (lengthened until absent); no
-// string starting with it can occur either, so no block index can collide.
+// The prefix is a run of NULs one longer than the longest NUL run in the text, so no string
+// starting with it can occur. The longest run is found in one linear scan: lengthening the
+// prefix and re-testing `includes` on every step is quadratic on a long NUL input (QA r3 B7).
 function makeSentinel(text) {
-  let prefix = '\u0000';
-  while (text.includes(prefix)) prefix += '\u0000';
+  let longest = 0;
+  let run = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    if (text[i] === '\u0000') {
+      run += 1;
+      if (run > longest) longest = run;
+    } else run = 0;
+  }
+  const prefix = '\u0000'.repeat(longest + 1);
   let counter = 0;
   return {
     prefix,

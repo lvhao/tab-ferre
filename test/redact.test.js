@@ -347,12 +347,6 @@ test('QA r1 B: indexed and plural keys are credentials in URL, object and JSON f
   for (const key of ['secrets', 'passwords', 'cookies', 'apiKeys', 'accessTokens',
     'privateKeys', 'accessKeys', 'access_tokens'])
     assert.equal(sensitiveKey(key), true, `${key} must be sensitive`);
-  // Plural fallback is limited to strong segments (round-3 ruling): `secrets`/`cookies` are
-  // credentials, while a generic complete key (`code`, `session`, `key`, `state`, `ticket`,
-  // `sig`, `sso`) stays exact-only so protocol field names survive.
-  for (const key of ['secrets', 'passwords', 'cookies', 'apiKeys', 'accessTokens',
-    'privateKeys', 'accessKeys', 'access_tokens'])
-    assert.equal(sensitiveKey(key), true, `${key} must be sensitive`);
   for (const key of ['sessions', 'keys', 'codes', 'states', 'tickets', 'sigs', 'ssos'])
     assert.equal(sensitiveKey(key), false, `${key} must not be sensitive`);
 
@@ -589,4 +583,70 @@ test('hostile shapes stay linear: long runs and deep nesting do not blow up', ()
   assert.equal(redactText(`token=${'A'.repeat(100 * 1024)}`), `token=${REDACTED}`);
   // An unclosed block under a sensitive key is replaced through the end (fail closed).
   assert.equal(redactText('token: {value: SECRET'), `token: ${REDACTED}`);
+});
+
+test('QA r3 B5: a bracket inside a bare value does not truncate it', () => {
+  // The bracket exclusion added for B2 truncated the value at the first bracket and left the
+  // rest (including a secret) raw. Brackets are special only at the start of a value, where
+  // the keyed-block rule takes over.
+  const cases = [
+    ['token=abc]S3CR3T', `token=${REDACTED}`],
+    ['token=abc[S', `token=${REDACTED}`],
+    ['token=a]bSc', `token=${REDACTED}`],
+    ['password=p@ss]wordS', `password=${REDACTED}`],
+    ['token: abc]S', `token: ${REDACTED}`],
+    ['read failed: token=abc]S', `read failed: token=${REDACTED}`]
+  ];
+  for (const [input, expected] of cases) {
+    const out = redactText(input);
+    assert.equal(out, expected, `${input} -> ${out}`);
+    assert.ok(!/S3CR3T|abc\[S|bSc|wordS|abc\]S/.test(out), `${input} leaked: ${out}`);
+  }
+  // B2 still holds: a value that *starts* with a bracket is a keyed block, replaced whole.
+  for (const input of ['token=[{"a":"S3CR3T"}]', 'token=["S3CR3T"]', 'token: ["S3CR3T"]']) {
+    const out = redactText(input);
+    assert.ok(!out.includes('S3CR3T'), `${input} leaked: ${out}`);
+    assert.match(out, /^token\s*[:=]\s*redacted$/, `${input} -> ${out}`);
+  }
+});
+
+test('QA r3 B6: composite credential keys match in the plural, in every form', () => {
+  // B3 removed the plural exact path to protect `sessions`/`keys`; that also dropped composite
+  // credentials like `verification_codes`. The plural is now accepted for composite keys only.
+  const keys = ['verification_codes', 'session_keys', 'encryption_keys', 'signing_keys',
+    'master_keys', 'ticket_ids', 'access_key_ids', 'accesskeyids', 'aws_access_key_ids',
+    'mfa_codes', 'security_codes', 'oauth_states', 'token_values', 'token_strings',
+    'token_hashes', 'token_keys', 'connect_sids', 'sids'];
+  for (const key of keys) {
+    assert.equal(sensitiveKey(key), true, `${key} must be sensitive`);
+    const deep = redactDeep({ [key]: ['SEED'] });
+    assert.deepEqual(deep, { [key]: REDACTED }, `${key} object form: ${JSON.stringify(deep)}`);
+    const url = redactUrl(`https://e.org/x?${key}=SEED&keep=1`);
+    assert.ok(!url.includes('SEED'), `${key} URL form leaked: ${url}`);
+    assert.match(url, /keep=1/, `${key} URL lost keep: ${url}`);
+    const text = redactText(`${key}=SEED keep=1`);
+    assert.ok(!text.includes('SEED'), `${key} text form leaked: ${text}`);
+    assert.match(text, /keep=1/, `${key} text lost keep: ${text}`);
+  }
+  // The protocol plurals and the false-positive corpus still survive.
+  for (const key of ['sessions', 'keys', 'codes', 'states', 'tickets', 'sigs', 'ssos',
+    'statusCode', 'sortKey', 'coupon_code', 'sessionCount', 'country_code', 'tokenCount',
+    'tokenType', 'tokenExpiry', 'secretCount', 'cookieCount', 'authStatus', 'sessionExpiresAt',
+    'hasSecrets', 'tokenCounts', 'statuses', 'estates', 'designs', 'authors', 'monkeys',
+    'signals'])
+    assert.equal(sensitiveKey(key), false, `${key} must not be sensitive`);
+});
+
+test('QA r3 B7: the sentinel scan is linear on a long NUL run', () => {
+  // `while (text.includes(prefix)) prefix += '\0'` was quadratic: 100 KB of NUL took ~1.2 s.
+  const started = performance.now();
+  const out = redactText('\u0000'.repeat(100 * 1024) + 'x');
+  const elapsed = performance.now() - started;
+  assert.equal(out, '\u0000'.repeat(100 * 1024) + 'x');
+  assert.ok(elapsed < 500, `100 KB NUL took ${elapsed.toFixed(1)} ms`);
+  // Correctness of the N15 guarantee is unchanged: a typed sentinel stays verbatim, and a
+  // block is not spliced in its place.
+  const collision = redactText('before \u00000\u0000 after token: {"a": SEED, broken}');
+  assert.ok(!collision.includes('SEED'), collision);
+  assert.ok(collision.includes('\u00000\u0000'), JSON.stringify(collision));
 });
