@@ -32,6 +32,19 @@ function fakeBridge() {
       if (action === 'click' && args.new_tab)
         return { newTabUrl: 'https://fixture.test/child', referrer: 'https://fixture.test/' };
       if (action === 'snapshot') return snapshots.length ? snapshots.shift() : { nodes: [] };
+      // URL-bearing replies mirror the extension: raw page URLs (path and query tokens) that
+      // the host must redact only on the public exit.
+      if (action === 'read')
+        return { title: 'Fixture', text: 'Body',
+          url: 'https://fixture.test/notes/tok-path?token=tok-read#access_token=tok-hash' };
+      if (action === 'get')
+        return args.kind === 'url'
+          ? { kind: 'url', value: 'https://fixture.test/page?token=tok-get' }
+          : { kind: args.kind, value: 'value' };
+      if (action === 'wait' && args.condition === 'url')
+        return { ok: true, condition: 'url', value: args.value, url: 'https://fixture.test/page?token=tok-wait' };
+      if (action === 'frame' || action === 'frame_main')
+        return { main: true, frame: { id: 'frame-1', url: 'https://fixture.test/child?access_token=tok-frame', origin: 'https://fixture.test' } };
       if (action === 'extract') {
         const rows = args.root === 'two'
           ? [
@@ -183,6 +196,52 @@ test('snapshot deltas report added, removed and changed nodes', async () => {
   const stale = await workspace.perform({ owner }, opened.id, 'snapshot', { since: 'expired' });
   assert.equal(stale.sinceStale, true);
   assert.ok(Array.isArray(stale.nodes));
+});
+
+// AC-13 / D3: every public URL exit redacts credentials, while the stored snapshot keeps the
+// raw URL so `snapshot --since` still matches. A token in a path segment stays as it is: that
+// is the documented boundary (docs/reference.md "Not redacted"), not an omission.
+test('AC-13: public URL exits redact credentials without touching the stored snapshot', async () => {
+  const { workspace, bridge, archive, now } = fixture();
+  const opened = await workspace.open(owner, { url: 'https://fixture.test/one', name: '轮次', new_round: true }, now());
+
+  const read = await workspace.perform({ owner }, opened.id, 'read', {});
+  assert.equal(read.url, 'https://fixture.test/notes/tok-path?token=redacted#access_token=redacted');
+  assert.match(read.url, /\/notes\/tok-path/, 'a path-segment token is out of scope and stays');
+  assert.equal(read.text, 'Body');
+  assert.doesNotMatch(JSON.stringify(read), /tok-read|tok-hash/);
+
+  const got = await workspace.perform({ owner }, opened.id, 'get', { kind: 'url' });
+  assert.deepEqual(got, { kind: 'url', value: 'https://fixture.test/page?token=redacted' });
+
+  const framed = await workspace.perform({ owner }, opened.id, 'frame', {});
+  assert.equal(framed.frame.url, 'https://fixture.test/child?access_token=redacted');
+  assert.equal(framed.frame.origin, 'https://fixture.test');
+  const main = await workspace.perform({ owner }, opened.id, 'frame_main', {});
+  assert.equal(main.frame.url, 'https://fixture.test/child?access_token=redacted');
+
+  const waited = await workspace.perform({ owner }, opened.id, 'wait', {
+    condition: 'url', value: 'https://fixture.test/*'
+  });
+  assert.equal(waited.url, 'https://fixture.test/page?token=redacted');
+  assert.equal(waited.value, 'https://fixture.test/*', 'the caller-supplied pattern is not page data');
+
+  const rawUrl = 'https://fixture.test/page?token=A&token=B';
+  bridge.snapshot([{ ref: 'a', role: 'link', name: 'One', depth: 0 }], { url: rawUrl, document: 'document-1' });
+  const snap = await workspace.perform({ owner }, opened.id, 'snapshot', {});
+  assert.equal(snap.url, 'https://fixture.test/page?token=redacted&token=redacted');
+  assert.doesNotMatch(JSON.stringify(snap), /token=[AB]\b/);
+  assert.equal(archive.get(opened.id).ax.url, rawUrl, 'the stored snapshot keeps the raw URL');
+
+  const inspected = workspace.inspect({ owner }, opened.id, { sections: ['ax'] });
+  assert.equal(inspected.ax.url, 'https://fixture.test/page?token=redacted&token=redacted');
+  assert.equal(archive.get(opened.id).ax.url, rawUrl, 'inspect returns a redacted copy, not a mutation');
+
+  bridge.snapshot([{ ref: 'a', role: 'link', name: 'One', depth: 0 }], { url: rawUrl, document: 'document-1' });
+  const delta = await workspace.perform({ owner }, opened.id, 'snapshot', { since: snap.snapshotId });
+  assert.equal(delta.delta, true);
+  assert.equal(delta.sinceStale, undefined, 'the stored snapshot still matches --since');
+  assert.equal(delta.url, 'https://fixture.test/page?token=redacted&token=redacted');
 });
 
 test('extract keeps raw hrefs off the public result and only offers them to an internal caller', async () => {
