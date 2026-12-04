@@ -4,13 +4,13 @@
 
 # TabFerre
 
-**让 Agent 用你日常的 Chrome，在后台标签里干活。**
+**让 Agent 用你平时的 Chrome 干活；需要人做的事，它停下来交给你。**
 
-不开第二个浏览器，不抢焦点，不导出 Cookie。Agent 打开、读取、点击、填表；登录和验证码一键交给你。
+<a href="https://github.com/lvhao/tab-ferre/blob/main/assets/demo.mp4"><img src="https://raw.githubusercontent.com/lvhao/tab-ferre/main/assets/demo.gif" width="820" alt="TabFerre 演示：后台查资料与人工接管"></a>
 
-<a href="https://github.com/lvhao/tab-ferre/blob/main/assets/demo.mp4"><img src="https://raw.githubusercontent.com/lvhao/tab-ferre/main/assets/demo.gif" width="820" alt="TabFerre 演示：在 X 和小红书上工作"></a>
+<sub>10 秒预览 · 完整演示 45 秒，点击查看</sub>
 
-<sub>13 秒预览 · 完整演示 48 秒，点击查看</sub>
+<sub>演示使用虚构站点，不含真实账号或个人信息。</sub>
 
 `macOS / Linux / Windows` · `Chrome 120+` · `Node.js 22+` · `MCP`
 
@@ -18,16 +18,27 @@
 
 </div>
 
-## 为什么用它
+## 特性
 
-- **用你已登录的 Chrome。** 不迁移账号、不复制 Cookie，Agent 就是你日常浏览的那个身份。
-- **不抢你的窗口。** 一条消息一个轮次，标签收进折叠的 `✨` 分组；`round-end` 自动关闭并移除分组。
-- **人机边界清楚。** 遇到登录、验证码或高危操作，本轮分组会变橙、自动展开，工具栏图标出现 `✋` 角标；点「人工接管」，处理完点「交还 Agent」继续。
-- **不开放任意脚本。** 基于语义快照的角色 / 名称操作，不执行任意 JS；host 只走本地 socket。
+- **还是你那个 Chrome，登录状态都在** —— 不用再装一个浏览器，不用重新登录，也不用导 Cookie。你平时怎么用，它就怎么用。
+- **它在后台忙，你的窗口不受打扰** —— 每次任务的标签收在一个折叠起来的分组里，你可以继续做自己的事。任务结束，标签自动关掉，分组自动消失。
+- **需要你的时候，它会停下来等** —— 碰到验证码或要登录，它先停手，把页面交给你。你处理完点一下，它就接着往下做，不用从头再来；交接成没成功，它也会告诉你。
+- **它只是「用」网页，不往页面里塞自己的代码** —— 基于无障碍快照和原生输入，页面内只有固定的控制层。
+- **风控严的站，它会放慢到人的节奏** —— 淘宝、小红书、BOSS 直聘这类站点，它点击和输入都更接近真人，而不是机械地飞速操作。
 
 ## 安装
 
 需要 macOS、Linux 或 Windows、桌面 Chrome 120+、Node.js 22+。Windows 上的 native host 注册在当前用户 `HKCU` 下，不需要管理员权限。
+
+### Agent 安装（推荐）
+
+把下面这句话发给你正在用的 Agent（Claude Code、Codex、Cursor、Windsurf 等 MCP 客户端都可以）：
+
+> 阅读 https://github.com/lvhao/tab-ferre/blob/main/INSTALL.md，按里面的步骤帮我安装 TabFerre。
+
+Agent 会检查 Node、执行 `npx -y tab-ferre@latest setup`、注册它检测到的 MCP 客户端，并验证浏览器连接。你只需要在它把 Chrome 的「加载已解压的扩展程序」步骤交给你时确认一下。
+
+### 人工安装
 
 1. **安装本地程序**
 
@@ -55,11 +66,11 @@
 
 直接对 Agent 说人话：
 
-> 用 TabFerre 打开 X 和小红书，看看今天大家在聊什么，各总结三条。
+> 用 TabFerre 打开两篇咖啡资料，各总结三条；遇到登录就叫我。
 
 Agent 会：
 
-1. 在后台标签打开两个站点，收进同一个 `✨ 看看今天在聊什么` 分组；
+1. 在后台标签打开两个站点，收进同一个 `✨ 查咖啡资料` 分组；
 2. 快照页面，按元素引用点击和读取；
 3. 遇到验证码自动把标签交给你，需要登录时也会交给你；
 4. 结束后 `round-end` 关闭标签、移除分组。

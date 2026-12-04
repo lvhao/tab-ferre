@@ -4,13 +4,13 @@
 
 # TabFerre
 
-**Your agent browses in your own Chrome — in background tabs.**
+**Let your agent work in the Chrome you already use — and step in only where a human is needed.**
 
-No second browser, no stolen focus, no cookie export. Your agent opens, reads, clicks and fills; sign-in and CAPTCHAs come to you with one click.
+<a href="https://github.com/lvhao/tab-ferre/blob/main/assets/demo.mp4"><img src="https://raw.githubusercontent.com/lvhao/tab-ferre/main/assets/demo.gif" width="820" alt="TabFerre demo: background research tabs and a human handoff"></a>
 
-<a href="https://github.com/lvhao/tab-ferre/blob/main/assets/demo.mp4"><img src="https://raw.githubusercontent.com/lvhao/tab-ferre/main/assets/demo.gif" width="820" alt="TabFerre demo: working on X and Xiaohongshu"></a>
+<sub>10-second preview · 45-second full demo · click to view</sub>
 
-<sub>13-second preview · 48-second full demo · click to view</sub>
+<sub>The demo uses fictional sites and contains no real accounts or personal data.</sub>
 
 `macOS / Linux / Windows` · `Chrome 120+` · `Node.js 22+` · `MCP`
 
@@ -18,16 +18,27 @@ No second browser, no stolen focus, no cookie export. Your agent opens, reads, c
 
 </div>
 
-## Why TabFerre
+## Features
 
-- **Your Chrome, already signed in.** No profile migration, no cookie copy — the agent uses the identity you already browse with.
-- **Never steals focus.** One message = one round; its tabs live in a collapsed `✨` group, and `round-end` closes them and removes the group.
-- **A clear human boundary.** Sign-in, CAPTCHA or a risky write → the round group turns orange and expands, and the toolbar icon shows a `✋` badge; **Take over**, then **Hand back to agent** when you are done.
-- **No arbitrary scripts.** Actions use semantic snapshots by role / name, not JS evaluation; the host talks over a local socket only.
+- **Still your Chrome, still signed in.** No second browser to install, no signing in again, no cookies to export. It browses the way you already do.
+- **It works in the background, your window stays yours.** Each task's tabs sit in one collapsed group while you keep doing your own thing. When the task ends, the tabs close and the group disappears.
+- **When it needs you, it stops and waits.** On a CAPTCHA or a sign-in, it pauses and hands the page to you. Finish it, click once, and it carries on from where it was instead of starting over; it also tells you whether the handoff worked.
+- **It only uses the page — it never injects its own scripts.** It works through accessibility snapshots and native input; the only thing added to the page is TabFerre's fixed control layer.
+- **On strict sites, it slows down to a human pace.** On sites like Taobao, Xiaohongshu or BOSS Zhipin, clicks and typing are closer to a real person than to a machine racing through the page.
 
 ## Install
 
 Requires macOS, Linux or Windows, desktop Chrome 120+, Node.js 22+. On Windows, native-host registration is per user under `HKCU` and needs no administrator rights.
+
+### Agent install (recommended)
+
+Send this to your agent — Claude Code, Codex, Cursor, Windsurf or any connected MCP client:
+
+> Read https://github.com/lvhao/tab-ferre/blob/main/INSTALL.md and install TabFerre by following its steps.
+
+The agent checks Node, runs `npx -y tab-ferre@latest setup`, registers the MCP clients it finds and verifies the browser connection. You only confirm Chrome's **Load unpacked** step when the agent hands it to you.
+
+### Manual install
 
 1. **Install the local program**
 
@@ -55,7 +66,7 @@ Requires macOS, Linux or Windows, desktop Chrome 120+, Node.js 22+. On Windows, 
 
 Just ask your agent:
 
-> Use TabFerre to open X and Xiaohongshu, see what people are talking about today, and summarize three posts from each.
+> Use TabFerre to open two coffee research pages, summarize three points from each, and ask me if a login appears.
 
 The agent will:
 
