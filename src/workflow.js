@@ -13,7 +13,7 @@ import { webUrl } from './actions.js';
 import { home } from './config.js';
 import { codes, fail } from './errors.js';
 import { manyMaxTabs, rampWaves } from './many.js';
-import { REDACTED, redactDeep, redactError, redactText, redactUrl, sensitiveKey } from './redact.js';
+import { REDACTED, redactDeep, redactError, redactMaxDepth, redactText, redactUrl, sensitiveKey } from './redact.js';
 import { rawHrefsOf } from './workspace.js';
 import { profileOf } from './safety.js';
 
@@ -362,24 +362,54 @@ const body = text => {
   const redacted = redactText(text);
   return redacted.length > text.length ? redacted.slice(0, text.length) : redacted;
 };
-const project = (value, table) => {
+// Every schema adapter carries a depth and a `seen` set, mirroring `redactDeep`'s 12-layer
+// cap. A chain of nested schema objects (`read.read…`) that exceeds `redactMaxDepth` fails
+// closed to `REDACTED` instead of returning the original subtree or overflowing the stack.
+// `seen` adds on entry and deletes before returning (like `walk` in redact.js), so the same
+// object appearing twice in sibling positions stays legal and only a true cycle is redacted.
+// Each schema root object (the artifact, and every item of `reads`/`steps`/`errors`/
+// `sessions`/…) starts again at depth 0, so a valid item is never penalised for how deeply
+// the artifact around it nests. Only object-to-object hops inside a schema add a layer.
+//
+// `depth` is the layer the current object sits on, matching `walk`'s meaning: its field
+// values sit on `depth + 1`, so at `depth === redactMaxDepth` every field (including `ok`
+// and other protocol fields) fails closed exactly as `redactDeep` does for the same shape.
+const project = (value, table, depth = 0, seen = new WeakSet()) => {
+  if (depth > redactMaxDepth) return REDACTED;
   if (!value || typeof value !== 'object' || Array.isArray(value)) return redactDeep(value);
-  const copy = {};
-  for (const [key, item] of Object.entries(value)) {
-    // Raw hrefs never leave the workflow: `redactDeep` drops them, and this adapter must not
-    // resurrect them through the unknown-field fallback on an old artifact.
-    if (key === 'rawHrefs' || key === '_raws') continue;
-    let next;
-    if (Object.hasOwn(table, key)) next = table[key](item);
-    else if (sensitiveKey(key)) next = item == null ? item : REDACTED;
-    else next = redactDeep(item);
-    Object.defineProperty(copy, key, { value: next, enumerable: true, writable: true, configurable: true });
+  if (seen.has(value)) return REDACTED;
+  seen.add(value);
+  try {
+    const copy = {};
+    const fieldDepth = depth + 1;
+    for (const [key, item] of Object.entries(value)) {
+      // Raw hrefs never leave the workflow: `redactDeep` drops them, and this adapter must not
+      // resurrect them through the unknown-field fallback on an old artifact.
+      if (key === 'rawHrefs' || key === '_raws') continue;
+      let next;
+      if (fieldDepth > redactMaxDepth) next = REDACTED;
+      else if (Object.hasOwn(table, key)) next = table[key](item, depth, seen);
+      else if (sensitiveKey(key)) next = item == null ? item : REDACTED;
+      else next = redactDeep(item);
+      Object.defineProperty(copy, key, { value: next, enumerable: true, writable: true, configurable: true });
+    }
+    return copy;
+  } finally {
+    seen.delete(value);
   }
-  return copy;
 };
 
+// Array items are schema roots: each starts at depth 0 and shares the cycle set. A non-array
+// value is malformed and falls back to data-mode, which keeps its own 12-layer cap.
+const arrayOf = adapter => (value, depth, seen) => Array.isArray(value)
+  ? value.map(item => adapter(item, 0, seen))
+  : redactDeep(value);
+// A nested single object is one schema hop deeper.
+const nested = adapter => (value, depth, seen) => adapter(value, depth + 1, seen);
+
 // Cards and extract rows: `index`/`missing`/`valid` are structure; every other field is data.
-const redactRow = row => project(row, { index: keep, missing: keep, valid: keep });
+const rowTable = { index: keep, missing: keep, valid: keep };
+const redactRow = (row, depth = 0, seen = new WeakSet()) => project(row, rowTable, depth, seen);
 
 // A read item (`read_many.results[]`, a batch session, or its nested `read`): title/url/text
 // are page data, code/hasSecret/ok are protocol. `url`/`text` are strings by schema; a
@@ -388,66 +418,72 @@ const readTable = {
   title: value => redactText(value ?? ''),
   url: value => typeof value === 'string' ? redactUrl(value) : failClosed(value),
   text: body, snippet: value => redactText(value ?? ''), error: bounded,
-  read: value => redactReadItem(value),
+  read: (value, depth, seen) => redactReadItem(value, depth + 1, seen),
   ...keepFields(['code', 'hasSecret', 'ok', 'skipped', 'index', 'session', 'id', 'elapsedMs',
     'readyState', 'truncated', 'closed'])
 };
-function redactReadItem(item) { return project(item, readTable); }
+function redactReadItem(item, depth = 0, seen = new WeakSet()) { return project(item, readTable, depth, seen); }
 
 // A failure item is `{session, error, code}`; the session id is protocol, the text is data.
-const redactFailure = failure => project(failure, {
-  session: keep, code: keep, hasSecret: keep, error: bounded
-});
+const failureTable = { session: keep, code: keep, hasSecret: keep, error: bounded };
+const redactFailure = (failure, depth = 0, seen = new WeakSet()) => project(failure, failureTable, depth, seen);
 
 // A digest/phase/step error entry. `code`/`hasSecret` are the producer's protocol fields;
 // `error` is text; `details` is opaque and keeps its keys but redacts its values.
-const redactErrorEntry = entry => project(entry, {
+const errorEntryTable = {
   code: keep, hasSecret: keep, step: keep, type: keep, phase: keep, error: bounded,
-  failures: value => Array.isArray(value) ? value.map(redactFailure) : redactDeep(value),
+  failures: arrayOf(redactFailure),
   details: value => redactDeep(value)
-});
+};
+const redactErrorEntry = (entry, depth = 0, seen = new WeakSet()) => project(entry, errorEntryTable, depth, seen);
 
-const redactCleanup = cleanup => project(cleanup, {
-  failures: value => Array.isArray(value) ? value.map(redactFailure) : redactDeep(value),
+const cleanupTable = {
+  failures: arrayOf(redactFailure),
   ...keepFields(['policy', 'closed', 'failed', 'timedOut', 'skipped', 'kept'])
-});
+};
+const redactCleanup = (cleanup, depth = 0, seen = new WeakSet()) => project(cleanup, cleanupTable, depth, seen);
 
 // `steps[].result` has one shape per step type: a session id (open), extract rows, an
 // open_batch/read_batch/close_batch summary with sessions/results/failures, or a plain
 // action result.
-const redactResult = result => typeof result === 'string' ? result : project(result, {
+const resultTable = {
   error: bounded, details: value => redactDeep(value),
-  sessions: value => Array.isArray(value) ? value.map(redactReadItem) : redactDeep(value),
-  results: value => Array.isArray(value) ? value.map(redactReadItem) : redactDeep(value),
-  rows: value => Array.isArray(value) ? value.map(redactRow) : redactDeep(value),
-  failures: value => Array.isArray(value) ? value.map(redactFailure) : redactDeep(value),
-  cleanup: value => redactCleanup(value),
+  sessions: arrayOf(redactReadItem),
+  results: arrayOf(redactReadItem),
+  rows: arrayOf(redactRow),
+  failures: arrayOf(redactFailure),
+  cleanup: nested(redactCleanup),
   ...keepFields(['code', 'hasSecret', 'ok', 'partial', 'stopped', 'skipped', 'count', 'opened',
     'closed', 'failed', 'createdTabs', 'concurrency', 'elapsedMs', 'truncated', 'waitedMs',
     'roundId', 'round', 'policy', 'reason', 'errors'])
-});
+};
+const redactResult = (result, depth = 0, seen = new WeakSet()) => typeof result === 'string'
+  ? result : project(result, resultTable, depth, seen);
 
-const redactStep = step => project(step, {
-  error: bounded, result: value => redactResult(value),
+const stepTable = {
+  error: bounded, result: nested(redactResult),
   ...keepFields(['index', 'type', 'name', 'ok', 'durationMs', 'code', 'hasSecret'])
-});
+};
+const redactStep = (step, depth = 0, seen = new WeakSet()) => project(step, stepTable, depth, seen);
 
-const redactPhase = phase => project(phase, {
-  errors: value => Array.isArray(value) ? value.map(redactErrorEntry) : redactDeep(value),
+const phaseTable = {
+  errors: arrayOf(redactErrorEntry),
   ...keepFields(['name', 'type', 'startedAt', 'durationMs', 'ok', 'count', 'navigations',
     'concurrency', 'peakTabs', 'opened', 'failed', 'skipped', 'partial', 'closed', 'code',
     'hasSecret'])
-});
+};
+const redactPhase = (phase, depth = 0, seen = new WeakSet()) => project(phase, phaseTable, depth, seen);
 
 // Protocol-aware, idempotent artifact redaction: the full digest plus every step result.
-const redactArtifact = value => project(value, {
-  cards: item => Array.isArray(item) ? item.map(redactRow) : redactDeep(item),
-  reads: item => Array.isArray(item) ? item.map(redactReadItem) : redactDeep(item),
-  errors: item => Array.isArray(item) ? item.map(redactErrorEntry) : redactDeep(item),
-  phases: item => Array.isArray(item) ? item.map(redactPhase) : redactDeep(item),
-  steps: item => Array.isArray(item) ? item.map(redactStep) : redactDeep(item),
+const artifactTable = {
+  cards: arrayOf(redactRow),
+  reads: arrayOf(redactReadItem),
+  errors: arrayOf(redactErrorEntry),
+  phases: arrayOf(redactPhase),
+  steps: arrayOf(redactStep),
   ...keepFields(['code', 'hasSecret', 'ok', 'partial'])
-});
+};
+const redactArtifact = (value, depth = 0, seen = new WeakSet()) => project(value, artifactTable, depth, seen);
 
 // The artifact error envelope: the producer's `code`/`hasSecret` survive verbatim and the
 // opaque `details` is data-mode (so a `details.code` is redacted while the envelope `code`
@@ -1369,7 +1405,7 @@ export function createWorkflow({
           step: 0, phase: 'cleanup',
           error: `${cleanup.failed} tab(s) remain open after cleanup`,
           code: codes.ACTION_FAILED,
-          ...(cleanup.failures ? { failures: cleanup.failures.map(redactFailure) } : {})
+          ...(cleanup.failures ? { failures: cleanup.failures.map(item => redactFailure(item)) } : {})
         });
       }
       safety.resume(ownerId);
