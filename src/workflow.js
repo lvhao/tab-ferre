@@ -37,6 +37,10 @@ export const maxScrollPx = 4000;
 export const maxSnippetChars = 1200;
 export const runRetentionMs = 7 * 24 * 60 * 60 * 1000;
 export const runsDirName = 'runs';
+// Completed runs keep their digest in memory only while they are recent. A digest is bounded
+// (50 detail rows ≈ 75 KB), so 20 entries cap the retained window near 1.5 MB; an older run is
+// dropped from `active` and `status()` reads its artifact back from disk instead.
+export const retainedRunLimit = 20;
 
 const optional = spec => ({ ...spec, optional: true });
 const boundedInt = (minimum, maximum) => ({ type: 'integer', minimum, maximum });
@@ -617,8 +621,23 @@ export function createWorkflow({
 } = {}) {
   const runs = store || createRunStore({ stateDir, now });
   const active = new Map();
+  // Completion order, oldest first, of runs whose digest is final. Only a `done` entry ever
+  // enters this list, so the cap cannot evict a `running` one; the guard below keeps that true
+  // even if a future caller records a run before its state settles.
+  const finished = [];
   let pending = 0;
-  const cancelled = () => signal?.aborted === true;
+  const retainFinished = runId => {
+    if (finished.includes(runId)) return;
+    finished.push(runId);
+    while (finished.length > retainedRunLimit) {
+      // Drop the oldest entry that is actually done; a still-running run stays in `active` and
+      // out of the count, so the list can never grow past the cap in a stuck state.
+      const index = finished.findIndex(id => active.get(id)?.state === 'done');
+      if (index < 0) return;
+      active.delete(finished[index]);
+      finished.splice(index, 1);
+    }
+  };
   const abortError = () => Object.assign(new Error('Workflow cancelled'), { code: codes.STOPPED });
 
   async function run(args) {
@@ -795,7 +814,7 @@ export function createWorkflow({
         if (controller.signal.aborted) throw abortError();
         await Promise.race([
           sleep(milliseconds, { signal: controller.signal }),
-          new Promise((resolve, reject) => {
+          new Promise((_resolve, reject) => {
             if (controller.signal.aborted) { reject(abortError()); return; }
             controller.signal.addEventListener('abort', () => reject(abortError()), { once: true });
           })
@@ -1438,6 +1457,7 @@ export function createWorkflow({
       entry.status = digest.ok ? 'done' : 'partial';
       entry.digest = digest;
       pending--;
+      retainFinished(runId);
     }
     return digest;
     })();
@@ -1448,6 +1468,7 @@ export function createWorkflow({
           entry.status = 'failed';
           entry.digest = { ok: false, runId, state: 'failed', ...digestError(error) };
           pending--;
+          retainFinished(runId);
         }
       });
       return { ok: true, runId, state: 'running', status: 'running', budgetMs: definition.budgetMs };
@@ -1473,7 +1494,7 @@ export function createWorkflow({
     // The live digest is capped at three errors, but the artifact stores every error it
     // recorded (with the digest view applied). Re-slicing here dropped the fourth error on
     // read-back, so a status call after a restart told a different story than the live run.
-    const { steps, ...stored } = entry;
+    const { steps: _steps, ...stored } = entry;
     const errors = Array.isArray(stored.errors) ? stored.errors.map(digestEntry) : stored.errors;
     const phases = Array.isArray(stored.phases) ? stored.phases.map(digestPhase) : stored.phases;
     return { ok: true, state: 'done', ...stored, errors, phases };
