@@ -1449,14 +1449,57 @@ export class NativePage {
     };
   }
   // href/src come from attributes already in the DOM: no navigation, request or page script.
-  // Nodes without a live ref (text nodes) and values that fail URL sanitation are skipped.
-  async #attribute(entry, attribute) {
+  // DOM.getAttributes is not usable here: the protocol gives it a mandatory frontend
+  // `nodeId` and no `backendNodeId`, so calling it with the backend id we hold fails with
+  // -32602 on a real browser. DOM.describeNode does accept `backendNodeId` and returns the
+  // element's `attributes` as the same flat [name, value, ...] list, one call per ref.
+  // `depth: 0` keeps the reply to the node itself. A node that left the document makes it
+  // throw; it just gets no href/src.
+  async #described(entry) {
     try {
-      const result = await this.#callElement(entry, 'inspect', { kind: 'attr', attribute });
-      return typeof result?.value === 'string' ? result.value : null;
+      const { node } = await this.#send('DOM.describeNode', { backendNodeId: entry.backend, depth: 0 });
+      if (!node || !Array.isArray(node.attributes)) return null;
+      const attributes = new Map();
+      for (let index = 0; index + 1 < node.attributes.length; index += 2)
+        attributes.set(String(node.attributes[index]).toLowerCase(), String(node.attributes[index + 1]));
+      return { nodeName: String(node.nodeName || '').toUpperCase(), attributes };
     } catch {
       return null;
     }
+  }
+  // The old in-page `inspect` refused href/src on password, one-time-code, cc-* and file
+  // inputs (`protectedContent`). describeNode hands back the same attributes, so the same
+  // rule still holds without a second round trip.
+  #protectedInput({ nodeName, attributes }) {
+    if (nodeName !== 'INPUT' && nodeName !== 'TEXTAREA') return false;
+    const type = nodeName === 'INPUT' ? String(attributes.get('type') || '').toLowerCase() : '';
+    if (type === 'file') return true;
+    const autocomplete = String(attributes.get('autocomplete') || '').toLowerCase().split(/\s+/);
+    return type === 'password' || autocomplete.some(value =>
+      value === 'one-time-code' || value === 'current-password' || value === 'new-password' ||
+      value.startsWith('cc-'));
+  }
+  // Same value the in-page `inspect` returned for href/src: resolved against the document
+  // URL of the node's frame (so `#frag` and `?q` keep their path), credentials stripped and
+  // capped at the inspection limit. Unparsable stays as the raw string. The frame-tree URL is
+  // the closest thing to the page's `location.href` available without another round trip; a
+  // same-document pushState between the frame tree and this read can therefore differ.
+  #absoluteUrl(value, base) {
+    try {
+      const url = new URL(value, base);
+      url.username = '';
+      url.password = '';
+      return url.href.slice(0, 20000);
+    } catch {
+      return String(value).slice(0, 20000);
+    }
+  }
+  async #linkValue({ entry, attribute }) {
+    const described = await this.#described(entry);
+    if (!described || this.#protectedInput(described)) return null;
+    const raw = described.attributes.get(attribute);
+    if (raw === undefined) return null;
+    return sanitizeUrl(this.#absoluteUrl(raw, this.#frames.get(entry.frame)?.url || entry.origin));
   }
   async #snapshotLinks(nodes, refs, include) {
     const targets = [];
@@ -1470,9 +1513,8 @@ export class NativePage {
     let budget = snapshotLinkBudget, linksTruncated = false;
     for (let index = 0; index < targets.length && !linksTruncated; index += 8) {
       const batch = targets.slice(index, index + 8);
-      const values = await Promise.all(batch.map(({ entry, attribute }) => this.#attribute(entry, attribute)));
-      for (const [slot, raw] of values.entries()) {
-        const value = sanitizeUrl(raw);
+      const values = await Promise.all(batch.map(target => this.#linkValue(target)));
+      for (const [slot, value] of values.entries()) {
         if (!value) continue;
         if (value.length > budget) { linksTruncated = true; break; }
         budget -= value.length;
