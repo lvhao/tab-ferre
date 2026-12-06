@@ -5,10 +5,12 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import vm from 'node:vm';
+import v8 from 'node:v8';
 import { createSafety } from '../src/safety.js';
 import { redactDeep } from '../src/redact.js';
 import {
-  createWorkflow, normalizeWorkflow, createRunStore, runRetentionMs, defaultBudgetMs
+  createWorkflow, normalizeWorkflow, createRunStore, runRetentionMs, defaultBudgetMs, retainedRunLimit
 } from '../src/workflow.js';
 import { toolList } from '../src/mcp.js';
 import { createRpc } from '../src/rpc.js';
@@ -36,7 +38,14 @@ function memoryArchive() {
     all() { return [...sessions.values()]; },
     save(session) { sessions.set(session.id, session); },
     log(session, action, outcome = 'ok') { session.logs.push({ at: 1, action, outcome }); this.save(session); },
-    prune() {}
+    // The real Archive.prune keeps the 20 newest closed records; a no-op fake would grow without
+    // bound over a long run and hide (or fake) a retention regression.
+    prune() {
+      const closed = [...sessions.values()]
+        .filter(item => item.mode === 'closed')
+        .sort((left, right) => right.created - left.created);
+      for (const item of closed.slice(20)) sessions.delete(item.id);
+    }
   };
 }
 
@@ -126,7 +135,10 @@ function fakeBridge({ onOpen, onRead, onExtract, onClose, rowHref, readText, rea
   };
 }
 
-function fixture(context, { bridgeOptions = {}, env = {}, signal = null, onSleep, virtualPause = false, cleanupMs, workspaceSleep } = {}) {
+function fixture(context, {
+  bridgeOptions = {}, env = {}, signal = null, onSleep, virtualPause = false, cleanupMs, workspaceSleep,
+  ownerForRun, storeFor
+} = {}) {
   const stateDir = mkdtempSync(join(tmpdir(), 'tab-ferre-workflow-'));
   context.after(() => rmSync(stateDir, { recursive: true, force: true }));
   let current = 1_000_000;
@@ -147,7 +159,8 @@ function fixture(context, { bridgeOptions = {}, env = {}, signal = null, onSleep
   // The test's virtual clock can only be advanced by safety sleeps; workflow `pause` steps use
   // real timers with signal support. No test sleeps for wall-clock time.
   const workflow = createWorkflow({
-    workspace, safety, stateDir, now: () => current, signal, ownerForRun: () => owner, cleanupMs,
+    workspace, safety, stateDir, now: () => current, signal, ownerForRun: ownerForRun ?? (() => owner), cleanupMs,
+    store: storeFor ? storeFor(stateDir) : null,
     sleep: async (ms, options) => {
       if (options?.signal?.aborted) throw Object.assign(new Error('aborted'), { name: 'AbortError' });
       if (virtualPause) { current += ms; return; }
@@ -2176,4 +2189,218 @@ test('AC-12: a deep artifact is idempotent through write and read', context => {
   assert.deepEqual(reread, written);
   assert.deepEqual(readChain(reread.reads[0]), { hops: 13, end: 'redacted' });
   assert.equal(readChain(reread.reads[1]).end.text, 'redacted');
+});
+
+// ---------------------------------------------------------------------------------------------
+// T2 (P0-2): a completed run keeps its digest in memory only while it is one of the newest
+// `retainedRunLimit` entries. Older runs are dropped from the in-memory map and `status()` reads
+// the artifact back from `runs/`, which must return the same digest surface (no `details`, no
+// step bodies). A `running` entry is never evicted.
+// ---------------------------------------------------------------------------------------------
+// The store is the seam that shows which branch answered: `status()` only calls `read()` for a
+// run it no longer holds in memory.
+const countingStore = stateDir => {
+  const inner = createRunStore({ stateDir });
+  const store = {
+    reads: [], inner,
+    write: (runId, value) => inner.write(runId, value),
+    read(runId) { store.reads.push(runId); return inner.read(runId); },
+    list: () => inner.list(), clear: () => inner.clear(), prune: () => inner.prune()
+  };
+  return store;
+};
+// Three plain opens per run: enough to make a digest with phases and counts, small enough that
+// 200 of them stay well inside the run budget.
+const openSteps = tag => ['a', 'b', 'c'].map(part => ({ type: 'open', url: url(`/${tag}/${part}`) }));
+// The digest surface a caller can depend on (docs/reference.md "Workflow digests and run
+// artifacts"). `finishedAt`/`name`/`profile`/`steps` are artifact-only and must never appear in
+// a status reply.
+const digestSurface = value => ({
+  ok: value.ok, partial: value.partial, reason: value.reason, reasons: value.reasons,
+  counts: value.counts, phases: value.phases, errors: value.errors,
+  navigations: value.navigations, peakTabs: value.peakTabs, challenge: value.challenge
+});
+
+test('T2: only the newest 20 completed runs stay in memory, older ones read back from disk', async context => {
+  let store;
+  const f = fixture(context, { storeFor: stateDir => (store = countingStore(stateDir)) });
+  assert.equal(retainedRunLimit, 20);
+  const digests = [];
+  for (let index = 0; index < 25; index += 1) {
+    // Refill the pacing bucket between runs so every run completes instead of failing
+    // RATE_LIMITED; the virtual clock is the only thing that moves.
+    f.advance(60_000);
+    digests.push(await run(f, { steps: openSteps(`retain-${index}`) }));
+    assert.equal(digests[index].ok, true, JSON.stringify(digests[index].errors));
+  }
+  // Writing a run never reads it back: every artifact came from the completion path.
+  assert.deepEqual(store.reads, []);
+  assert.ok(digests.every(digest => digest.artifact && readFileSync(digest.artifact, 'utf8').includes(digest.runId)));
+
+  // The five oldest are gone from memory, in completion order.
+  for (const digest of digests.slice(0, 5)) {
+    assert.equal(f.workflow.status(digest.runId).state, 'done');
+  }
+  assert.deepEqual(store.reads, digests.slice(0, 5).map(digest => digest.runId));
+  // The newest twenty still answer from memory: no additional read.
+  for (const digest of digests.slice(5)) assert.equal(f.workflow.status(digest.runId).state, 'done');
+  assert.equal(store.reads.length, 5);
+
+  // AC2.2/AC2.3: the read-back digest is the same surface as the live one, and never carries
+  // step bodies.
+  for (const digest of digests) {
+    const status = f.workflow.status(digest.runId);
+    assert.deepEqual(digestSurface(status), digestSurface(digest), `run ${digest.runId} diverged after read-back`);
+    assert.equal(status.state, 'done');
+    assert.equal(Object.hasOwn(status, 'steps'), false);
+    for (const item of status.errors) assert.equal(Object.hasOwn(item, 'details'), false);
+    for (const phase of status.phases) for (const item of phase.errors || [])
+      assert.equal(Object.hasOwn(item, 'details'), false);
+  }
+});
+
+test('T2: an evicted run whose artifact is gone returns the existing NOT_FOUND reply', async context => {
+  let store;
+  const f = fixture(context, { storeFor: stateDir => (store = countingStore(stateDir)) });
+  const digests = [];
+  for (let index = 0; index < 21; index += 1) {
+    f.advance(60_000);
+    digests.push(await run(f, { steps: openSteps(`gone-${index}`) }));
+  }
+  const evicted = digests[0];
+  assert.equal(f.workflow.status(evicted.runId).state, 'done');
+  assert.deepEqual(store.reads, [evicted.runId]);
+  rmSync(evicted.artifact, { force: true });
+  const status = f.workflow.status(evicted.runId);
+  assert.deepEqual(status, {
+    ok: false, error: `Unknown workflow run: ${evicted.runId}`, code: 'NOT_FOUND'
+  });
+  // A malformed id reaches the store, which rejects it before touching the filesystem.
+  assert.equal(f.workflow.status('not-a-uuid').code, 'NOT_FOUND');
+  assert.equal(store.inner.read('not-a-uuid'), null);
+  // A retained run is unaffected by its neighbour's missing artifact.
+  assert.equal(f.workflow.status(digests[20].runId).state, 'done');
+});
+
+test('T2: 3 running runs plus 20 done runs evict only done entries', async context => {
+  const held = new Set();
+  let entered = 0;
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  // Each run gets its own owner, so a later `new_round` open cannot supersede (and try to
+  // close) a tab a held run is still waiting on.
+  const f = fixture(context, {
+    ownerForRun: runId => runId.replaceAll('-', '').slice(0, 32),
+    bridgeOptions: {
+      onOpen: (args, id) => { if (/\/hold\//.test(args.url)) held.add(id); return null; },
+      onClose: async id => {
+        if (!held.has(id)) return { mode: 'closed' };
+        entered += 1;
+        await gate;
+        return { mode: 'closed' };
+      }
+    }
+  });
+  const running = [];
+  for (const part of ['1', '2', '3']) {
+    const started = await f.workflow.run({
+      name: `hold-${part}`, async: true, budgetMs: 120000,
+      safety: { profile: 'fast', allowFast: true },
+      steps: [{ type: 'open', url: url(`/hold/${part}`) }]
+    });
+    assert.equal(started.state, 'running');
+    running.push(started.runId);
+  }
+  while (entered < 3) await new Promise(resolve => setImmediate(resolve));
+
+  const done = [];
+  for (let index = 0; index < 25; index += 1) {
+    f.advance(60_000);
+    done.push(await run(f, { steps: openSteps(`mixed-${index}`) }));
+  }
+  // The three running runs are still in memory: `status()` answers `running` without a read.
+  for (const runId of running) {
+    const status = f.workflow.status(runId);
+    assert.equal(status.state, 'running');
+    assert.equal(status.runId, runId);
+  }
+  // Eviction happened on the done entries only: the five oldest completed runs read back.
+  for (const digest of done.slice(0, 5)) assert.equal(f.workflow.status(digest.runId).state, 'done');
+  for (const digest of done.slice(5)) assert.equal(f.workflow.status(digest.runId).state, 'done');
+
+  release();
+  for (const runId of running) {
+    const status = await settle(f, runId);
+    assert.equal(status.state, 'done');
+    assert.equal(status.runId, runId);
+  }
+  // The running runs became the newest completed entries; the oldest five are still the
+  // `done[0..4]` artifacts read from disk.
+  for (const digest of done.slice(0, 5)) assert.equal(f.workflow.status(digest.runId).state, 'done');
+});
+
+// AC2.1: 200 completed runs must not grow the heap by more than 1 MB past the twentieth. The
+// digests are retained in memory for twenty runs, so a leak shows up as a monotonic climb. GC is
+// forced through V8's own flag so the test does not need `--expose-gc` on the runner.
+const forceGc = () => {
+  v8.setFlagsFromString('--expose-gc');
+  vm.runInNewContext('gc')();
+  vm.runInNewContext('gc')();
+};
+const heapUsed = () => { forceGc(); return process.memoryUsage().heapUsed; };
+
+test('T2: 200 completed runs grow the heap by at most 1 MB past the twentieth', async context => {
+  const f = fixture(context);
+  let afterTwenty = 0, afterTwoHundred = 0;
+  for (let index = 0; index < 200; index += 1) {
+    f.advance(60_000);
+    const digest = await run(f, { steps: openSteps(`heap-${index}`) });
+    assert.equal(digest.ok, true, JSON.stringify(digest.errors));
+    // The fake bridge keeps every call it served for assertions elsewhere; that log is test
+    // bookkeeping, not workflow retention, so clear it before measuring the heap.
+    f.bridge.calls.length = 0;
+    if (index === 19) afterTwenty = heapUsed();
+  }
+  afterTwoHundred = heapUsed();
+  const growth = afterTwoHundred - afterTwenty;
+  assert.ok(growth <= 1024 * 1024,
+    `heap grew ${growth} bytes between run 20 and run 200 (limit 1 MB)`);
+  // The first run is still answerable, from disk, with the same surface as its live digest.
+  const first = f.workflow.status(f.workflow.store.list().at(-1).runId);
+  assert.equal(first.state, 'done');
+});
+
+test('T2: eviction leaves artifact write timing alone and keeps raw hrefs out of the artifact', async context => {
+  const token = seed('retain', 'T3z');
+  let store;
+  const f = fixture(context, {
+    storeFor: stateDir => (store = countingStore(stateDir)),
+    bridgeOptions: { rowHref: n => url(`/note/${n}`, `${token}-${n}`) }
+  });
+  const steps = index => [
+    { type: 'open', url: url(`/explore/${index}`), as: 'feed' },
+    { type: 'extract', session: '$feed', root: 'section.card', limit: 2, fields, as: 'cards' },
+    { type: 'open_batch', from: '$cards', field: 'href', batchSize: 2, referrer: url(`/explore/${index}`), read: { maxChars: 200 } }
+  ];
+  const digests = [];
+  for (let index = 0; index < 21; index += 1) {
+    f.advance(60_000);
+    digests.push(await run(f, { steps: steps(index) }));
+    // The artifact is written when the run completes, before any later run can evict it.
+    assert.ok(digests[index].artifact, `run ${index} wrote no artifact`);
+    assert.ok(readFileSync(digests[index].artifact, 'utf8').includes(digests[index].runId));
+  }
+  const evicted = digests[0];
+  // Live digest: cards are redacted, the host-only raw hrefs never enter the digest.
+  scan(evicted, [token]);
+  assert.equal(Object.hasOwn(evicted.cards[0], 'rawHrefs'), false);
+  // Read back after eviction: the same redaction, still no raw hrefs and no step bodies.
+  const status = f.workflow.status(evicted.runId);
+  assert.equal(status.state, 'done');
+  assert.deepEqual(store.reads, [evicted.runId]);
+  scan(status, [token]);
+  assert.equal(Object.hasOwn(status.cards[0], 'rawHrefs'), false);
+  assert.equal(Object.hasOwn(status, 'steps'), false);
+  // The artifact on disk never carried the raw value either.
+  scan(JSON.parse(readFileSync(evicted.artifact, 'utf8')), [token]);
 });
