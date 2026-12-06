@@ -257,3 +257,64 @@ test('snapshot href/src stay within the 64 KiB budget and report linksTruncated'
   assert.equal(snap.linksTruncated, true);
   assert.ok(snap.nodes.filter(node => node.role === 'link' && node.href === undefined).length >= 8);
 });
+
+// AC3.1/AC3.4: one DOM.getAttributes per ref replaces resolveNode+callFunctionOn+releaseObject.
+// The counts are asserted, not just the values, so a regression back to the three-call path
+// fails here even though every href would still be correct.
+test('snapshot include costs one CDP call per link and leaves the plain snapshot at six', async context => {
+  const anchors = Array.from({ length:200 }, (_, index) => `<a href="/n${index}">Note ${index}</a>`).join('');
+  const f = fixture(context, anchors);
+  const snap = await f.page.snapshot(f.identity(), true, { include:['href'] });
+  assert.equal(snap.nodes.filter(node => typeof node.href === 'string').length, 200);
+  assert.ok(f.cdp.calls.length <= 210, `expected <= 210 CDP calls, got ${f.cdp.calls.length}`);
+  assert.equal(f.cdp.calls.filter(call => call.method === 'DOM.getAttributes').length, 200);
+  assert.equal(f.cdp.calls.filter(call => call.method === 'DOM.resolveNode').length, 0,
+    'no per-node resolveNode is left behind');
+  assert.equal(f.cdp.calls.filter(call => call.method === 'Runtime.callFunctionOn').length, 1,
+    'the only callFunctionOn is the challenge probe');
+  assert.equal(f.cdp.calls.filter(call => call.method === 'Runtime.releaseObject').length, 1);
+  f.cdp.calls.length = 0;
+  const plain = await f.page.snapshot(f.identity(), true, {});
+  assert.equal(f.cdp.calls.length, 6, 'snapshot without include keeps its six calls');
+  assert.ok(plain.nodes.every(node => node.href === undefined));
+});
+
+// AC3.3 plus the failure row of the matrix: a ref whose backend node is gone makes
+// DOM.getAttributes throw. That node gets no href key at all and its siblings are unaffected;
+// the rest of the page, including a later image src, is still filled in.
+test('a node removed after the snapshot is skipped without affecting the other links', async context => {
+  const f = fixture(context, `<a href="/keep">Keep</a><a href="/gone">Gone</a><a href="#frag">Frag</a>
+    <img alt="Pic" src="/pic.png">`);
+  const removed = f.win.document.querySelector('a[href="/gone"]');
+  const backend = f.cdp.backend(removed);
+  const send = f.cdp.send;
+  f.cdp.send = async (method, args) => {
+    if (method === 'DOM.getAttributes' && args.backendNodeId === backend) throw new Error('Could not find node');
+    return send(method, args);
+  };
+  const page = new NativePage(f.cdp.send, f.verify, f.win.location.origin);
+  const snap = await page.snapshot(f.identity(), true, { include:['href', 'src'] });
+  const byName = name => snap.nodes.find(node => node.name === name);
+  assert.equal('href' in byName('Gone'), false, 'a removed node gets no href key, not undefined');
+  assert.equal(byName('Keep').href, 'https://fixture.test/keep');
+  assert.equal(byName('Frag').href, 'https://fixture.test/#frag', 'a bare fragment keeps the page path');
+  assert.equal(byName('Pic').src, 'https://fixture.test/pic.png');
+  assert.equal(snap.linksTruncated, undefined);
+});
+
+// The role split decides which attribute is fetched, so a page with both kinds asks each
+// node for exactly one attribute: links never read src and images never read href.
+test('include=[href,src] reads one attribute per node by role', async context => {
+  const f = fixture(context, `<a href="/link" src="/not-read">Link</a>
+    <img alt="Image" src="/image.png" href="/not-read-either"><a>No href</a>`);
+  const snap = await f.page.snapshot(f.identity(), true, { include:['href', 'src'] });
+  const byName = name => snap.nodes.find(node => node.name === name);
+  assert.equal(byName('Link').href, 'https://fixture.test/link');
+  assert.equal('src' in byName('Link'), false);
+  assert.equal(byName('Image').src, 'https://fixture.test/image.png');
+  assert.equal('href' in byName('Image'), false);
+  assert.equal('href' in byName('No href'), false);
+  const asked = f.cdp.calls.filter(call => call.method === 'DOM.getAttributes');
+  assert.equal(asked.length, 3, 'one call per ref, including the anchor without href');
+  assert.equal(new Set(asked.map(call => call.args.backendNodeId)).size, 3, 'each ref is read once');
+});

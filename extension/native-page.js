@@ -1449,14 +1449,40 @@ export class NativePage {
     };
   }
   // href/src come from attributes already in the DOM: no navigation, request or page script.
-  // Nodes without a live ref (text nodes) and values that fail URL sanitation are skipped.
-  async #attribute(entry, attribute) {
+  // One DOM.getAttributes per ref replaces resolveNode+callFunctionOn+releaseObject: the
+  // attribute list is read straight off the backend node, and the absolute URL the old
+  // in-page `inspect` computed is reproduced here so sanitizeUrl sees the same input.
+  // A node that left the document makes getAttributes throw; it just gets no href/src.
+  async #attributes(entry) {
     try {
-      const result = await this.#callElement(entry, 'inspect', { kind: 'attr', attribute });
-      return typeof result?.value === 'string' ? result.value : null;
+      const { attributes } = await this.#send('DOM.getAttributes', { backendNodeId: entry.backend });
+      if (!Array.isArray(attributes)) return null;
+      const values = new Map();
+      for (let index = 0; index + 1 < attributes.length; index += 2)
+        values.set(String(attributes[index]).toLowerCase(), String(attributes[index + 1]));
+      return values;
     } catch {
       return null;
     }
+  }
+  // Same value the in-page `inspect` returned for href/src: resolved against the document
+  // URL of the node's frame (so `#frag` and `?q` keep their path), credentials stripped and
+  // capped at the inspection limit. Unparsable stays as the raw string.
+  #absoluteUrl(value, base) {
+    try {
+      const url = new URL(value, base);
+      url.username = '';
+      url.password = '';
+      return url.href.slice(0, 20000);
+    } catch {
+      return String(value).slice(0, 20000);
+    }
+  }
+  async #linkValue({ entry, attribute }) {
+    const attributes = await this.#attributes(entry);
+    const raw = attributes?.get(attribute);
+    if (raw === undefined) return null;
+    return sanitizeUrl(this.#absoluteUrl(raw, this.#frames.get(entry.frame)?.url || entry.origin));
   }
   async #snapshotLinks(nodes, refs, include) {
     const targets = [];
@@ -1470,9 +1496,8 @@ export class NativePage {
     let budget = snapshotLinkBudget, linksTruncated = false;
     for (let index = 0; index < targets.length && !linksTruncated; index += 8) {
       const batch = targets.slice(index, index + 8);
-      const values = await Promise.all(batch.map(({ entry, attribute }) => this.#attribute(entry, attribute)));
-      for (const [slot, raw] of values.entries()) {
-        const value = sanitizeUrl(raw);
+      const values = await Promise.all(batch.map(target => this.#linkValue(target)));
+      for (const [slot, value] of values.entries()) {
         if (!value) continue;
         if (value.length > budget) { linksTruncated = true; break; }
         budget -= value.length;

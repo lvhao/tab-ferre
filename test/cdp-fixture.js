@@ -150,6 +150,13 @@ export function cdpFixture(win) {
       if (!elements.has(args.backendNodeId)) throw new Error('Could not find node');
       return { object:{ objectId:`element-${args.backendNodeId}` } };
     }
+    if (method === 'DOM.getAttributes') {
+      const element = elements.get(args.backendNodeId);
+      if (!element) throw new Error('Could not find node');
+      const attributes = [];
+      for (const item of element.attributes || []) attributes.push(item.name, item.value);
+      return { attributes };
+    }
     if (method === 'Runtime.evaluate') {
       if (args.expression !== 'globalThis') throw new Error(`Unexpected fixed expression: ${args.expression}`);
       const contextId = args.contextId ?? 7;
