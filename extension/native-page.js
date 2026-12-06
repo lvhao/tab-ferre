@@ -1449,25 +1449,41 @@ export class NativePage {
     };
   }
   // href/src come from attributes already in the DOM: no navigation, request or page script.
-  // One DOM.getAttributes per ref replaces resolveNode+callFunctionOn+releaseObject: the
-  // attribute list is read straight off the backend node, and the absolute URL the old
-  // in-page `inspect` computed is reproduced here so sanitizeUrl sees the same input.
-  // A node that left the document makes getAttributes throw; it just gets no href/src.
-  async #attributes(entry) {
+  // DOM.getAttributes is not usable here: the protocol gives it a mandatory frontend
+  // `nodeId` and no `backendNodeId`, so calling it with the backend id we hold fails with
+  // -32602 on a real browser. DOM.describeNode does accept `backendNodeId` and returns the
+  // element's `attributes` as the same flat [name, value, ...] list, one call per ref.
+  // `depth: 0` keeps the reply to the node itself. A node that left the document makes it
+  // throw; it just gets no href/src.
+  async #described(entry) {
     try {
-      const { attributes } = await this.#send('DOM.getAttributes', { backendNodeId: entry.backend });
-      if (!Array.isArray(attributes)) return null;
-      const values = new Map();
-      for (let index = 0; index + 1 < attributes.length; index += 2)
-        values.set(String(attributes[index]).toLowerCase(), String(attributes[index + 1]));
-      return values;
+      const { node } = await this.#send('DOM.describeNode', { backendNodeId: entry.backend, depth: 0 });
+      if (!node || !Array.isArray(node.attributes)) return null;
+      const attributes = new Map();
+      for (let index = 0; index + 1 < node.attributes.length; index += 2)
+        attributes.set(String(node.attributes[index]).toLowerCase(), String(node.attributes[index + 1]));
+      return { nodeName: String(node.nodeName || '').toUpperCase(), attributes };
     } catch {
       return null;
     }
   }
+  // The old in-page `inspect` refused href/src on password, one-time-code, cc-* and file
+  // inputs (`protectedContent`). describeNode hands back the same attributes, so the same
+  // rule still holds without a second round trip.
+  #protectedInput({ nodeName, attributes }) {
+    if (nodeName !== 'INPUT' && nodeName !== 'TEXTAREA') return false;
+    const type = nodeName === 'INPUT' ? String(attributes.get('type') || '').toLowerCase() : '';
+    if (type === 'file') return true;
+    const autocomplete = String(attributes.get('autocomplete') || '').toLowerCase().split(/\s+/);
+    return type === 'password' || autocomplete.some(value =>
+      value === 'one-time-code' || value === 'current-password' || value === 'new-password' ||
+      value.startsWith('cc-'));
+  }
   // Same value the in-page `inspect` returned for href/src: resolved against the document
   // URL of the node's frame (so `#frag` and `?q` keep their path), credentials stripped and
-  // capped at the inspection limit. Unparsable stays as the raw string.
+  // capped at the inspection limit. Unparsable stays as the raw string. The frame-tree URL is
+  // the closest thing to the page's `location.href` available without another round trip; a
+  // same-document pushState between the frame tree and this read can therefore differ.
   #absoluteUrl(value, base) {
     try {
       const url = new URL(value, base);
@@ -1479,8 +1495,9 @@ export class NativePage {
     }
   }
   async #linkValue({ entry, attribute }) {
-    const attributes = await this.#attributes(entry);
-    const raw = attributes?.get(attribute);
+    const described = await this.#described(entry);
+    if (!described || this.#protectedInput(described)) return null;
+    const raw = described.attributes.get(attribute);
     if (raw === undefined) return null;
     return sanitizeUrl(this.#absoluteUrl(raw, this.#frames.get(entry.frame)?.url || entry.origin));
   }

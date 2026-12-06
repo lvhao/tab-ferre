@@ -1,5 +1,14 @@
 // A protocol fixture, not a replacement for Chrome's accessibility engine.
 // Unit tests can supply AX trees directly; system tests use a small DOM fixture.
+// A CDP error as Chrome's generated bindings produce it: a protocol error code plus the
+// BINDINGS message, so a caller can tell "bad arguments" from "node is gone".
+function protocolError(data, code = -32602) {
+  const error = new Error('Invalid parameters');
+  error.code = code;
+  error.data = data;
+  return error;
+}
+
 export function cdpFixture(win) {
   const ids = new WeakMap(), elements = new Map(), calls = [], contexts = new Map(), contextWindows = new Map();
   const trees = new Map(), owners = new Map(), frames = new Map();
@@ -138,9 +147,19 @@ export function cdpFixture(win) {
       return { nodeId:node ? `node-${id(node)}` : 0 };
     }
     if (method === 'DOM.describeNode') {
-      const backendNodeId = Number(String(args.nodeId).replace(/^node-/, ''));
-      if (!elements.has(backendNodeId)) throw new Error('Could not find node');
-      return { node:{ backendNodeId } };
+      // The protocol accepts nodeId, backendNodeId or objectId, and all three are optional
+      // individually; exactly one identifies the node. Attributes come back on `node` as the
+      // flat [name, value, ...] list, and `depth` bounds the children.
+      let backendNodeId;
+      if (args.backendNodeId !== undefined) backendNodeId = args.backendNodeId;
+      else if (args.nodeId !== undefined) backendNodeId = Number(String(args.nodeId).replace(/^node-/, ''));
+      else throw protocolError('Failed to deserialize params.backendNodeId - BINDINGS: mandatory field missing');
+      const element = elements.get(backendNodeId);
+      if (!element) throw new Error('Could not find node');
+      const attributes = [];
+      for (const item of element.attributes || []) attributes.push(item.name, item.value);
+      return { node:{ backendNodeId, nodeId:`node-${backendNodeId}`, nodeType:1,
+        nodeName:String(element.tagName || element.nodeName || '').toUpperCase(), attributes } };
     }
     if (method === 'DOM.getFrameOwner') {
       if (!owners.has(args.frameId)) throw new Error('Frame owner unavailable');
@@ -151,7 +170,13 @@ export function cdpFixture(win) {
       return { object:{ objectId:`element-${args.backendNodeId}` } };
     }
     if (method === 'DOM.getAttributes') {
-      const element = elements.get(args.backendNodeId);
+      // Protocol shape: getAttributes takes a mandatory frontend `nodeId` and no
+      // backendNodeId. A caller that passes only the backend id is rejected the way Chrome's
+      // generated dispatcher rejects it, so an implementation that guesses wrong fails here
+      // instead of quietly returning nothing.
+      if (!('nodeId' in args) || args.nodeId === undefined)
+        throw protocolError('Failed to deserialize params.nodeId - BINDINGS: mandatory field missing');
+      const element = elements.get(Number(String(args.nodeId).replace(/^node-/, '')));
       if (!element) throw new Error('Could not find node');
       const attributes = [];
       for (const item of element.attributes || []) attributes.push(item.name, item.value);

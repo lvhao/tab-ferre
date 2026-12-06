@@ -258,16 +258,26 @@ test('snapshot href/src stay within the 64 KiB budget and report linksTruncated'
   assert.ok(snap.nodes.filter(node => node.role === 'link' && node.href === undefined).length >= 8);
 });
 
-// AC3.1/AC3.4: one DOM.getAttributes per ref replaces resolveNode+callFunctionOn+releaseObject.
+// AC3.1/AC3.4: one DOM.describeNode per ref replaces resolveNode+callFunctionOn+releaseObject.
 // The counts are asserted, not just the values, so a regression back to the three-call path
 // fails here even though every href would still be correct.
-test('snapshot include costs one CDP call per link and leaves the plain snapshot at six', async context => {
+test('snapshot include costs one DOM.describeNode per link and leaves the plain snapshot at six', async context => {
   const anchors = Array.from({ length:200 }, (_, index) => `<a href="/n${index}">Note ${index}</a>`).join('');
   const f = fixture(context, anchors);
   const snap = await f.page.snapshot(f.identity(), true, { include:['href'] });
   assert.equal(snap.nodes.filter(node => typeof node.href === 'string').length, 200);
   assert.ok(f.cdp.calls.length <= 210, `expected <= 210 CDP calls, got ${f.cdp.calls.length}`);
-  assert.equal(f.cdp.calls.filter(call => call.method === 'DOM.getAttributes').length, 200);
+  const described = f.cdp.calls.filter(call => call.method === 'DOM.describeNode');
+  assert.equal(described.length, 200);
+  // Anchored on the protocol, not on the fixture: DOM.getAttributes only accepts a frontend
+  // `nodeId` (no backendNodeId), so passing the backend id we hold would be rejected with
+  // -32602 by a real browser. The node has to be reached through describeNode's backendNodeId.
+  assert.equal(f.cdp.calls.filter(call => call.method === 'DOM.getAttributes').length, 0,
+    'DOM.getAttributes takes nodeId only; the backend id cannot be used there');
+  for (const call of described) {
+    assert.equal(typeof call.args.backendNodeId, 'number', 'describeNode is addressed by backendNodeId');
+    assert.equal('nodeId' in call.args, false, 'no frontend nodeId round trip is needed');
+  }
   assert.equal(f.cdp.calls.filter(call => call.method === 'DOM.resolveNode').length, 0,
     'no per-node resolveNode is left behind');
   assert.equal(f.cdp.calls.filter(call => call.method === 'Runtime.callFunctionOn').length, 1,
@@ -279,8 +289,26 @@ test('snapshot include costs one CDP call per link and leaves the plain snapshot
   assert.ok(plain.nodes.every(node => node.href === undefined));
 });
 
+// The fixture must answer like the browser, not like the implementation. Chrome's generated
+// bindings reject DOM.getAttributes without the mandatory nodeId, so the fixture does too;
+// this pins that so a future change cannot quietly widen it to accept backendNodeId and let a
+// broken call pass. Same for describeNode, which does accept backendNodeId.
+test('the CDP fixture answers DOM.getAttributes and DOM.describeNode like the protocol', async context => {
+  const f = fixture(context, '<a href="/one">One</a>');
+  const backend = f.cdp.backend(f.win.document.querySelector('a'));
+  await assert.rejects(f.cdp.send('DOM.getAttributes', { backendNodeId:backend }),
+    error => error.code === -32602 && /params\.nodeId/.test(error.data));
+  const { attributes } = await f.cdp.send('DOM.getAttributes', { nodeId:`node-${backend}` });
+  assert.deepEqual(attributes, ['href', '/one']);
+  const { node } = await f.cdp.send('DOM.describeNode', { backendNodeId:backend });
+  assert.equal(node.backendNodeId, backend);
+  assert.deepEqual(node.attributes, ['href', '/one']);
+  await assert.rejects(f.cdp.send('DOM.describeNode', {}),
+    error => error.code === -32602 && /params\.backendNodeId/.test(error.data));
+});
+
 // AC3.3 plus the failure row of the matrix: a ref whose backend node is gone makes
-// DOM.getAttributes throw. That node gets no href key at all and its siblings are unaffected;
+// DOM.describeNode throw. That node gets no href key at all and its siblings are unaffected;
 // the rest of the page, including a later image src, is still filled in.
 test('a node removed after the snapshot is skipped without affecting the other links', async context => {
   const f = fixture(context, `<a href="/keep">Keep</a><a href="/gone">Gone</a><a href="#frag">Frag</a>
@@ -289,7 +317,7 @@ test('a node removed after the snapshot is skipped without affecting the other l
   const backend = f.cdp.backend(removed);
   const send = f.cdp.send;
   f.cdp.send = async (method, args) => {
-    if (method === 'DOM.getAttributes' && args.backendNodeId === backend) throw new Error('Could not find node');
+    if (method === 'DOM.describeNode' && args.backendNodeId === backend) throw new Error('Could not find node');
     return send(method, args);
   };
   const page = new NativePage(f.cdp.send, f.verify, f.win.location.origin);
@@ -302,8 +330,8 @@ test('a node removed after the snapshot is skipped without affecting the other l
   assert.equal(snap.linksTruncated, undefined);
 });
 
-// The role split decides which attribute is fetched, so a page with both kinds asks each
-// node for exactly one attribute: links never read src and images never read href.
+// The role split decides which attribute is read, so a page with both kinds asks each node
+// for exactly one attribute: links never read src and images never read href.
 test('include=[href,src] reads one attribute per node by role', async context => {
   const f = fixture(context, `<a href="/link" src="/not-read">Link</a>
     <img alt="Image" src="/image.png" href="/not-read-either"><a>No href</a>`);
@@ -314,7 +342,26 @@ test('include=[href,src] reads one attribute per node by role', async context =>
   assert.equal(byName('Image').src, 'https://fixture.test/image.png');
   assert.equal('href' in byName('Image'), false);
   assert.equal('href' in byName('No href'), false);
-  const asked = f.cdp.calls.filter(call => call.method === 'DOM.getAttributes');
+  const asked = f.cdp.calls.filter(call => call.method === 'DOM.describeNode' && call.args.backendNodeId);
   assert.equal(asked.length, 3, 'one call per ref, including the anchor without href');
   assert.equal(new Set(asked.map(call => call.args.backendNodeId)).size, 3, 'each ref is read once');
+});
+
+// The old in-page `inspect attr` refused href/src on password, one-time-code, cc-* and file
+// inputs. Reading attributes over CDP must keep that boundary, or `include` becomes a way
+// around the human-control rule that `get value` still enforces.
+test('protected inputs keep their href/src behind human control', async context => {
+  const f = fixture(context, `
+    <input type="password" role="link" aria-label="Password link" href="/reset/secret">
+    <input type="file" role="link" aria-label="Upload" href="/upload-target">
+    <input autocomplete="one-time-code" role="link" aria-label="OTP link" href="/otp">
+    <input autocomplete="cc-number" role="image" aria-label="Card image" src="/card.png">
+    <a href="/ordinary">Ordinary</a><img alt="OrdinaryImg" src="/pic.png">`);
+  const snap = await f.page.snapshot(f.identity(), true, { include:['href', 'src'] });
+  const byName = name => snap.nodes.find(node => node.name === name);
+  for (const name of ['Password link', 'Upload', 'OTP link'])
+    assert.equal(byName(name)?.href, undefined, `${name} must not leak href`);
+  assert.equal(byName('Card image')?.src, undefined, 'cc-* fields must not leak src');
+  assert.equal(byName('Ordinary').href, 'https://fixture.test/ordinary');
+  assert.equal(byName('OrdinaryImg').src, 'https://fixture.test/pic.png');
 });
