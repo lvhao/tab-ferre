@@ -39,9 +39,11 @@ function halfFrame() {
   return { frameBytes: frame.length, fed: 1_000_000, calls, rssDelta: delta };
 }
 
-// Resource matrix: three 32 MB frames back to back must not accumulate. Peak RSS above baseline
-// stays within three frames, and once the caller drops its own references the decoder must not
-// still hold the frame: `arrayBuffers` returns to roughly the baseline value.
+// Resource matrix: three 32 MB frames back to back must not accumulate. The peak is measured after
+// a warm-up run because a freed 32 MB block does not leave RSS on every allocator: on Linux the
+// arena keeps it mapped, so an unwarmed peak counts the allocator's first-touch pages rather than
+// what the decoder holds. The invariant is that run N+1 does not cost more than run N, and that
+// once the caller drops its references the decoder still holds none of the frame.
 function threeFrames() {
   let frame = bigFrame('y');
   let chunks = slice(frame, 64 * 1024);
@@ -53,6 +55,11 @@ function threeFrames() {
     messages += 1;
     bytes += message.payload?.length ?? 0;
   });
+  // Warm-up: the same stream once, so the next peak is the steady-state cost of one frame.
+  for (const chunk of chunks) decode(chunk);
+  settle();
+  bytes = 0;
+  messages = 0;
   const before = settle();
   let peak = before.rss;
   for (let run = 0; run < 3; run += 1) {
