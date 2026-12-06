@@ -191,9 +191,17 @@ test('resource: three 32 MB frames decode in bounded memory and release every ch
   assert.equal(result.messages, 4, 'three big frames plus the trailing probe frame');
   // Every body is the same JSON envelope, so the decoded byte count is exactly three bodies.
   assert.equal(result.decoded, 3 * (result.frameBytes - 4 - payloadBytes), 'every body decoded exactly once');
+  // Live buffer bytes: a frame the decoder failed to release would keep 32 MB alive here, on every
+  // platform, regardless of what the allocator does with the freed pages.
   assert.ok(
-    result.peakDelta <= result.frameBytes * 3,
-    `peak RSS grew ${(result.peakDelta / 1048576).toFixed(1)}MB for three ${(result.frameBytes / 1048576).toFixed(1)}MB frames`,
+    result.peakLive <= result.frameBytes * 2,
+    `live buffers peaked at ${(result.peakLive / 1048576).toFixed(1)}MB for a ${(result.frameBytes / 1048576).toFixed(1)}MB frame`,
+  );
+  // Resident memory must not grow with the run count. An absolute RSS bound would measure the
+  // allocator instead (Linux keeps freed 32 MB blocks mapped), so compare the last run to the first.
+  assert.ok(
+    result.rssGrowth <= result.frameBytes / 2,
+    `RSS grew ${(result.rssGrowth / 1048576).toFixed(1)}MB from the first run to the third`,
   );
   // Only the 64 KB coalescing block may outlive the frames; a retained queue entry would keep a
   // whole 32 MB buffer alive and show up here.

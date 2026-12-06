@@ -4,7 +4,6 @@ import { createFrameDecoder, encodeFrame } from '../../src/framing.js';
 
 const FRAME_BYTES = 32 * 1024 * 1024;
 const usage = () => process.memoryUsage();
-const rss = () => usage().rss;
 const settle = () => {
   globalThis.gc();
   globalThis.gc();
@@ -39,11 +38,16 @@ function halfFrame() {
   return { frameBytes: frame.length, fed: 1_000_000, calls, rssDelta: delta };
 }
 
-// Resource matrix: three 32 MB frames back to back must not accumulate. The peak is measured after
-// a warm-up run because a freed 32 MB block does not leave RSS on every allocator: on Linux the
-// arena keeps it mapped, so an unwarmed peak counts the allocator's first-touch pages rather than
-// what the decoder holds. The invariant is that run N+1 does not cost more than run N, and that
-// once the caller drops its references the decoder still holds none of the frame.
+// Resource matrix: three 32 MB frames back to back must not accumulate. Two numbers are reported
+// because they answer different questions:
+//
+//   arrayBuffers  live bytes the process is holding, independent of allocator policy. A frame the
+//                 decoder forgot to release keeps its whole buffer alive here.
+//   rss           resident pages, which on Linux keep counting a freed 32 MB block because the
+//                 arena stays mapped. An absolute RSS bound therefore measures glibc, not the
+//                 decoder, so the test pins RSS to "does not grow with the number of runs".
+//
+// The invariant is that run N+1 costs no more than run N and that no chunk outlives the frame.
 function threeFrames() {
   let frame = bigFrame('y');
   let chunks = slice(frame, 64 * 1024);
@@ -55,16 +59,24 @@ function threeFrames() {
     messages += 1;
     bytes += message.payload?.length ?? 0;
   });
-  // Warm-up: the same stream once, so the next peak is the steady-state cost of one frame.
+  // Warm-up: the same stream once, so the arena has already handed out and taken back one frame
+  // before the measured runs start.
   for (const chunk of chunks) decode(chunk);
   settle();
   bytes = 0;
   messages = 0;
   const before = settle();
-  let peak = before.rss;
+  const peakRss = [];
+  let peakLive = 0;
   for (let run = 0; run < 3; run += 1) {
-    for (const chunk of chunks) decode(chunk);
-    peak = Math.max(peak, rss());
+    let peak = before.rss;
+    for (const chunk of chunks) {
+      decode(chunk);
+      const now = usage();
+      peak = Math.max(peak, now.rss);
+      peakLive = Math.max(peakLive, now.arrayBuffers - before.arrayBuffers);
+    }
+    peakRss.push(peak - before.rss);
     settle();
   }
   frame = null;
@@ -77,7 +89,10 @@ function threeFrames() {
     chunks: chunkCount,
     decoded: bytes,
     messages,
-    peakDelta: peak - before.rss,
+    peakLive,
+    peakRss,
+    // Growth from the first measured run to the last: a leak makes this grow with the run count.
+    rssGrowth: peakRss.at(-1) - peakRss[0],
     heapDelta: settled.heapUsed - before.heapUsed,
     buffersDelta: settled.arrayBuffers - before.arrayBuffers,
   };
