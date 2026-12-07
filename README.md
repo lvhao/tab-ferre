@@ -8,7 +8,7 @@
 
 <a href="https://github.com/lvhao/tab-ferre/blob/main/assets/demo.mp4"><img src="https://raw.githubusercontent.com/lvhao/tab-ferre/main/assets/demo.gif" width="820" alt="TabFerre demo: background research tabs and a human handoff"></a>
 
-<sub>10-second preview · 45-second full demo · click to view</sub>
+<sub>10-second preview · 42-second full demo · click to view</sub>
 
 <sub>The demo uses fictional sites and contains no real accounts or personal data.</sub>
 

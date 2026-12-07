@@ -8,7 +8,7 @@
 
 <a href="https://github.com/lvhao/tab-ferre/blob/main/assets/demo.mp4"><img src="https://raw.githubusercontent.com/lvhao/tab-ferre/main/assets/demo.gif" width="820" alt="TabFerre 演示：后台查资料与人工接管"></a>
 
-<sub>10 秒预览 · 完整演示 45 秒，点击查看</sub>
+<sub>10 秒预览 · 完整演示 42 秒，点击查看</sub>
 
 <sub>演示使用虚构站点，不含真实账号或个人信息。</sub>
 
