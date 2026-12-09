@@ -1,0 +1,18 @@
+environmentRecipes:
+  - id: instabox
+    name: Instabox (reuse ibox)
+    description: Runs the workspace on the existing Instabox machine over SSH.
+    create: ./scripts/orca-vm/instabox-create.sh
+    destroy: none
+    timeoutSeconds:
+      create: 900
+    passEnv:
+      - INSTABOX_MACHINE
+      - INSTABOX_BIN
+      - INSTABOX_API_KEY
+      - INSTABOX_API_URL
+      - INSTABOX_SERVER
+      - ORCA_ENV_PROJECT_ROOT
+
+scripts:
+  setup: bash scripts/orca-vm/setup.sh
