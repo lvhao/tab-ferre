@@ -8,11 +8,11 @@ The examples use `tab-ferre`. If it is not on PATH, run the same command through
 
 A **round** is one user request.
 
-- First open of the request: `tab-ferre open URL "short intent" --new-round`
-- Further opens in the same request: `tab-ferre open URL "short intent"`
+- First open of the request: `tab-ferre open URL "short task description" --new-round`
+- Further opens in the same request: `tab-ferre open URL "short task description"`
 - Before the final response: `tab-ferre round-end`
 
-Use the user's overall intent as the round name, never a subtask name. A round holds at most 10 concurrent tabs. `round-end` closes agent tabs and removes the Chrome group; tabs the user took over are only ungrouped.
+Use the user's overall intent as the round name, never a subtask name. The name is the label people see on the Chrome group, so describe the task: `"compare three headphones"` or `"比三款降噪耳机价格"`, not an identifier such as `"example.com"`, `"msg-12-12"`, `"dalas"` or an account/project name. Empty names and bare identifier-shaped tokens fall back to `浏览 <host>`. A round holds at most 10 concurrent tabs. `round-end` closes agent tabs and removes the Chrome group; tabs the user took over are only ungrouped.
 
 ## Standard loop
 

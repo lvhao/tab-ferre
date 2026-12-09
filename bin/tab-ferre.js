@@ -23,7 +23,8 @@ A lightweight MCP plugin that ferries agent commands to concurrent browser tabs.
   tab-ferre uninstall [--json] [--keep-state]
   setup, update and doctor print a human summary; pass --json for the structured result.
   tab-ferre guide | install-guide [--zh-CN] | extension-path | version
-  tab-ferre open URL [NAME] [--new-round] | list | inspect SESSION [--sections LIST]
+  tab-ferre open URL [TASK] [--new-round] | list | inspect SESSION [--sections LIST]
+                  TASK describes the user's intent for the Chrome group; never a host, account, session id or bare token
   tab-ferre snapshot SESSION [--interactive] [--compact] [--depth N] [--selector CSS] [--frames all|top] [--include href,src] [--since ID]
   tab-ferre read SESSION | get SESSION KIND [REF|SELECTOR] [--attr NAME]
   tab-ferre extract SESSION ROOT --fields JSON [--limit N] [--frames all|top] [--required LIST]
@@ -52,7 +53,7 @@ A lightweight MCP plugin that ferries agent commands to concurrent browser tabs.
   tab-ferre workflow FILE|- | workflow-status RUN_ID [--cancel]
   tab-ferre runs list | runs show RUN_ID | runs clear
                   list/show/clear the local 7-day workflow artifacts under ~/.tab-ferre/runs
-  tab-ferre open-many URL... [--name NAME] [--new-round] [--referrer URL] [--keep-live]
+  tab-ferre open-many URL... [--name TASK] [--new-round] [--referrer URL] [--keep-live]
                   [--concurrency N] [--ramp 3,6,9] [--batch-pause-ms N] [--keep-opened]
   tab-ferre skill list | skill run NAME@VERSION SESSION
   tab-ferre mcp

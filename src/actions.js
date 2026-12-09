@@ -21,7 +21,8 @@ const stringArray = maxItems => ({
 });
 
 // A round is one user request: every tab opened while handling it shares one Chrome group,
-// and the round's name (the user's overall intent) titles that group.
+// and the round's name (a short description of the user's overall intent, not an identifier)
+// titles that group.
 export const roundNameSpec = { type: 'string', minLength: 1, maxLength: 24 };
 export const newRoundSpec = { type: 'boolean' };
 

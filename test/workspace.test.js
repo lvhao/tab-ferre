@@ -89,6 +89,24 @@ test('opens join one round and the round quota is enforced', async () => {
   });
 });
 
+test('round names label the task, not an identifier', async () => {
+  const { workspace, now, advance } = fixture();
+  const fallback = await workspace.open(owner, { url: 'https://fixture.test/one', new_round: true }, now());
+  assert.equal(fallback.round, '浏览 fixture.test');
+  advance(11000);
+  const host = await workspace.open(owner, { url: 'https://fixture.test/two', name: 'fixture.test', new_round: true }, now());
+  assert.equal(host.round, '浏览 fixture.test');
+  advance(11000);
+  const token = await workspace.open(owner, { url: 'https://fixture.test/three', name: 'msg-12-12', new_round: true }, now());
+  assert.equal(token.round, '浏览 fixture.test');
+  advance(11000);
+  const intent = await workspace.open(owner, { url: 'https://fixture.test/four', name: '比价三款耳机', new_round: true }, now());
+  assert.equal(intent.round, '比价三款耳机');
+  advance(11000);
+  const english = await workspace.open(owner, { url: 'https://fixture.test/five', name: 'compare prices', new_round: true }, now());
+  assert.equal(english.round, 'compare prices');
+});
+
 test('new_round supersedes the previous round and ungroups a human-held tab', async () => {
   const { workspace, bridge, now, advance } = fixture();
   const first = await workspace.open(owner, { url: 'https://fixture.test/one', name: '第一轮', new_round: true }, now());

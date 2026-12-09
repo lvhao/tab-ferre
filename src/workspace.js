@@ -19,6 +19,16 @@ const roundText = value => {
   if (/\p{Cc}/u.test(name)) throw fail('Invalid round name', 400, codes.INVALID_REQUEST);
   return name;
 };
+// A round name labels the Chrome group for the person, not the session. Empty values, the
+// host itself and bare ASCII tokens ("example.com", "msg-12-12", "dalas") read as
+// identifiers, so they fall back to a readable title. Real descriptions, including anything
+// with spaces or non-ASCII text, are kept as written.
+const identifierName = /^[\w.:@/-]+$/;
+const roundLabel = (value, url) => {
+  const name = roundText(value);
+  return !name || name.toLowerCase() === url.host.toLowerCase() || identifierName.test(name)
+    ? `浏览 ${url.host}` : name;
+};
 const roundKey = (owner, roundId) =>
   createHash('sha256').update(owner).update('\0').update(roundId).digest('base64url').slice(0, 22);
 // A close can queue in the extension behind an in-flight open. Batch cleanup stays bounded so
@@ -573,7 +583,7 @@ export function createWorkspace({
         round = null;
       }
       if (!round) {
-        round = { id: randomUUID(), owner, name: roundText(args.name) || url.host, created: now(), windowId: undefined };
+        round = { id: randomUUID(), owner, name: roundLabel(args.name, url), created: now(), windowId: undefined };
         fresh = true;
       }
       return summary(await openTab({
@@ -965,7 +975,7 @@ export function createWorkspace({
       round = null;
     }
     if (!round) {
-      round = { id: randomUUID(), owner, name: roundText(args.name) || urls[0].host, created: now(), windowId: undefined };
+      round = { id: randomUUID(), owner, name: roundLabel(args.name, urls[0]), created: now(), windowId: undefined };
       fresh = true;
     }
     // Round quota is all-or-nothing: a batch must not fill a round only to fail later.
