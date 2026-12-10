@@ -477,7 +477,10 @@ export function createWorkspace({
     try {
       const opened = await bridge.call(session.id, 'open', {
         url: url.href, group: roundKey(owner, round.id), title: round.name,
-        window: windowId, ...(referrer ? { referrer } : {}), ...(keepLive ? { keepLive: true } : {})
+        window: windowId, ...(referrer ? { referrer } : {}), ...(keepLive ? { keepLive: true } : {}),
+        // Pinning the seed makes a whole run reproducible; otherwise each session draws
+        // its own seed and stays random across runs.
+        ...(process.env.TAB_FERRE_RHYTHM_SEED ? { seed: process.env.TAB_FERRE_RHYTHM_SEED } : {})
       }, signal ? { signal } : undefined);
       if (session.mode === 'opening') session.mode = opened?.mode || 'agent';
       if (opened?.keepLive !== undefined) session.keepLive = Boolean(opened.keepLive);

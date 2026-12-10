@@ -1,3 +1,4 @@
+import { createRhythm, profiles } from './humanize.js';
 import { codes, TabError, codeFor } from './errors.js';
 
 const keyNames = {
@@ -10,6 +11,17 @@ const keyNames = {
   ArrowDown:{ key:'ArrowDown', code:'ArrowDown', keyCode:40 }, Space:{ key:' ', code:'Space', keyCode:32, text:' ' }
 };
 const modifierBits = { Alt:1, Control:2, Meta:4, Shift:8 };
+// Modifier key metadata for the full chord sequence. DOM keydown carries the modifier's
+// own bit; its keyup drops that bit because the key is already released.
+const modifierKeys = {
+  Alt:{ key:'Alt', code:'AltLeft', keyCode:18 },
+  Control:{ key:'Control', code:'ControlLeft', keyCode:17 },
+  Meta:{ key:'Meta', code:'MetaLeft', keyCode:91 },
+  Shift:{ key:'Shift', code:'ShiftLeft', keyCode:16 }
+};
+const modifierOrder = ['Control', 'Alt', 'Shift', 'Meta'];
+const dwellRange = profiles.natural.key.dwell;
+const chordExtraRange = profiles.natural.key.chordExtra;
 // Punctuation carries the US-layout key code; charCodeAt would report the character code
 // instead and make a period look like Delete to page listeners.
 for (const [character, [code, keyCode, modifiers]] of Object.entries({
@@ -41,10 +53,14 @@ export class NativeInput {
   #send;
   #timeout;
   #pause;
-  constructor(send, { timeoutMs = 2500, pause = sleep } = {}) {
+  #rhythm;
+  #natural;
+  constructor(send, { timeoutMs = 2500, pause = sleep, rhythm = null, natural = false } = {}) {
     this.#send = send;
     this.#timeout = timeoutMs;
     this.#pause = pause;
+    this.#rhythm = rhythm || createRhythm();
+    this.#natural = natural;
   }
   async dispatch(method, args, timeoutMs = this.#timeout) {
     let timer;
@@ -59,20 +75,50 @@ export class NativeInput {
       ]);
     } finally { clearTimeout(timer); }
   }
-  async press(key) {
+  async press(key, { natural = this.#natural } = {}) {
     const data = keyData(key);
     const base = this.#key(data);
-    await this.dispatch('Input.dispatchKeyEvent', { type:'keyDown', ...base, ...(data.text && { text:data.text }) });
-    await this.dispatch('Input.dispatchKeyEvent', { type:'keyUp', ...base });
-    return { ok:true, key };
+    if (!natural) {
+      await this.dispatch('Input.dispatchKeyEvent', { type:'keyDown', ...base, ...(data.text && { text:data.text }) });
+      await this.dispatch('Input.dispatchKeyEvent', { type:'keyUp', ...base });
+      return { ok:true, key };
+    }
+    // A chord is held the way a person holds it: modifiers go down in a fixed order,
+    // the target key taps with the full mask, then modifiers come up in reverse.
+    const parts = String(key || '').split('+').filter(Boolean);
+    const modifiers = [...new Set(parts.slice(0, -1).filter(item => modifierKeys[item]))]
+      .sort((left, right) => modifierOrder.indexOf(left) - modifierOrder.indexOf(right));
+    let mask = data.modifiers;
+    for (const modifier of modifiers) {
+      mask |= modifierBits[modifier];
+      await this.#modifier(modifier, 'keyDown', mask);
+    }
+    const applied = this.#key({ ...data, modifiers: mask });
+    await this.dispatch('Input.dispatchKeyEvent', { type:'keyDown', ...applied, ...(data.text && { text:data.text }) });
+    await this.#pause(this.#rhythm.uniform(dwellRange[0], dwellRange[1]));
+    await this.dispatch('Input.dispatchKeyEvent', { type:'keyUp', ...applied });
+    if (modifiers.length) {
+      // The modifier has to stay down longer than the target key's dwell.
+      await this.#pause(this.#rhythm.uniform(chordExtraRange[0], chordExtraRange[1]));
+      for (const modifier of [...modifiers].reverse()) {
+        mask &= ~modifierBits[modifier];
+        await this.#modifier(modifier, 'keyUp', mask);
+      }
+    }
+    return { ok:true, key, humanized:true };
   }
   #key(data) {
     return { key:data.key, code:data.code, windowsVirtualKeyCode:data.keyCode,
       nativeVirtualKeyCode:data.keyCode, modifiers:data.modifiers };
   }
-  async type(text, { humanize = true } = {}) {
+  #modifier(name, type, modifiers) {
+    const meta = modifierKeys[name];
+    return this.dispatch('Input.dispatchKeyEvent', { type, key:meta.key, code:meta.code,
+      windowsVirtualKeyCode:meta.keyCode, nativeVirtualKeyCode:meta.keyCode, modifiers });
+  }
+  async type(text, { humanize = true, natural = this.#natural } = {}) {
     const characters = [...text];
-    let typed = 0, burst = 0, burstLength = 3 + Math.floor(Math.random() * 6);
+    let typed = 0, burst = 0, burstLength = 3 + this.#rhythm.int(0, 5);
     try {
       for (let index = 0; index < characters.length;) {
         const character = characters[index];
@@ -81,13 +127,23 @@ export class NativeInput {
           // Literal '+' is a character here, whereas press('Control+a') accepts a chord.
           const data = keyNames[character] || keyData(character === '\n' ? 'Enter' : character === ' ' ? 'Space' : character);
           const base = this.#key(data);
-          await this.dispatch('Input.dispatchKeyEvent', { type:'keyDown', ...base, text:character });
+          // Uppercase letters only carry a Shift modifier when the natural path builds
+          // the event; shifted punctuation already has mask 8 from keyNames.
+          const shift = natural && ((base.modifiers & 8) === 8 || /^[A-Z]$/.test(character));
+          const event = shift ? { ...base, modifiers:base.modifiers | 8 } : base;
+          if (shift) await this.#modifier('Shift', 'keyDown', 8);
+          await this.dispatch('Input.dispatchKeyEvent', { type:'keyDown', ...event, text:character });
           typed++;
           index++;
-          await this.dispatch('Input.dispatchKeyEvent', { type:'keyUp', ...base });
+          if (natural) await this.#pause(this.#rhythm.uniform(dwellRange[0], dwellRange[1]));
+          await this.dispatch('Input.dispatchKeyEvent', { type:'keyUp', ...event });
+          if (shift) {
+            await this.#pause(this.#rhythm.uniform(chordExtraRange[0], chordExtraRange[1]));
+            await this.#modifier('Shift', 'keyUp', 0);
+          }
         } else {
           // IME commits contain 2-6 characters, stopping before an ASCII key.
-          const cap = index + 2 + Math.floor(Math.random() * 5);
+          const cap = index + 2 + this.#rhythm.int(0, 4);
           let end = index + 1;
           while (end < characters.length && end < cap && !/^[\x20-\x7e\n]$/.test(characters[end])) end++;
           await this.dispatch('Input.insertText', { text:characters.slice(index, end).join('') });
@@ -96,12 +152,25 @@ export class NativeInput {
         }
         if (!humanize || index >= characters.length) continue;
         burst++;
+        if (natural) {
+          // Between-key gaps come from the seeded log-normal: a slow median with a long
+          // tail, not a fixed cadence. Sentence and word boundaries stretch it.
+          const kind = /[.!?…。！？]/.test(character) ? 'sentence'
+            : /[\s,;:、，；：\n]/.test(character) ? 'word' : 'char';
+          if (kind !== 'char') {
+            burst = 0;
+            burstLength = 3 + this.#rhythm.int(0, 5);
+          }
+          await this.#pause(this.#rhythm.keyGap(kind));
+          continue;
+        }
         if (ascii && burst < burstLength && !/[\s.!?…:;,、。！？；：，\n]/.test(character)) {
-          await this.#pause(3 + Math.random() * 11);
+          await this.#pause(this.#rhythm.uniform(3, 14));
         } else {
           burst = 0;
-          burstLength = 3 + Math.floor(Math.random() * 6);
-          await this.#pause(Math.random() < 0.1 ? 140 + Math.random() * 240 : 55 + Math.random() * 195);
+          burstLength = 3 + this.#rhythm.int(0, 5);
+          await this.#pause(this.#rhythm.uniform(0, 1) < 0.1
+            ? this.#rhythm.uniform(140, 380) : this.#rhythm.uniform(55, 250));
         }
       }
       return typed;
