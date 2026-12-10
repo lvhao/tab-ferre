@@ -31,13 +31,13 @@ A lightweight MCP plugin that ferries agent commands to concurrent browser tabs.
   tab-ferre is SESSION visible|enabled|checked REF
   tab-ferre find SESSION BY VALUE ACTION [TEXT] [--exact] [--name NAME]
   tab-ferre wait SESSION time|text|url|load|ref [VALUE] [--state STATE] [--timeout MS]
-  tab-ferre click SESSION REF [--button left|right|middle] [--modifiers LIST] [--new-tab] [--humanize=false]
-  tab-ferre tap|dblclick SESSION REF | type SESSION REF TEXT [--humanize[=false]] | fill SESSION REF TEXT [--humanize]
-  tab-ferre press SESSION KEY | keyboard SESSION type|inserttext TEXT [--humanize=false]
+  tab-ferre click SESSION REF [--button left|right|middle] [--modifiers LIST] [--new-tab] [--humanize=false] [--settle=false] [--settle-timeout MS]
+  tab-ferre tap|dblclick SESSION REF | type SESSION REF TEXT [--humanize[=false]] | fill SESSION REF TEXT [--humanize]  (all accept --settle=false [--settle-timeout MS])
+  tab-ferre press SESSION KEY | keyboard SESSION type|inserttext TEXT [--humanize=false] [--settle=false]
   tab-ferre hover|check|uncheck SESSION REF [--humanize=false] | focus|scrollintoview SESSION REF
-  tab-ferre select SESSION REF VALUE... | scroll SESSION DY [DX] [--humanize=false]
-  tab-ferre drag SESSION SOURCE TARGET [--humanize=false] | mouse SESSION ACTION [ARGS]
-  tab-ferre navigate SESSION URL | back|forward|reload SESSION
+  tab-ferre select SESSION REF VALUE... [--settle=false] | scroll SESSION DY [DX] [--humanize=false]
+  tab-ferre drag SESSION SOURCE TARGET [--humanize=false] [--settle=false] | mouse SESSION ACTION [ARGS]
+  tab-ferre navigate SESSION URL [--settle=false] [--settle-timeout MS] | back|forward|reload SESSION [--settle=false]
   tab-ferre frame SESSION [REF] | frame-main SESSION
   tab-ferre keep-live SESSION on|off
   tab-ferre screenshot SESSION OUTPUT [--full] [--format jpeg|png] [--quality N] [--annotated]
@@ -95,6 +95,16 @@ function integer(value, name) {
 
 function required(positional, count) {
   if (positional.length < count) throw new Error(`Expected ${count} positional arguments`);
+}
+
+// Actions that can navigate settle by default; `--settle=false` returns as soon as the input is
+// sent and `--settle-timeout MS` bounds the wait for the new document to become quiet.
+function settling(values) {
+  return {
+    ...(values.settle !== undefined ? { settle: values.settle } : {}),
+    ...(values['settle-timeout'] !== undefined
+      ? { settleTimeout: integer(values['settle-timeout'], 'settle-timeout') } : {})
+  };
 }
 
 async function stdin() {
@@ -370,22 +380,24 @@ async function main() {
     });
   }
   if (command === 'click') {
-    const { positional, values } = options(args, ['new-tab', 'humanize']);
+    const { positional, values } = options(args, ['new-tab', 'humanize', 'settle']);
     if (positional.length !== 2) throw new Error('Expected SESSION REF');
     return action(call, command, positional[0], {
       ref: positional[1],
       ...(values.button ? { button: values.button } : {}),
       ...(values.modifiers ? { modifiers: values.modifiers } : {}),
       ...(values['new-tab'] ? { new_tab: true } : {}),
-      ...(values.humanize !== undefined ? { humanize: values.humanize } : {})
+      ...(values.humanize !== undefined ? { humanize: values.humanize } : {}),
+      ...settling(values)
     });
   }
   if (['tap', 'dblclick', 'hover', 'check', 'uncheck'].includes(command)) {
-    const { positional, values } = options(args, ['humanize']);
+    const { positional, values } = options(args, ['humanize', 'settle']);
     if (positional.length !== 2) throw new Error('Expected SESSION REF');
     return action(call, command, positional[0], {
       ref: positional[1],
-      ...(values.humanize !== undefined ? { humanize: values.humanize } : {})
+      ...(values.humanize !== undefined ? { humanize: values.humanize } : {}),
+      ...(command === 'hover' ? {} : settling(values))
     });
   }
   if (command === 'focus' || command === 'scrollintoview') {
@@ -393,29 +405,35 @@ async function main() {
     return action(call, command, args[0], { ref: args[1] });
   }
   if (['fill', 'type'].includes(command)) {
-    const { positional, values } = options(args, ['humanize']);
+    const { positional, values } = options(args, ['humanize', 'settle']);
     if (positional.length !== 3) throw new Error('Expected SESSION REF TEXT');
     return action(call, command, positional[0], {
       ref: positional[1], text: positional[2],
-      ...(values.humanize !== undefined ? { humanize: values.humanize } : {})
+      ...(values.humanize !== undefined ? { humanize: values.humanize } : {}),
+      ...settling(values)
     });
   }
   if (command === 'press') {
-    if (args.length !== 2) throw new Error('Expected SESSION KEY');
-    return action(call, command, args[0], { key: args[1] });
+    const { positional, values } = options(args, ['settle']);
+    if (positional.length !== 2) throw new Error('Expected SESSION KEY');
+    return action(call, command, positional[0], { key: positional[1], ...settling(values) });
   }
   if (command === 'keyboard') {
-    const { positional, values } = options(args, ['humanize']);
+    const { positional, values } = options(args, ['humanize', 'settle']);
     if (positional.length !== 3) throw new Error('Expected SESSION MODE TEXT');
     return action(call, command, positional[0], {
       mode: positional[1], text: positional[2],
-      ...(values.humanize !== undefined ? { humanize: values.humanize } : {})
+      ...(values.humanize !== undefined ? { humanize: values.humanize } : {}),
+      ...settling(values)
     });
   }
   if (command === 'select') {
-    required(args, 3);
-    const [session, element, ...selected] = args;
-    return action(call, command, session, selected.length === 1 ? { ref: element, value: selected[0] } : { ref: element, values: selected });
+    const { positional, values } = options(args, ['settle']);
+    required(positional, 3);
+    const [session, element, ...selected] = positional;
+    return action(call, command, session, selected.length === 1
+      ? { ref: element, value: selected[0], ...settling(values) }
+      : { ref: element, values: selected, ...settling(values) });
   }
   if (command === 'scroll') {
     const { positional, values } = options(args, ['humanize']);
@@ -428,11 +446,12 @@ async function main() {
     });
   }
   if (command === 'drag') {
-    const { positional, values } = options(args, ['humanize']);
+    const { positional, values } = options(args, ['humanize', 'settle']);
     if (positional.length !== 3) throw new Error('Expected SESSION SOURCE TARGET');
     return action(call, command, positional[0], {
       source: positional[1], target: positional[2],
-      ...(values.humanize !== undefined ? { humanize: values.humanize } : {})
+      ...(values.humanize !== undefined ? { humanize: values.humanize } : {}),
+      ...settling(values)
     });
   }
   if (command === 'mouse') {
@@ -451,12 +470,14 @@ async function main() {
     throw new Error('Unknown mouse action');
   }
   if (command === 'navigate') {
-    if (args.length !== 2) throw new Error('Expected SESSION URL');
-    return action(call, command, args[0], { url: args[1] });
+    const { positional, values } = options(args, ['settle']);
+    if (positional.length !== 2) throw new Error('Expected SESSION URL');
+    return action(call, command, positional[0], { url: positional[1], ...settling(values) });
   }
   if (['back', 'forward', 'reload', 'frame-main'].includes(command)) {
-    if (args.length !== 1) throw new Error('Expected SESSION');
-    return action(call, command === 'frame-main' ? 'frame_main' : command, args[0]);
+    const { positional, values } = options(args, command === 'frame-main' ? [] : ['settle']);
+    if (positional.length !== 1) throw new Error('Expected SESSION');
+    return action(call, command === 'frame-main' ? 'frame_main' : command, positional[0], settling(values));
   }
   if (command === 'frame') {
     if (args.length < 1 || args.length > 2) throw new Error('Expected SESSION [REF]');

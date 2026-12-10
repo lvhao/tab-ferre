@@ -13,6 +13,13 @@ const number = { type: 'number' };
 const text = { type: 'string', maxLength: 16384 };
 const option = values => ({ type: 'string', enum: values });
 const optionalOption = values => optional(option(values));
+// Actions that can start a navigation settle by default: the call returns once the new
+// document is complete and the network has been quiet, so the next snapshot is not stale.
+// settleTimeout bounds that wait; pass settle=false to return as soon as the input is sent.
+const settle = {
+  settle: optionalBoolean,
+  settleTimeout: optional(integer(100, 20000))
+};
 const stringArray = maxItems => ({
   type: 'array',
   minItems: 1,
@@ -89,26 +96,28 @@ export const inputs = {
     button: optionalOption(['left', 'right', 'middle']),
     modifiers: optional({ type: 'string', maxLength: 100 }),
     new_tab: optionalBoolean,
-    humanize: optionalBoolean
+    humanize: optionalBoolean,
+    ...settle
   },
-  tap: { ref, humanize: optionalBoolean },
-  dblclick: { ref, humanize: optionalBoolean },
-  fill: { ref, text, humanize: optionalBoolean },
-  type: { ref, text, humanize: optionalBoolean },
-  press: { key: { type: 'string', minLength: 1, maxLength: 100 } },
-  keyboard: { mode: option(['type', 'inserttext']), text, humanize: optionalBoolean },
+  tap: { ref, humanize: optionalBoolean, ...settle },
+  dblclick: { ref, humanize: optionalBoolean, ...settle },
+  fill: { ref, text, humanize: optionalBoolean, ...settle },
+  type: { ref, text, humanize: optionalBoolean, ...settle },
+  press: { key: { type: 'string', minLength: 1, maxLength: 100 }, ...settle },
+  keyboard: { mode: option(['type', 'inserttext']), text, humanize: optionalBoolean, ...settle },
   hover: { ref, humanize: optionalBoolean },
   focus: { ref },
-  check: { ref, humanize: optionalBoolean },
-  uncheck: { ref, humanize: optionalBoolean },
+  check: { ref, humanize: optionalBoolean, ...settle },
+  uncheck: { ref, humanize: optionalBoolean, ...settle },
   select: {
     ref,
     value: optional({ type: 'string', maxLength: 1024 }),
-    values: optional(stringArray(24))
+    values: optional(stringArray(24)),
+    ...settle
   },
   scroll: { dy: optionalAmount, dx: optionalAmount, humanize: optionalBoolean },
   scrollintoview: { ref },
-  drag: { source: ref, target: ref, humanize: optionalBoolean },
+  drag: { source: ref, target: ref, humanize: optionalBoolean, ...settle },
   mouse: {
     action: option(['move', 'down', 'up', 'wheel']),
     x: optional(number),
@@ -117,10 +126,10 @@ export const inputs = {
     dy: optional(number),
     dx: optional(number)
   },
-  navigate: { url: string },
-  back: {},
-  forward: {},
-  reload: {},
+  navigate: { url: string, ...settle },
+  back: { ...settle },
+  forward: { ...settle },
+  reload: { ...settle },
   frame: { ref: optionalRef },
   frame_main: {},
   keep_live: { enabled: boolean },

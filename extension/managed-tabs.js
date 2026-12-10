@@ -30,6 +30,10 @@ const groupName = title => String(title || '')
 const groupWarning = (chrome, name) => localized(chrome, 'groupNeedsHuman', `✋ Needs you · ${name}`, [name]);
 const groupWarned = title => /^✋\s*(?:需要人工|Needs you)\s*·/.test(String(title || ''));
 export const elementActions = new Set(['click','tap','dblclick','type','hover','focus','check','uncheck','drag','scrollintoview','fill','select']);
+// Actions that can start a navigation or a background round trip. Hover/focus/scroll change
+// nothing the next snapshot reads, so settling after them only adds latency.
+const settleActions = new Set(['click','tap','dblclick','type','fill','check','uncheck','select','drag','press','keyboard','navigate','back','forward','reload']);
+const settleDefaults = { quiet:500, timeout:8_000, grace:250 };
 const commandTimeouts = { normal:10_000, heavy:18_000, wait:14_000, input:2_500, handoff:2_000 };
 const heavyCommands = new Set(['open','snapshot','screenshot','pdf','extract']);
 const textCommands = new Set(['type','fill','keyboard']);
@@ -123,11 +127,21 @@ export class ManagedTabs {
         };
       } else if (method === 'Page.javascriptDialogClosed') {
         entry.dialog = null;
-      } else if (method === 'Page.frameAttached' || method === 'Page.frameDetached' ||
-          method === 'Page.frameNavigated') {
+      } else if (method === 'Page.frameAttached' || method === 'Page.frameDetached') {
         // Frame trees live in NativePage; only the tab that owns the frame may invalidate them.
         entry.page?.invalidateFrames();
+      } else if (method === 'Page.frameNavigated') {
+        // The first top-level commit identifies the main frame; later commits and in-page
+        // history changes mark navigation activity for the settle window.
+        if (!params.frame?.parentId) {
+          entry.topFrame ||= params.frame?.id;
+          entry.navigationAt = Date.now();
+        }
+        entry.page?.invalidateFrames();
+      } else if (method === 'Page.frameStartedLoading') {
+        if (!entry.topFrame || params.frameId === entry.topFrame) entry.navigationAt = Date.now();
       } else if (method === 'Page.navigatedWithinDocument') {
+        if (!entry.topFrame || params.frameId === entry.topFrame) entry.navigationAt = Date.now();
         // pushState/replaceState do not reload the document, so the cached top URL would stay
         // stale until the next navigation without this event.
         entry.page?.syncDocumentUrl(params.frameId, text(params.url));
@@ -682,6 +696,90 @@ export class ManagedTabs {
     }
     throw new TabError(codes.WAIT_TIMEOUT, `Wait for ${condition} timed out${lastError ? `: ${lastError.message}` : ''}`);
   }
+  // The document token is the cheapest identity probe; unlike #identity it never injects, so a
+  // click that navigated cannot re-install the old scripts into the new document.
+  async #documentToken(entry) {
+    try { return (await this.#message(entry, 'document'))?.document || null; }
+    catch { return null; }
+  }
+  async #pageState(entry) {
+    try { return await this.#message(entry, 'state'); }
+    catch (error) {
+      if ([codes.ORIGIN_MISMATCH, codes.NO_SUCH_TAB, codes.HUMAN_CONTROL].includes(error?.code)) throw error;
+    }
+    // A commit replaced the content script. Install on the new document so this poll reports
+    // its token instead of waiting out the deadline; a document still loading retries later.
+    await this.#install(entry);
+    return this.#message(entry, 'state');
+  }
+  // An action returns only once its page has stopped moving: the top document is complete,
+  // no request is in flight, and neither navigation nor network activity happened inside the
+  // quiet window. Without this, the click's result describes the old document and the next
+  // `snapshot --since` is stale. `before` is the token the action ran against.
+  async #settle(entry, before, args = {}) {
+    const quiet = settleDefaults.quiet;
+    const requested = Math.max(100, Math.min(Number(args.settleTimeout) || settleDefaults.timeout, 20_000));
+    // Settling rides the action's command deadline; leave a slice for the response itself so a
+    // slow action reports settled:false instead of turning into COMMAND_TIMEOUT.
+    const command = this.#commands.get(entry.id);
+    const budget = command ? command.remaining - 150 : requested;
+    if (budget < 100) return { settled:false, document: before, readyState:null };
+    const timeout = Math.min(requested, budget);
+    const started = Date.now(), deadline = started + timeout;
+    const status = (state, settled) => ({ settled, document: state.document, readyState: state.readyState });
+    // A poll can hang while the page is being replaced; bound it by what is left of the budget so
+    // settleTimeout stays the real limit and a wedged read cannot eat the command deadline.
+    const poll = async () => {
+      const left = deadline - Date.now();
+      if (left <= 0) throw new TabError(codes.SETTLE_TIMEOUT, `Settle timed out after ${timeout}ms`);
+      let timer;
+      try {
+        return await Promise.race([
+          this.#pageState(entry),
+          new Promise((_, reject) => {
+            timer = setTimeout(() => reject(new TabError(codes.SETTLE_TIMEOUT,
+              `Settle timed out after ${timeout}ms`)), left);
+            timer?.unref?.();
+          }),
+        ]);
+      } finally { clearTimeout(timer); }
+    };
+    let state = null;
+    // Only a complete document can be reported as settled:false; an interactive one still has
+    // subresources to load, so the action never saw its page finish.
+    const atDeadline = () => {
+      if (state?.document && state.readyState === 'complete') return status(state, false);
+      throw new TabError(codes.SETTLE_TIMEOUT, `Settle timed out after ${timeout}ms`);
+    };
+    for (;;) {
+      // Checked before polling too: a report that arrived just under the deadline must not turn
+      // into a timeout only because the next read had no budget left.
+      if (Date.now() >= deadline) return atDeadline();
+      try { state = await poll(); }
+      catch (error) {
+        // The tab left its origin or vanished; waiting cannot make this action settle.
+        if (error?.code === codes.ORIGIN_MISMATCH || error?.code === codes.NO_SUCH_TAB)
+          return { settled:false, document: before, readyState:null };
+        if (error?.code === codes.SETTLE_TIMEOUT) throw error;
+        // A failed poll proves nothing about the current document, and the previous state may
+        // describe the document the action left; drop it rather than report its token as the one
+        // the action landed on, and keep polling until a read succeeds or the deadline hits.
+        state = null;
+      }
+      const now = Date.now();
+      if (state?.document) {
+        const navigated = state.document !== before || (entry.navigationAt || 0) > started;
+        const idle = (entry.inflight?.size || 0) === 0 &&
+          now - Math.max(entry.navigationAt || 0, entry.lastNetworkAt || 0) >= quiet;
+        // The grace window gives a navigation triggered by the action time to announce itself;
+        // without it a click would settle against the document it is about to leave.
+        if (idle && state.readyState === 'complete' && (navigated || now - started >= settleDefaults.grace))
+          return status(state, true);
+      }
+      if (now >= deadline) return atDeadline();
+      await sleep(Math.min(100, Math.max(1, deadline - Date.now())));
+    }
+  }
   async #find(entry, identity, args) {
     const page = await this.#page(entry);
     const locator = {
@@ -907,7 +1005,11 @@ export class ManagedTabs {
       return { mode: 'closed' };
     }
     await this.#scope(entry);
-    if (['back','forward','reload'].includes(action)) return this.#navigate(entry, action);
+    if (['back','forward','reload'].includes(action)) {
+      const before = await this.#documentToken(entry);
+      const result = await this.#navigate(entry, action);
+      return args.settle === false ? result : { ...result, ...(await this.#settle(entry, before, args)) };
+    }
     if (action === 'keep_live') {
       entry.keepLive = Boolean(args.enabled);
       await this.#page(entry);
@@ -925,9 +1027,11 @@ export class ManagedTabs {
       const url = new URL(args.url);
       if (url.origin !== entry.origin || url.username || url.password) throw new TabError(codes.ORIGIN_MISMATCH, 'Origin mismatch');
       const chrome = this.#browser(entry);
+      const before = await this.#documentToken(entry);
       await editTabs(() => chrome.tabs.update(entry.tab, { url: url.href }));
       entry.page?.invalidateFrames();
-      return { ok: true };
+      const result = { ok: true };
+      return args.settle === false ? result : { ...result, ...(await this.#settle(entry, before, args)) };
     }
     const identity = await this.#identity(entry);
     if (action === 'wait') return this.#wait(entry, identity, args);
@@ -936,8 +1040,16 @@ export class ManagedTabs {
     if (action === 'get') return (await this.#page(entry)).get(identity, args);
     if (action === 'is') return (await this.#page(entry)).is(identity, args);
     if (action === 'find') return this.#withInput(entry, () => this.#find(entry, identity, args));
-    if (action === 'press') { await this.#page(entry); return this.#withInput(entry, () => this.#inputs(entry).press(args.key, { natural: isHighRisk(entry.origin) })); }
-    if (action === 'keyboard') { await this.#page(entry); return this.#withInput(entry, () => this.#keyboard(entry, args)); }
+    if (action === 'press') {
+      await this.#page(entry);
+      const result = await this.#withInput(entry, () => this.#inputs(entry).press(args.key, { natural: isHighRisk(entry.origin) }));
+      return args.settle === false ? result : { ...result, ...(await this.#settle(entry, identity.document, args)) };
+    }
+    if (action === 'keyboard') {
+      await this.#page(entry);
+      const result = await this.#withInput(entry, () => this.#keyboard(entry, args));
+      return args.settle === false ? result : { ...result, ...(await this.#settle(entry, identity.document, args)) };
+    }
     if (action === 'mouse') { await this.#page(entry); return this.#withInput(entry, () => this.#mouse(entry, args)); }
     if (action === 'set') return this.#set(entry, args);
     if (action === 'pdf') return this.#pdf(entry, identity);
@@ -964,8 +1076,10 @@ export class ManagedTabs {
       return { newTabUrl:target.href, referrer };
     }
     if (!elementActions.has(action)) throw new TabError(codes.UNKNOWN_ACTION, 'Unknown tab action');
-    if (action === 'click')
-      return this.#withInput(entry, () => this.#withoutControls(entry, identity, () => page.act(identity, action, args)));
-    return this.#withInput(entry, () => page.act(identity, action, args));
+    const settle = args.settle !== false && settleActions.has(action);
+    const result = action === 'click'
+      ? await this.#withInput(entry, () => this.#withoutControls(entry, identity, () => page.act(identity, action, args, { settle })))
+      : await this.#withInput(entry, () => page.act(identity, action, args, { settle }));
+    return settle ? { ...result, ...(await this.#settle(entry, identity.document, args)) } : result;
   }
 }

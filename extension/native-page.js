@@ -1814,7 +1814,22 @@ export class NativePage {
   async count(identity, locator = {}, options = {}) {
     return (await this.find(identity, locator, options)).count;
   }
-  async act(identity, action, args = {}) {
+  // After dispatch, a navigation may replace the document before this check runs. When the
+  // caller asked to settle, it will observe the new document and report it, so a document-gone
+  // failure here must not turn a dispatched action into an error. Pre-dispatch checks stay strict.
+  async #afterAction(identity, settle) {
+    try { await this.#verify(identity); }
+    catch (error) {
+      if (!settle) throw error;
+      const message = String(error?.message ?? '');
+      if ([codes.DOCUMENT_CHANGED, codes.DOCUMENT_LOADING].includes(error?.code) ||
+          /^(?:Document (?:changed|loading)\b|No (?:response from page|receiver)|Page left the approved origin|Could not establish connection|Receiving end does not exist|Extension context invalidated)/.test(message))
+        return;
+      throw error;
+    }
+  }
+  async act(identity, action, args = {}, options = {}) {
+    const settle = options.settle === true;
     await this.#prepare(identity);
     const normalized = { tap: 'click' }[action] || action;
     const allowDisabled = ['hover', 'scrollintoview'].includes(normalized);
@@ -1825,7 +1840,7 @@ export class NativePage {
         throw new Error('Drag requires source and target in the same frame');
       await this.#verify(identity);
       const result = await this.#dispatchPointer(entry, normalized, target) || await this.#callDrag(entry, target);
-      await this.#verify(identity);
+      await this.#afterAction(identity, settle);
       return result;
     }
     if (['fill', 'type'].includes(normalized) && typeof args.text !== 'string') throw new Error('Text must be a string');
@@ -1849,14 +1864,14 @@ export class NativePage {
         const natural = args.humanize === true || this.#humanize;
         const typed = await this.#typeText(entry, args.text, { replace: normalized === 'fill', expected, natural });
         if (typed === true) {
-          await this.#verify(identity);
+          await this.#afterAction(identity, settle);
           return { ok: true, humanized: true };
         }
         if (typed === 'partial') {
           const result = await this.#callElement(entry, 'fill', {
             text: normalized === 'type' ? original + args.text : args.text
           });
-          await this.#verify(identity);
+          await this.#afterAction(identity, settle);
           return { ...result, humanized: true, recovered: true };
         }
       }
@@ -1864,7 +1879,7 @@ export class NativePage {
     if (['check', 'uncheck'].includes(normalized)) {
       const toggled = await this.#toggleByClick(entry, normalized, args);
       if (toggled) {
-        await this.#verify(identity);
+        await this.#afterAction(identity, settle);
         return toggled;
       }
     }
@@ -1873,7 +1888,7 @@ export class NativePage {
     const result = native ?
       (await this.#dispatchPointer(entry, normalized, undefined, args) || await this.#callElement(entry, normalized, args)) :
       await this.#callElement(entry, normalized, args);
-    await this.#verify(identity);
+    await this.#afterAction(identity, settle);
     return result;
   }
 }
