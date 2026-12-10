@@ -1,21 +1,33 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-  descriptions, inputs, schema, selectorActions, skillActions, validate, validateAction, validateSchema
+  descriptions, details, inputs, schema, selectorActions, skillActions, validate, validateAction, validateSchema
 } from '../src/actions.js';
 import { elementActions } from '../extension/managed-tabs.js';
 
 test('the action catalog keeps MCP, skills and extension surfaces in sync', () => {
-  for (const name of Object.keys(inputs))
+  for (const name of Object.keys(inputs)) {
     assert.equal(typeof descriptions[name], 'string', `missing description: ${name}`);
+    assert.equal(typeof details[name], 'string', `missing details: ${name}`);
+  }
   for (const name of Object.keys(descriptions))
     assert.ok(Object.hasOwn(inputs, name), `description without schema: ${name}`);
+  for (const name of Object.keys(details))
+    assert.ok(Object.hasOwn(inputs, name), `details without schema: ${name}`);
   for (const name of skillActions)
     assert.ok(Object.hasOwn(inputs, name), `unknown skill action: ${name}`);
   for (const name of selectorActions)
     assert.ok(skillActions.has(name), `selector action is not skill-capable: ${name}`);
   for (const name of elementActions)
     assert.ok(Object.hasOwn(inputs, name), `extension action is not in the catalog: ${name}`);
+});
+
+test('tool summaries stay short and details carry the reference text', () => {
+  const exempt = new Set(['open', 'extract', 'snapshot', 'run', 'workflow']);
+  for (const [name, summary] of Object.entries(descriptions)) {
+    assert.ok(summary.length <= (exempt.has(name) ? 800 : 300), `${name} summary is ${summary.length} characters`);
+    assert.ok(details[name].length >= summary.length, `${name} details are shorter than its summary`);
+  }
 });
 
 test('schema keeps optional properties out of required and remains valid JSON Schema', () => {
