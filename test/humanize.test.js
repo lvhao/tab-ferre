@@ -58,6 +58,9 @@ test('overshoot is exempt for small targets and small moves, and otherwise stays
   const values = Array.from({ length: 400 }, () => rhythm.overshoot(400, 200));
   assert.ok(values.every(value => value === 0 || (value >= profiles.natural.overshoot.min && value <= profiles.natural.overshoot.max)));
   assert.ok(values.some(value => value > 0), 'a 25% chance must fire within 400 draws');
+  const rate = values.filter(value => value > 0).length / values.length;
+  assert.ok(rate >= 0.15 && rate <= 0.35, `overshoot rate ${rate.toFixed(2)}`);
+  assert.equal(rhythm.overshoot(400, 200, { drag:true }), 0, 'a drag never overshoots the drop point');
 });
 
 test('every sampler stays finite and inside its declared range', () => {
@@ -181,6 +184,7 @@ test('the natural keyboard path is reproducible for a pinned seed', async () => 
     return { events, pauses };
   };
   assert.deepEqual(await run('replay'), await run('replay'));
+  assert.deepEqual(await run('replay'), await run('replay'));
   assert.notDeepEqual(await run('replay'), await run('other'));
 });
 
@@ -204,7 +208,17 @@ test('two pages pinned to the same seed trace the same pointer path', async cont
   // The path still moves, presses and releases inside the element bounds.
   assert.ok(first.filter(([type]) => type === 'mouseMoved').length >= 8);
   const press = first.find(([type]) => type === 'mousePressed');
+  const release = first.find(([type]) => type === 'mouseReleased');
   assert.ok(press[1] >= 100 && press[1] <= 200 && press[2] >= 100 && press[2] <= 130);
+  assert.ok(Math.hypot(release[1] - press[1], release[2] - press[2]) <= 2, 'press and release share the point');
+  // Curvature: the largest lateral deviation from the start-to-press chord stays inside the
+  // human band (1-18% of the chord), so the path is neither straight nor a wild arc.
+  const moved = first.filter(([type]) => type === 'mouseMoved');
+  const ax = moved[0][1], ay = moved[0][2];
+  const chord = Math.hypot(press[1] - ax, press[2] - ay);
+  const deviation = Math.max(...moved.map(([, x, y]) =>
+    Math.abs((press[1] - ax) * (ay - y) - (ax - x) * (press[2] - ay)) / (chord || 1)));
+  assert.ok(deviation / chord >= 0.005 && deviation / chord <= 0.18, `deviation ${(deviation / chord).toFixed(3)}`);
 });
 
 test('natural typing gaps keep a human median, tail and entropy', async () => {
@@ -303,6 +317,10 @@ test('clicks, double clicks, hover and drag use human timings and exact release 
   events.length = 0;
   await page.act(identity, 'hover', { ref:button.ref });
   assert.equal(events.filter(event => event.type === 'mousePressed' || event.type === 'mouseReleased').length, 0);
+  const hoverMoves = events.filter(event => event.type === 'mouseMoved');
+  assert.ok(hoverMoves.length >= 8);
+  assert.ok(hoverMoves.at(-1).x >= 100 && hoverMoves.at(-1).x <= 200 &&
+    hoverMoves.at(-1).y >= 100 && hoverMoves.at(-1).y <= 130, 'hover settles inside the element');
 
   // The fixture gives every element the same rect, so this drag exercises the press, move and
   // release bookkeeping rather than a long distance. The destination is what must be exact.

@@ -122,9 +122,10 @@ export function createRhythm({ seed = null, profile = 'natural', speed = 1 } = {
     return clamp(parameters.duration.min, parameters.duration.max, raw * (drag ? parameters.drag.timeScale : 1));
   }
 
-  function overshoot(distance, targetSize = 0) {
+  function overshoot(distance, targetSize = 0, { drag = false } = {}) {
     const { chance, minDistance, minTarget, min, max, ratio } = parameters.overshoot;
-    if (!Number.isFinite(distance) || distance < minDistance) return 0;
+    // A drag must land on the drop point; corrections mid-drag would read as a miss.
+    if (drag || !Number.isFinite(distance) || distance < minDistance) return 0;
     if (!Number.isFinite(targetSize) || targetSize < minTarget) return 0;
     if (uniform(0, 1) >= chance) return 0;
     return clamp(min, max, uniform(ratio[0], ratio[1]) * distance);

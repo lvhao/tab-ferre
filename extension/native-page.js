@@ -1237,7 +1237,7 @@ export class NativePage {
     let duration = rhythm.duration(distance, { targetSize, drag });
     // Overshooting a small target or one near the viewport edge would miss; drags must
     // land exactly on the drop point.
-    const overshoot = drag || edge < 40 ? 0 : rhythm.overshoot(distance, targetSize);
+    const overshoot = edge < 40 ? 0 : rhythm.overshoot(distance, targetSize, { drag });
     if (overshoot) duration *= 1.15;
     // The main path ends past the target when overshooting; a couple of correction
     // events then pull the pointer back before the press.
