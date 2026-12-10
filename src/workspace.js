@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { isHighRisk } from '../extension/policy.js';
-import { inputs, newRoundSpec, validate, validateAction, webUrl } from './actions.js';
-import { codes, fail } from './errors.js';
+import { automaticRetryLimit, inputs, newRoundSpec, validate, validateAction, webUrl } from './actions.js';
+import { codes, fail, undispatched, withAttempt } from './errors.js';
 import {
   closeManyProperties, manyDefaultChars, manyDefaultPauseMs, manyLoadingRetries, manyLoadingRetryMs,
   manyMaxConcurrency, manyMaxTabs, manyMaxTotalChars, mapLimit, openManyProperties, rampWaves,
@@ -475,13 +475,13 @@ export function createWorkspace({
     // Batch callers use this to keep the record even when the bridge call never returns.
     onSession?.(session);
     try {
-      const opened = await bridge.call(session.id, 'open', {
+      const { value: opened } = await callWithRetry(session, 'open', {
         url: url.href, group: roundKey(owner, round.id), title: round.name,
         window: windowId, ...(referrer ? { referrer } : {}), ...(keepLive ? { keepLive: true } : {}),
         // Pinning the seed makes a whole run reproducible; otherwise each session draws
         // its own seed and stays random across runs.
         ...(process.env.TAB_FERRE_RHYTHM_SEED ? { seed: process.env.TAB_FERRE_RHYTHM_SEED } : {})
-      }, signal ? { signal } : undefined);
+      }, { signal });
       if (session.mode === 'opening') session.mode = opened?.mode || 'agent';
       if (opened?.keepLive !== undefined) session.keepLive = Boolean(opened.keepLive);
       if (Number.isInteger(opened?.windowId)) session.roundWindowId = opened.windowId;
@@ -503,6 +503,27 @@ export function createWorkspace({
       archive.log(session, 'open', 'failed');
       archive.prune();
       throw error;
+    }
+  }
+  async function callWithRetry(session, action, args, { signal = null } = {}) {
+    // One retry only when the extension proved the action never reached the browser, and only
+    // inside the action's original budget; the second attempt gets the remainder.
+    const deadline = now() + (Number.isFinite(bridge.timeoutMs) ? bridge.timeoutMs : 20_000);
+    let attempt = 0;
+    for (;;) {
+      attempt += 1;
+      try {
+        const value = await bridge.call(session.id, action, args, {
+          ...(signal ? { signal } : {}),
+          deadline
+        });
+        return { value, attempt };
+      } catch (error) {
+        const retry = attempt <= automaticRetryLimit && undispatched(error) && now() < deadline;
+        if (!retry) throw attempt > 1 ? withAttempt(error, attempt) : error;
+        // Kept in the session log so a person can see the first attempt never acted.
+        archive.log(session, action, 'retry');
+      }
     }
   }
   function sessionFor(actor, id) {
@@ -669,7 +690,9 @@ export function createWorkspace({
             : null;
           await safety.guardNavigation(session.owner, { origin: session.origin, tabs });
         }
-        let result = await bridge.call(id, action, args, options.signal ? { signal: options.signal } : undefined);
+        const sent = await callWithRetry(session, action, args, { signal: options.signal });
+        let result = sent.value;
+        if (sent.attempt > 1) result = { ...result, retried: true };
         if (action === 'click' && args.new_tab) {
           const target = webUrl(result.newTabUrl);
           if (target.origin !== session.origin) throw fail('New-tab link leaves the session origin', 409, codes.ORIGIN_MISMATCH);

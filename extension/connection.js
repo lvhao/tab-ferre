@@ -48,7 +48,12 @@ export function connectExtension(chrome, {
       const value = await tabs.execute(message.session, message.action, message.args);
       if (port) port.postMessage(nativeResult(message.id, value));
     } catch (error) {
-      if (port) port.postMessage({ type: 'result', id: message.id, error: error.message, code: codeFor(error) });
+      if (port) port.postMessage({
+        type: 'result', id: message.id, error: error.message, code: codeFor(error),
+        // Present only when the extension knows: absent means the action's fate is unknown,
+        // and the host keeps that conservative rather than guessing it was safe to retry.
+        ...(typeof error?.dispatched === 'boolean' ? { dispatched: error.dispatched } : {})
+      });
     }
   }
 

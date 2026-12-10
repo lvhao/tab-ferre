@@ -106,3 +106,17 @@ function codeForStatus(status) {
 export function fail(message, status = 400, code) {
   return Object.assign(new Error(message), { status, code: code || codeForStatus(status) });
 }
+
+// A retry is allowed only when the extension proved the action never reached the browser.
+// Missing means unknown (timeout, dropped channel, older extension) and stays non-retryable:
+// a duplicate click or submit is worse than a surfaced failure.
+export function undispatched(error) {
+  return error?.dispatched === false;
+}
+
+export function withAttempt(error, attempt, retried = false) {
+  if (!error || typeof error !== 'object') return error;
+  error.attempt = attempt;
+  if (retried) error.retried = true;
+  return error;
+}

@@ -58,16 +58,24 @@ export class NativeBridge {
       // Redact before the 300-character cut. Slicing first can end the message in the middle
       // of a credential (`Bearer AB`), and the host's later redaction has nothing left to
       // recognise. A cut that lands inside the placeholder is harmless: it carries no secret.
-      entry.reject(fail(redactText(String(message.error)).slice(0, 300),
-        statusFor(message.code), message.code || codes.ACTION_FAILED));
+      const failure = fail(redactText(String(message.error)).slice(0, 300),
+        statusFor(message.code), message.code || codes.ACTION_FAILED);
+      // The extension only sends this when it knows. Missing stays missing, so a timeout or a
+      // dropped channel is never mistaken for a provably undispatched action.
+      if (typeof message.dispatched === 'boolean') failure.dispatched = message.dispatched;
+      entry.reject(failure);
     } else {
       entry.resolve(message.value);
     }
   }
 
-  call(session, action, args = {}, { signal = null } = {}) {
+  call(session, action, args = {}, { signal = null, deadline = null } = {}) {
     if (!this.ws) throw fail('Extension offline; open Chrome and reload TabFerre', 503, codes.EXTENSION_OFFLINE);
     if (signal?.aborted) throw fail('Workflow cancelled before the browser call started', 409, codes.STOPPED);
+    // A retry shares the action's original budget instead of getting a fresh full timeout:
+    // two sequential 20s attempts would outlive both the host command budget and the caller.
+    const budget = deadline === null ? this.timeoutMs
+      : Math.max(1, Math.min(this.timeoutMs, deadline - Date.now()));
     const id = randomUUID();
     return new Promise((resolve, reject) => {
       const cleanup = () => {
@@ -78,7 +86,7 @@ export class NativeBridge {
         this.pending.delete(id);
         cleanup();
         reject(fail('Native channel timed out; outcome unknown, inspect the tab before retrying', 504, codes.OUTCOME_UNKNOWN));
-      }, this.timeoutMs);
+      }, budget);
       timer.unref?.();
       // A workflow cancel aborts the in-flight browser command instead of waiting out the
       // 20s command timeout. The command may already have reached the page, so the outcome is
@@ -91,7 +99,15 @@ export class NativeBridge {
       } : null;
       if (onAbort) signal.addEventListener('abort', onAbort, { once: true });
       this.pending.set(id, { resolve, reject, timer, signal, onAbort });
-      this.send({ type: 'command', id, session, action, args });
+      try { this.send({ type: 'command', id, session, action, args }); }
+      catch (error) {
+        // A failed write proves the extension never received the command, so this one is
+        // safe to retry; a later timeout or disconnect proves nothing and stays unknown.
+        this.pending.delete(id);
+        cleanup();
+        reject(Object.assign(fail(`Native channel send failed: ${error.message}`, 503, codes.EXTENSION_OFFLINE),
+          { dispatched: false }));
+      }
     });
   }
 

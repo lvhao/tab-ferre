@@ -199,7 +199,10 @@ export async function callTool(active, invoke, name, args = {}) {
         type: 'text',
         text: JSON.stringify({
           error: redactText(error?.message), code: error?.code || 'ACTION_FAILED',
-          ...(error?.details !== undefined ? { details: redactDeep(error.details) } : {})
+          ...(error?.details !== undefined ? { details: redactDeep(error.details) } : {}),
+          ...(typeof error?.dispatched === 'boolean' ? { dispatched: error.dispatched } : {}),
+          ...(Number.isInteger(error?.attempt) ? { attempt: error.attempt } : {}),
+          ...(error?.retried === true ? { retried: true } : {})
         })
       }]
     };

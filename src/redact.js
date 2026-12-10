@@ -553,6 +553,14 @@ export function redactError(error, fallbackCode = 'ACTION_FAILED') {
       result.hasSecret = Boolean(hasSecret);
     const details = safeGet(source, 'details');
     if (details !== undefined && details !== READ_THREW) result.details = redactDeep(details);
+    // Retry protocol fields are booleans/numbers, not text: pass them through unchanged so
+    // batch halts and digests keep the same retry story as a single action.
+    const dispatched = safeGet(source, 'dispatched');
+    if (typeof dispatched === 'boolean') result.dispatched = dispatched;
+    const attempt = safeGet(source, 'attempt');
+    if (Number.isInteger(attempt) && attempt > 0) result.attempt = attempt;
+    const retried = safeGet(source, 'retried');
+    if (retried === true) result.retried = true;
     return result;
   } catch {
     return { error: REDACTED, code: fallbackCode };

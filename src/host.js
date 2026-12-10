@@ -124,7 +124,10 @@ export async function nativeHost({
         const safe = redactError(error, codes.ACTION_FAILED);
         reply({
           error: safe.error, code: safe.code, status: error?.status || 500,
-          ...(error?.details ? { details: safe.details } : {})
+          ...(error?.details ? { details: safe.details } : {}),
+          ...(typeof safe.dispatched === 'boolean' ? { dispatched: safe.dispatched } : {}),
+          ...(Number.isInteger(safe.attempt) ? { attempt: safe.attempt } : {}),
+          ...(safe.retried === true ? { retried: true } : {})
         });
       }
     });

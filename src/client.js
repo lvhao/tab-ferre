@@ -56,6 +56,11 @@ export function client(owner) {
         const error = fail(message.error, message.status || 500, message.code || codes.ACTION_FAILED);
         // Structured safety fields (cooldown reason/remaining) ride along with the error.
         if (message.details !== undefined) error.details = message.details;
+        // Retry bookkeeping crosses the socket so CLI and MCP callers can tell a safe retry
+        // from a possible double action.
+        if (typeof message.dispatched === 'boolean') error.dispatched = message.dispatched;
+        if (Number.isInteger(message.attempt)) error.attempt = message.attempt;
+        if (message.retried === true) error.retried = true;
         finish(error);
       } else finish(null, message.value);
     });

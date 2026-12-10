@@ -1,5 +1,9 @@
 import { fail } from './config.js';
 
+// One automatic retry, only for a failure the extension proved happened before dispatch.
+// The budget is the action's own, so a retry cannot extend how long one command may run.
+export const automaticRetryLimit = 1;
+
 const string = { type: 'string', minLength: 1, maxLength: 2048 };
 const optional = spec => ({ ...spec, optional: true });
 const ref = { ...string, maxLength: 100 };
