@@ -100,3 +100,47 @@ test('an extension error is redacted before the 300-character cut', async () => 
   assert.equal(plain.length, 300);
   assert.equal(plain, 'y'.repeat(300));
 });
+
+test('the dispatched fact crosses the wire and is never invented', async () => {
+  const sent = [];
+  const bridge = new NativeBridge(() => {}, { send: message => sent.push(message), timeoutMs: 5000 });
+  bridge.handle({ type: 'hello', protocol: protocolVersion, sessions: [] });
+
+  for (const [wire, expected] of [[false, false], [true, true], [undefined, undefined]]) {
+    const pending = bridge.call('session', 'click', { ref: 'e1' });
+    const command = sent.filter(message => message.type === 'command').at(-1);
+    bridge.handle({ type: 'result', id: command.id, error: 'failed', code: 'STALE_REF', dispatched: wire });
+    await assert.rejects(pending, error => {
+      assert.equal(error.code, 'STALE_REF');
+      assert.equal(error.dispatched, expected);
+      return true;
+    });
+  }
+});
+
+test('a retry deadline shortens the native channel wait to the action budget', async () => {
+  const sent = [];
+  const bridge = new NativeBridge(() => {}, { send: message => sent.push(message), timeoutMs: 5000 });
+  bridge.handle({ type: 'hello', protocol: protocolVersion, sessions: [] });
+  const started = Date.now();
+  const pending = bridge.call('session', 'click', { ref: 'e1' }, { deadline: started + 30 });
+  await assert.rejects(pending, error => error.code === 'OUTCOME_UNKNOWN');
+  assert.ok(Date.now() - started < 1000, 'the call must not wait the full 5s timeout');
+  assert.equal(bridge.pending.size, 0);
+});
+
+test('a failed channel write is provably undispatched and leaves no pending entry', async () => {
+  let failWrite = false;
+  const bridge = new NativeBridge(() => {}, {
+    timeoutMs: 5000,
+    send: () => { if (failWrite) throw new Error('socket closed'); }
+  });
+  bridge.handle({ type: 'hello', protocol: protocolVersion, sessions: [] });
+  failWrite = true;
+  await assert.rejects(bridge.call('session', 'click', { ref: 'e1' }), error => {
+    assert.equal(error.dispatched, false);
+    assert.equal(error.code, 'EXTENSION_OFFLINE');
+    return true;
+  });
+  assert.equal(bridge.pending.size, 0);
+});

@@ -202,6 +202,9 @@ export class ManagedTabs {
       catch (error) {
         const failure = typeof error?.code === 'string' && error.code
           ? error : new TabError(codeFor(error), error?.message ?? String(error), error);
+        // The dispatch fact is set by the command that owned the work; wrapping must not lose
+        // it, or the host cannot tell a safe retry from a possible double action.
+        if (typeof error?.dispatched === 'boolean') failure.dispatched = error.dispatched;
         // A challenge page is a risk-control stop: yield the tab before returning, so the
         // person can act even if the agent never calls handoff.
         if (failure.code === codes.CHALLENGE) await this.#handoffChallenge(id, failure);
@@ -230,9 +233,18 @@ export class ManagedTabs {
         limitFor(action, this.#timeouts, args, entry ? isHighRisk(entry.origin) : false), action);
       this.#commands.set(id, command);
       try { return await command.run(work); }
+      catch (error) {
+        if (error && typeof error === 'object' && typeof error.dispatched !== 'boolean')
+          error.dispatched = command.dispatched;
+        throw error;
+      }
       finally { this.#commands.delete(id); }
     });
   }
+  // Record that this action has reached the browser. Placed at the last point before the
+  // page can act, not at the first browser read: a missing tab or a failed debugger attach
+  // still proves nothing has happened and stays retryable.
+  #dispatch(id) { this.#commands.get(id)?.dispatch(); }
   #browser(entry) { return this.#commands.get(entry.id)?.chrome || this.#chrome; }
   #pause(entry, milliseconds) {
     return this.#commands.get(entry.id)?.pause(milliseconds) || sleep(milliseconds);
@@ -573,6 +585,9 @@ export class ManagedTabs {
     if (!window) window = await chrome.windows.getLastFocused({ windowTypes: ['normal'] });
     if (window.incognito) throw new TabError(codes.INVALID_REQUEST, 'Use a regular Chrome window');
     const command = this.#commands.get(id);
+    // Creating the tab is the dispatch: after this the user can see it, and a retry would
+    // leave an orphan behind even if the following steps failed.
+    command.dispatch();
     const tab = await editTabs(() => command.acquire(
       () => this.#chrome.tabs.create({ windowId: window.id, url: 'about:blank', active: false }),
       created => this.#chrome.tabs.remove(created.id)
@@ -631,6 +646,7 @@ export class ManagedTabs {
     await this.#scope(entry);
     const page = await this.#page(entry);
     if (action === 'reload') {
+      this.#dispatch(entry.id);
       await this.#send(entry, 'Page.reload', { ignoreCache:false });
       // Redundant with Page.frameNavigated, but navigation events may race the next command.
       page.invalidateFrames();
@@ -642,6 +658,7 @@ export class ManagedTabs {
     const target = entries[targetIndex];
     if (!target) throw new Error(`No ${action} history entry`);
     if (new URL(target.url).origin !== entry.origin) throw new TabError(codes.ORIGIN_MISMATCH, `Navigation ${action} would leave the session origin`);
+    this.#dispatch(entry.id);
     await this.#send(entry, 'Page.navigateToHistoryEntry', { entryId:target.id });
     page.invalidateFrames();
     return { ok:true, url:target.url };
@@ -982,12 +999,13 @@ export class ManagedTabs {
     if (action === 'open') return this.#open(id, args);
     const entry = this.#sessions.get(id);
     if (!entry) throw new TabError(codes.NO_SUCH_TAB, 'No such managed tab');
-    if (action === 'handoff') return this.#setMode(entry, 'human');
+    if (action === 'handoff') { this.#dispatch(id); return this.#setMode(entry, 'human'); }
     if (action === 'ungroup') {
       // Ending a round removes its Chrome group without closing pages the human has taken over.
       const chrome = this.#browser(entry);
       const group = entry.group;
       const tab = await chrome.tabs.get(entry.tab).catch(() => null);
+      this.#dispatch(id);
       if (tab && tab.groupId >= 0) await editTabs(() => chrome.tabs.ungroup([entry.tab]));
       entry.group = -1;
       entry.groupKey = '';
@@ -998,6 +1016,7 @@ export class ManagedTabs {
     if (entry.mode !== 'agent') throw new TabError(codes.HUMAN_CONTROL, 'Human has control');
     if (action === 'close') {
       const chrome = this.#browser(entry);
+      this.#dispatch(id);
       await editTabs(() => chrome.tabs.remove(entry.tab));
       this.#forget(entry);
       await this.#save(entry);
@@ -1012,13 +1031,17 @@ export class ManagedTabs {
     }
     if (action === 'keep_live') {
       entry.keepLive = Boolean(args.enabled);
+      this.#dispatch(id);
       await this.#page(entry);
       await this.#applyKeepLive(entry);
       await this.#save(entry);
       return { keepLive:entry.keepLive };
     }
     if (action === 'dialog') {
-      if (args.action !== 'status') await this.#page(entry);
+      if (args.action !== 'status') {
+        this.#dispatch(id);
+        await this.#page(entry);
+      }
       return this.#dialog(entry, args);
     }
     if (action === 'console') { await this.#diagnostics(entry); return this.#events(entry, 'console', Boolean(args.clear)); }
@@ -1028,37 +1051,38 @@ export class ManagedTabs {
       if (url.origin !== entry.origin || url.username || url.password) throw new TabError(codes.ORIGIN_MISMATCH, 'Origin mismatch');
       const chrome = this.#browser(entry);
       const before = await this.#documentToken(entry);
+      this.#dispatch(id);
       await editTabs(() => chrome.tabs.update(entry.tab, { url: url.href }));
       entry.page?.invalidateFrames();
       const result = { ok: true };
       return args.settle === false ? result : { ...result, ...(await this.#settle(entry, before, args)) };
     }
     const identity = await this.#identity(entry);
-    if (action === 'wait') return this.#wait(entry, identity, args);
-    if (action === 'read') return (await this.#page(entry)).read(identity);
-    if (action === 'extract') return (await this.#page(entry)).extract(identity, args);
-    if (action === 'get') return (await this.#page(entry)).get(identity, args);
-    if (action === 'is') return (await this.#page(entry)).is(identity, args);
-    if (action === 'find') return this.#withInput(entry, () => this.#find(entry, identity, args));
+    if (action === 'wait') { this.#dispatch(id); return this.#wait(entry, identity, args); }
+    if (action === 'read') { const page = await this.#page(entry); this.#dispatch(id); return page.read(identity); }
+    if (action === 'extract') { const page = await this.#page(entry); this.#dispatch(id); return page.extract(identity, args); }
+    if (action === 'get') { const page = await this.#page(entry); this.#dispatch(id); return page.get(identity, args); }
+    if (action === 'is') { const page = await this.#page(entry); this.#dispatch(id); return page.is(identity, args); }
+    if (action === 'find') return this.#withInput(entry, () => { this.#dispatch(id); return this.#find(entry, identity, args); });
     if (action === 'press') {
       await this.#page(entry);
-      const result = await this.#withInput(entry, () => this.#inputs(entry).press(args.key, { natural: isHighRisk(entry.origin) }));
+      const result = await this.#withInput(entry, () => { this.#dispatch(id); return this.#inputs(entry).press(args.key, { natural: isHighRisk(entry.origin) }); });
       return args.settle === false ? result : { ...result, ...(await this.#settle(entry, identity.document, args)) };
     }
     if (action === 'keyboard') {
       await this.#page(entry);
-      const result = await this.#withInput(entry, () => this.#keyboard(entry, args));
+      const result = await this.#withInput(entry, () => { this.#dispatch(id); return this.#keyboard(entry, args); });
       return args.settle === false ? result : { ...result, ...(await this.#settle(entry, identity.document, args)) };
     }
-    if (action === 'mouse') { await this.#page(entry); return this.#withInput(entry, () => this.#mouse(entry, args)); }
-    if (action === 'set') return this.#set(entry, args);
-    if (action === 'pdf') return this.#pdf(entry, identity);
-    if (action === 'screenshot') return this.#capture(entry, identity, args);
-    if (action === 'scroll') return this.#withInput(entry, () => this.#scroll(entry, args));
+    if (action === 'mouse') { await this.#page(entry); return this.#withInput(entry, () => { this.#dispatch(id); return this.#mouse(entry, args); }); }
+    if (action === 'set') { this.#dispatch(id); return this.#set(entry, args); }
+    if (action === 'pdf') { await this.#page(entry); this.#dispatch(id); return this.#pdf(entry, identity); }
+    if (action === 'screenshot') { await this.#page(entry); this.#dispatch(id); return this.#capture(entry, identity, args); }
+    if (action === 'scroll') return this.#withInput(entry, () => { this.#dispatch(id); return this.#scroll(entry, args); });
     const page = await this.#page(entry);
-    if (action === 'snapshot') return this.#withoutControls(entry, identity, () => page.snapshot(identity, true, args));
-    if (action === 'frame_main' && typeof page.frame === 'function') return page.frame(identity, { main:true });
-    if (action === 'frame' && typeof page.frame === 'function') return page.frame(identity, args);
+    if (action === 'snapshot') { this.#dispatch(id); return this.#withoutControls(entry, identity, () => page.snapshot(identity, true, args)); }
+    if (action === 'frame_main' && typeof page.frame === 'function') { this.#dispatch(id); return page.frame(identity, { main:true }); }
+    if (action === 'frame' && typeof page.frame === 'function') { this.#dispatch(id); return page.frame(identity, args); }
     if (action === 'click' && args.new_tab) {
       const href = await page.get(identity, { kind:'attr', ref:args.ref, attribute:'href' });
       if (!href?.value) throw new TabError(codes.INVALID_REQUEST, 'New-tab click requires a link with an href');
@@ -1078,8 +1102,8 @@ export class ManagedTabs {
     if (!elementActions.has(action)) throw new TabError(codes.UNKNOWN_ACTION, 'Unknown tab action');
     const settle = args.settle !== false && settleActions.has(action);
     const result = action === 'click'
-      ? await this.#withInput(entry, () => this.#withoutControls(entry, identity, () => page.act(identity, action, args, { settle })))
-      : await this.#withInput(entry, () => page.act(identity, action, args, { settle }));
+      ? await this.#withInput(entry, () => { this.#dispatch(id); return this.#withoutControls(entry, identity, () => page.act(identity, action, args, { settle })); })
+      : await this.#withInput(entry, () => { this.#dispatch(id); return page.act(identity, action, args, { settle }); });
     return settle ? { ...result, ...(await this.#settle(entry, identity.document, args)) } : result;
   }
 }

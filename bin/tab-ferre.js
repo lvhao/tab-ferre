@@ -546,7 +546,11 @@ try {
       ...(error.details !== undefined ? { details: error.details } : {})
     }));
   else {
-    console.error(`tab-ferre: ${error.code ? `[${error.code}] ` : ''}${error.message}`);
+    const retry = [
+      Number.isInteger(error.attempt) ? `attempt ${error.attempt}` : '',
+      error.dispatched === true ? 'dispatched' : ''
+    ].filter(Boolean).join(', ');
+    console.error(`tab-ferre: ${error.code ? `[${error.code}] ` : ''}${error.message}${retry ? ` (${retry})` : ''}`);
     // Keep the structured safety fields visible without changing the one-line error format.
     if (error.details !== undefined)
       console.error(JSON.stringify({ code: error.code || 'ACTION_FAILED', details: error.details }));

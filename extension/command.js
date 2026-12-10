@@ -8,6 +8,7 @@ export class Command {
   #timeout;
   #deadline = 0;
   #error;
+  #dispatched = false;
   #adapters = new WeakMap();
   chrome;
 
@@ -21,6 +22,10 @@ export class Command {
   // Milliseconds left before this execution is aborted; callers that add an optional tail
   // (such as settling after an action) must fit inside it instead of tripping the timeout.
   get remaining() { return Math.max(0, this.#deadline - Date.now()); }
+  // Set immediately before the action is handed to the page or Chrome. A failure after this
+  // point may already have acted, so the host must not retry it automatically.
+  get dispatched() { return this.#dispatched; }
+  dispatch() { this.#dispatched = true; }
   async run(work) {
     const timer = setTimeout(() => this.#controller.abort(this.#error), this.#timeout);
     timer?.unref?.();

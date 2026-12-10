@@ -929,3 +929,19 @@ test('settle: settle:false returns as soon as the input is sent; navigate settle
   assert.equal(navigated.settled, true);
   assert.equal((await tabs.execute('first','snapshot')).document, navigated.document);
 });
+
+test('a failure before dispatch is marked retryable; a page failure is not', async context => {
+  const { tabs } = await fixture(context);
+  // Rejected before a tab is created: nothing reached Chrome, so the host may retry.
+  await assert.rejects(tabs.execute('first','open',{ url:'chrome://settings' }), error => {
+    assert.equal(error.code, 'INVALID_REQUEST');
+    assert.equal(error.dispatched, false);
+    return true;
+  });
+  // The page did receive the click; a stale ref is a failure after dispatch.
+  await assert.rejects(tabs.execute('first','click',{ ref:'missing-ref' }), error => {
+    assert.equal(error.code, 'STALE_REF');
+    assert.equal(error.dispatched, true);
+    return true;
+  });
+});
