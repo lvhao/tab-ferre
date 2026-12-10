@@ -3,6 +3,7 @@ import { codes, TabError, codeFor } from './errors.js';
 import { isHighRisk } from './policy.js';
 import { Command } from './command.js';
 import { NativeInput } from './input.js';
+import { createRhythm, randomSeed, estimateInputBudget } from './humanize.js';
 
 const sleep = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds));
 // While a human drags a tab, Chrome rejects tab-strip edits with "Tabs cannot be edited
@@ -32,11 +33,15 @@ export const elementActions = new Set(['click','tap','dblclick','type','hover','
 const commandTimeouts = { normal:10_000, heavy:18_000, wait:14_000, input:2_500, handoff:2_000 };
 const heavyCommands = new Set(['open','snapshot','screenshot','pdf','extract']);
 const textCommands = new Set(['type','fill','keyboard']);
-const limitFor = (action, timeouts, args) => {
+const limitFor = (action, timeouts, args, highRisk = false) => {
   // Per-key typing spends real time between characters; size the deadline to the text so
-  // long inputs do not look like a wedged tab.
-  if (textCommands.has(action) && typeof args?.text === 'string')
-    return timeouts.normal + Math.min(20_000, [...args.text].length * 40);
+  // long inputs do not look like a wedged tab. Human-like typing is slower by design, so
+  // its deadline uses the rhythm kernel's own budget estimate.
+  if (textCommands.has(action) && typeof args?.text === 'string') {
+    const characters = [...args.text].length;
+    const flat = timeouts.normal + Math.min(20_000, characters * 40);
+    return highRisk ? Math.max(flat, estimateInputBudget(characters)) : flat;
+  }
   return action === 'wait' ? timeouts.wait
     : heavyCommands.has(action) ? timeouts.heavy : timeouts.normal;
 };
@@ -206,7 +211,9 @@ export class ManagedTabs {
   }
   #execute(id, action, args, work) {
     return this.#serial(id, async () => {
-      const command = new Command(this.#chrome, limitFor(action, this.#timeouts, args), action);
+      const entry = this.#sessions.get(id);
+      const command = new Command(this.#chrome,
+        limitFor(action, this.#timeouts, args, entry ? isHighRisk(entry.origin) : false), action);
       this.#commands.set(id, command);
       try { return await command.run(work); }
       finally { this.#commands.delete(id); }
@@ -423,9 +430,17 @@ export class ManagedTabs {
       (method, args = {}) => this.#send(entry, method, args),
       identity => this.#verify(entry, identity),
       entry.origin,
-      { inputMs: this.#timeouts.input, input:this.#inputs(entry) }
+      { inputMs: this.#timeouts.input, input:this.#inputs(entry), rhythm:this.#rhythm(entry, 'pointer') }
     );
     return entry.page;
+  }
+  // A session pins its rhythm to one seed, so a run can be replayed event for event. Each
+  // stream derives its own generator from the session seed: pointer and keyboard draws stay
+  // independent, and a different stream cannot shift the other's sequence.
+  #rhythm(entry, stream) {
+    const key = `rhythm:${stream}`;
+    entry[key] ||= createRhythm({ seed:`${entry.rhythmSeed}:${stream}` });
+    return entry[key];
   }
   async #send(entry, method, args = {}) {
     return this.#browser(entry).debugger.sendCommand({ tabId:entry.tab }, method, args);
@@ -434,7 +449,8 @@ export class ManagedTabs {
   // event so one stalled pointer or key does not consume the whole command deadline.
   #inputs(entry) {
     entry.input ||= new NativeInput((method, args) => this.#send(entry, method, args), {
-      timeoutMs:this.#timeouts.input, pause:milliseconds => this.#pause(entry, milliseconds)
+      timeoutMs:this.#timeouts.input, pause:milliseconds => this.#pause(entry, milliseconds),
+      rhythm:this.#rhythm(entry, 'keyboard'), natural:isHighRisk(entry.origin)
     });
     return entry.input;
   }
@@ -548,6 +564,7 @@ export class ManagedTabs {
       created => this.#chrome.tabs.remove(created.id)
     ));
     const entry = { id, tab: tab.id, origin: target.origin, mode: 'agent', groupKey, keepLive, dialog:null,
+      rhythmSeed: Number.isInteger(args.seed) ? args.seed : (typeof args.seed === 'string' && args.seed ? args.seed : randomSeed()),
       console:[], errors:[], settings:{} };
     try {
       await this.#serial(`group:${window.id}`, async () => {
@@ -685,7 +702,9 @@ export class ManagedTabs {
   async #keyboard(entry, args) {
     const humanize = args.humanize !== false;
     if (args.mode === 'inserttext') await this.#input(entry, 'Input.insertText', { text:args.text });
-    else await this.#inputs(entry).type(args.text, { humanize });
+    else await this.#inputs(entry).type(args.text, {
+      humanize, natural: args.humanize === true || (args.humanize !== false && isHighRisk(entry.origin))
+    });
     return { ok:true, mode:args.mode, length:[...args.text].length, humanized:args.mode !== 'inserttext' && humanize };
   }
   async #wheel(entry, dx, dy) {
@@ -704,7 +723,7 @@ export class ManagedTabs {
       await this.#input(entry, 'Input.dispatchMouseEvent', {
         type:'mouseWheel', x, y, deltaX:dx / steps, deltaY:dy / steps
       }, Math.min(this.#timeouts.input, remaining));
-      if (step < steps - 1) await this.#pause(entry, 25 + Math.random() * 65);
+      if (step < steps - 1) await this.#pause(entry, this.#rhythm(entry, 'scroll').uniform(25, 90));
     }
     return { ok:true, dx, dy, steps, humanized:true };
   }
@@ -917,7 +936,7 @@ export class ManagedTabs {
     if (action === 'get') return (await this.#page(entry)).get(identity, args);
     if (action === 'is') return (await this.#page(entry)).is(identity, args);
     if (action === 'find') return this.#withInput(entry, () => this.#find(entry, identity, args));
-    if (action === 'press') { await this.#page(entry); return this.#withInput(entry, () => this.#inputs(entry).press(args.key)); }
+    if (action === 'press') { await this.#page(entry); return this.#withInput(entry, () => this.#inputs(entry).press(args.key, { natural: isHighRisk(entry.origin) })); }
     if (action === 'keyboard') { await this.#page(entry); return this.#withInput(entry, () => this.#keyboard(entry, args)); }
     if (action === 'mouse') { await this.#page(entry); return this.#withInput(entry, () => this.#mouse(entry, args)); }
     if (action === 'set') return this.#set(entry, args);

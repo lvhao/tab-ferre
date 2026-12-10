@@ -1,6 +1,7 @@
 import { codes, TabError } from './errors.js';
 import { isHighRisk } from './policy.js';
 import { NativeInput } from './input.js';
+import { createRhythm } from './humanize.js';
 
 const sleep = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds));
 const trim = value => String(value ?? '').replace(/\s+/g, ' ').trim().slice(0, 240);
@@ -308,7 +309,7 @@ async function elementAction(action, args, origin) {
       if (parent === node) return true;
     return false;
   };
-  const hit = (random = false) => {
+  const hit = (random = false, jitter = null) => {
     node.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
     let point;
     for (const rect of node.getClientRects()) {
@@ -318,13 +319,20 @@ async function elementAction(action, args, origin) {
       const candidates = [];
       if (random) {
         // A small jitter around the center: enough to avoid a fixed signature without
-        // drifting onto a nested control that sits near the element's edge.
+        // drifting onto a nested control that sits near the element's edge. The offset
+        // arrives from the seeded rhythm so a pinned seed reproduces the landing point;
+        // the page only falls back to its own draw when no offset was supplied.
         const jitterX = Math.min(14, (right - left) * 0.3), jitterY = Math.min(8, (bottom - top) * 0.3);
-        for (let attempt = 0; attempt < 6; attempt++)
-          candidates.push([
-            (left + right) / 2 + (Math.random() * 2 - 1) * jitterX,
-            (top + bottom) / 2 + (Math.random() * 2 - 1) * jitterY
-          ]);
+        if (Number.isFinite(jitter?.x) && Number.isFinite(jitter?.y)) {
+          const offsetX = Math.max(-1, Math.min(1, jitter.x)), offsetY = Math.max(-1, Math.min(1, jitter.y));
+          candidates.push([(left + right) / 2 + offsetX * jitterX, (top + bottom) / 2 + offsetY * jitterY]);
+        } else {
+          for (let attempt = 0; attempt < 6; attempt++)
+            candidates.push([
+              (left + right) / 2 + (Math.random() * 2 - 1) * jitterX,
+              (top + bottom) / 2 + (Math.random() * 2 - 1) * jitterY
+            ]);
+        }
       }
       candidates.push([(left + right) / 2, (top + bottom) / 2], [left + 1, top + 1], [right - 1, bottom - 1]);
       for (const [x, y] of candidates) {
@@ -334,7 +342,7 @@ async function elementAction(action, args, origin) {
           if (!inner || inner === found) break;
           found = inner;
         }
-        if (contains(found)) { point = { x, y }; break; }
+        if (contains(found)) { point = { x, y, width: right - left, height: bottom - top }; break; }
       }
       if (point) break;
     }
@@ -470,7 +478,7 @@ async function elementAction(action, args, origin) {
   ensureVisible();
   if (action === 'point') {
     ensureEnabled();
-    return hit(args.random === true);
+    return hit(args.random === true, args.jitter);
   }
   if (action === 'safe') {
     ensureEnabled();
@@ -947,14 +955,18 @@ export class NativePage {
   #topContext;
   #topUrl;
   #humanize;
+  #rhythm;
   #pointer;
   #viewport;
   #inputs;
-  constructor(send, verify, origin, { inputMs = 2_500, input } = {}) {
+  constructor(send, verify, origin, { inputMs = 2_500, input, rhythm = null } = {}) {
     this.#send = send;
     this.#verify = verify;
     this.#origin = origin;
-    this.#inputs = input || new NativeInput(send, { timeoutMs:inputMs });
+    this.#rhythm = rhythm || createRhythm();
+    // The keyboard gets its own derived stream so pointer moves never shift key gaps.
+    const inputRhythm = rhythm ? createRhythm({ seed: `${rhythm.seed}:keyboard` }) : createRhythm();
+    this.#inputs = input || new NativeInput(send, { timeoutMs:inputMs, rhythm:inputRhythm, natural:isHighRisk(origin) });
     this.#prefix = crypto.randomUUID();
     this.#objectGroup = `tab-ferre-${this.#prefix}`;
     this.#sequence = 0;
@@ -1105,7 +1117,8 @@ export class NativePage {
     }
   }
   async #framePoint(entry, random = false) {
-    const point = await this.#callElement(entry, 'point', { random });
+    const jitter = random ? { x: this.#rhythm.uniform(-1, 1), y: this.#rhythm.uniform(-1, 1) } : undefined;
+    const point = await this.#callElement(entry, 'point', { random, jitter });
     let frame = this.#frames.get(entry.frame);
     while (frame?.parent) {
       const parent = this.#frames.get(frame.parent);
@@ -1120,7 +1133,7 @@ export class NativePage {
     }
     return point;
   }
-  async #typeText(entry, value, { replace = false, expected } = {}) {
+  async #typeText(entry, value, { replace = false, expected, natural = false } = {}) {
     try {
       await this.#callElement(entry, 'guard');
       await this.#callElement(entry, 'focus');
@@ -1128,7 +1141,7 @@ export class NativePage {
     if (replace) await this.#callElement(entry, 'fill', { text:'' });
     let typed = 0;
     try {
-      typed = await this.#inputs.type(String(value));
+      typed = await this.#inputs.type(String(value), { natural });
       if (expected !== undefined) {
         const current = await this.#callElement(entry, 'inspect', { kind:'value' });
         if (String(current?.value ?? '') !== String(expected)) return typed === 0 ? false : 'partial';
@@ -1161,12 +1174,13 @@ export class NativePage {
     const human = args.humanize === true || (args.humanize !== false && this.#humanize);
     try {
       const point = await this.#framePoint(entry, human);
+      const targetSize = Math.min(Number(point.width) || 0, Number(point.height) || 0);
       let end = point;
       if (action === 'hover') {
-        if (human) await this.#humanMove(send, point);
+        if (human) await this.#humanMove(send, point, { targetSize });
         else await send('mouseMoved', point.x, point.y);
       } else if (action === 'click' || action === 'dblclick') {
-        if (human) await this.#humanMove(send, point);
+        if (human) await this.#humanMove(send, point, { targetSize });
         else await send('mouseMoved', point.x, point.y);
         const clicks = action === 'dblclick' ? 2 : 1;
         const buttons = { left:1, right:2, middle:4 }[button];
@@ -1174,21 +1188,24 @@ export class NativePage {
           // A person presses right after aiming; the aiming time already sits in
           // the move. The dwell between press and release is the part that has
           // to stay inside the human 60-120ms band.
-          if (human) await sleep(5 + Math.random() * 30);
+          if (human) await sleep(this.#rhythm.uniform(20, 70));
           await send('mousePressed', point.x, point.y, { button, buttons, clickCount:count });
-          if (human) await sleep(40 + Math.random() * 70);
+          if (human) await sleep(this.#rhythm.uniform(55, 150));
           await send('mouseReleased', point.x, point.y, { button, buttons:0, clickCount:count });
-          if (human && count < clicks) await sleep(70 + Math.random() * 120);
+          if (human && count < clicks) await sleep(this.#rhythm.uniform(80, 180));
         }
       } else if (action === 'drag') {
         const destination = await this.#framePoint(target, human);
+        const destinationSize = Math.min(Number(destination.width) || 0, Number(destination.height) || 0);
         end = destination;
-        if (human) await this.#humanMove(send, point);
+        if (human) await this.#humanMove(send, point, { targetSize });
         else await send('mouseMoved', point.x, point.y);
         await send('mousePressed', point.x, point.y, { button:'left', buttons:1, clickCount:1 });
         if (human) {
-          await sleep(30 + Math.random() * 60);
-          await this.#humanMove(send, destination, { button:'left', buttons:1 });
+          // A held drag occasionally pauses mid-way while the person re-aims.
+          await sleep(this.#rhythm.uniform(30, 90));
+          if (this.#rhythm.uniform(0, 1) < 0.3) await sleep(this.#rhythm.uniform(40, 120));
+          await this.#humanMove(send, destination, { button:'left', buttons:1, drag:true, targetSize:destinationSize });
         } else {
           for (let step = 1; step <= 4; step++) {
             await send('mouseMoved',
@@ -1205,28 +1222,63 @@ export class NativePage {
       return false;
     }
   }
-  // A curved approach with small timing jitter, so the pointer arrives at the element
-  // from somewhere else instead of teleporting onto its center. The pace matches a
-  // quick human flick: fewer, larger steps than the old tremor profile, because a
-  // 300-500ms glide is slower than any real pointer move and just as detectable.
-  async #humanMove(send, point, { button = 'none', buttons = 0 } = {}) {
+  // A minimum-jerk approach: the pointer accelerates and decelerates like an arm move,
+  // arrives on a curved path, sometimes overshoots and corrects, and settles with a
+  // sub-pixel drift before the press. Durations come from the seeded rhythm, so a pinned
+  // seed reproduces the whole trajectory.
+  async #humanMove(send, point, { button = 'none', buttons = 0, drag = false, targetSize = 0 } = {}) {
+    const rhythm = this.#rhythm;
     const start = await this.#pointerStart(point);
-    const dx = point.x - start.x, dy = point.y - start.y;
+    let dx = point.x - start.x, dy = point.y - start.y;
     const distance = Math.hypot(dx, dy);
-    const steps = Math.min(16, Math.max(5, Math.round(distance / 22)));
     const normalX = distance ? -dy / distance : 0, normalY = distance ? dx / distance : 0;
-    const bend = (Math.random() * 2 - 1) * Math.min(70, distance * 0.25);
-    const first = { x: start.x + dx * 0.32 + normalX * bend, y: start.y + dy * 0.32 + normalY * bend };
-    const second = { x: start.x + dx * 0.68 + normalX * bend * 0.45, y: start.y + dy * 0.68 + normalY * bend * 0.45 };
+    const viewport = await this.#viewportSize();
+    const edge = Math.min(point.x, point.y, viewport.width - point.x, viewport.height - point.y);
+    let duration = rhythm.duration(distance, { targetSize, drag });
+    // Overshooting a small target or one near the viewport edge would miss; drags must
+    // land exactly on the drop point.
+    const overshoot = edge < 40 ? 0 : rhythm.overshoot(distance, targetSize, { drag });
+    if (overshoot) duration *= 1.15;
+    // The main path ends past the target when overshooting; a couple of correction
+    // events then pull the pointer back before the press.
+    const endX = overshoot ? point.x + (dx / (distance || 1)) * overshoot : point.x;
+    const endY = overshoot ? point.y + (dy / (distance || 1)) * overshoot : point.y;
+    const pathX = endX - start.x, pathY = endY - start.y;
+    const chord = Math.hypot(pathX, pathY);
+    const pathNormalX = chord ? -pathY / chord : 0, pathNormalY = chord ? pathX / chord : 0;
+    // A bounded lateral bow: the curve deviates a predictable fraction of the chord
+    // (about 1–4% after the cubic's midpoint factor) instead of sometimes running straight.
+    const bend = rhythm.bend(distance);
+    const first = { x: start.x + pathX * 0.32 + pathNormalX * bend, y: start.y + pathY * 0.32 + pathNormalY * bend };
+    const second = { x: start.x + pathX * 0.68 + pathNormalX * bend * 0.45, y: start.y + pathY * 0.68 + pathNormalY * bend * 0.45 };
+    const steps = Math.min(48, Math.max(8, Math.round(duration / 16)));
+    const stepMs = duration / steps;
     for (let step = 1; step <= steps; step++) {
-      const t = step / steps, eased = t * t * (3 - 2 * t), inverse = 1 - eased;
+      const t = step / steps;
+      // Minimum-jerk position profile: s(τ)=10τ³−15τ⁴+6τ⁵. Its velocity peaks at τ=0.5.
+      const eased = t * t * t * (10 + t * (-15 + 6 * t)), inverse = 1 - eased;
       const x = inverse ** 3 * start.x + 3 * inverse ** 2 * eased * first.x +
-        3 * inverse * eased ** 2 * second.x + eased ** 3 * point.x;
+        3 * inverse * eased ** 2 * second.x + eased ** 3 * endX;
       const y = inverse ** 3 * start.y + 3 * inverse ** 2 * eased * first.y +
-        3 * inverse * eased ** 2 * second.y + eased ** 3 * point.y;
-      await send('mouseMoved', x + (Math.random() - 0.5) * 0.7, y + (Math.random() - 0.5) * 0.7,
+        3 * inverse * eased ** 2 * second.y + eased ** 3 * endY;
+      await send('mouseMoved', x + rhythm.uniform(-0.35, 0.35), y + rhythm.uniform(-0.35, 0.35),
         buttons ? { button, buttons } : {});
-      if (step < steps) await sleep(4 + Math.random() * 8 + (Math.random() < 0.08 ? 25 : 0));
+      if (step < steps) await sleep(stepMs);
+    }
+    if (overshoot) {
+      const corrections = rhythm.uniform(0, 1) < 0.5 ? 1 : 2;
+      for (let index = 1; index <= corrections; index++) {
+        await sleep(rhythm.uniform(8, 25));
+        await send('mouseMoved', endX + (point.x - endX) * index / corrections,
+          endY + (point.y - endY) * index / corrections, buttons ? { button, buttons } : {});
+      }
+    }
+    // Landing settle: one or two sub-pixel events, then the press happens at the point.
+    const settle = rhythm.uniform(0, 1) < 0.5 ? 1 : 2;
+    for (let index = 0; index < settle; index++) {
+      await sleep(rhythm.uniform(8, 25));
+      await send('mouseMoved', point.x + rhythm.uniform(-0.5, 0.5), point.y + rhythm.uniform(-0.5, 0.5),
+        buttons ? { button, buttons } : {});
     }
     this.#pointer = { x: point.x, y: point.y };
   }
@@ -1235,7 +1287,7 @@ export class NativePage {
     const last = this.#pointer;
     if (last && last.x >= 0 && last.y >= 0 && last.x <= viewport.width && last.y <= viewport.height) return last;
     // No known pointer yet: arrive from a plausible direction at a human-ish distance.
-    const angle = Math.random() * Math.PI * 2, distance = 120 + Math.random() * 280;
+    const angle = this.#rhythm.uniform(0, Math.PI * 2), distance = this.#rhythm.uniform(120, 400);
     return {
       x: Math.min(viewport.width - 2, Math.max(2, point.x + Math.cos(angle) * distance)),
       y: Math.min(viewport.height - 2, Math.max(2, point.y + Math.sin(angle) * distance))
@@ -1792,7 +1844,10 @@ export class NativePage {
           ? String((await this.#callElement(entry, 'inspect', { kind: 'value' }))?.value ?? '')
           : '';
         const expected = normalized === 'type' ? original + args.text : args.text;
-        const typed = await this.#typeText(entry, args.text, { replace: normalized === 'fill', expected });
+        // Word/sentence gaps and Shift-held characters belong to the high-risk mode only:
+        // an explicit `humanize: true` asks for them, everything else keeps the fast path.
+        const natural = args.humanize === true || this.#humanize;
+        const typed = await this.#typeText(entry, args.text, { replace: normalized === 'fill', expected, natural });
         if (typed === true) {
           await this.#verify(identity);
           return { ok: true, humanized: true };
