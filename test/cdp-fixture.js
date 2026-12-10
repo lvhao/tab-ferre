@@ -12,10 +12,11 @@ function protocolError(data, code = -32602) {
 export function cdpFixture(win) {
   const ids = new WeakMap(), elements = new Map(), calls = [], contexts = new Map(), contextWindows = new Map();
   const trees = new Map(), owners = new Map(), frames = new Map();
-  let sequence = 100, contextSequence = 7, active;
+  let sequence = 100, contextSequence = 7, active, objectSequence = 0;
+  const objects = new Map();
   const state = {
     calls, tree: undefined, hit: undefined, contexts, contextWindows, trees, owners, frames,
-    nativeInput: false, nativeKeys: false, mouseEvents: [], keyEvents: []
+    nativeInput: false, nativeKeys: false, mouseEvents: [], keyEvents: [], objectLosses: 0
   };
   state.pauseAction = action => {
     let release, announce, paused = false;
@@ -131,7 +132,13 @@ export function cdpFixture(win) {
       contexts.set(args.frameId, contextId);
       return { executionContextId:contextId };
     }
-    if (method === 'Accessibility.enable' || method === 'Runtime.releaseObject') return {};
+    if (method === 'Accessibility.enable') return {};
+    if (method === 'Runtime.releaseObject') { objects.delete(args.objectId); return {}; }
+    if (method === 'Runtime.releaseObjectGroup') {
+      for (const [objectId, record] of objects)
+        if (record.group === args.objectGroup) objects.delete(objectId);
+      return {};
+    }
     if (method === 'Accessibility.getFullAXTree') {
       if (state.tree && args.frameId === 'frame-1') return { nodes:state.tree };
       if (trees.has(args.frameId)) return { nodes:trees.get(args.frameId) };
@@ -167,7 +174,11 @@ export function cdpFixture(win) {
     }
     if (method === 'DOM.resolveNode') {
       if (!elements.has(args.backendNodeId)) throw new Error('Could not find node');
-      return { object:{ objectId:`element-${args.backendNodeId}` } };
+      // Chrome hands out a fresh objectId per resolve, even for the same node; a released
+      // objectId (individual or by group) is dead and fails later calls.
+      const objectId = `element-${args.backendNodeId}-${++objectSequence}`;
+      objects.set(objectId, { element: elements.get(args.backendNodeId), group: args.objectGroup });
+      return { object:{ objectId } };
     }
     if (method === 'DOM.getAttributes') {
       // Protocol shape: getAttributes takes a mandatory frontend `nodeId` and no
@@ -189,6 +200,12 @@ export function cdpFixture(win) {
       return { result:{ objectId:`global-${contextId}` } };
     }
     if (method === 'Runtime.callFunctionOn') {
+      // Chrome discards a remote object when its node is re-rendered or its context dies;
+      // the objectId then fails this way. Tests use the counter to replay that loss.
+      if (state.objectLosses > 0) {
+        state.objectLosses--;
+        throw new Error('Could not find object with given id');
+      }
       await state.beforeAction?.(args.arguments[0]?.value);
       let view;
       if (args.objectId.startsWith('global-')) {
@@ -196,11 +213,13 @@ export function cdpFixture(win) {
         view = contextWindows.get(contextId);
         active = view;
       } else {
-        active = elements.get(Number(args.objectId.slice('element-'.length)));
+        const record = objects.get(args.objectId);
+        if (!record) throw new Error('Could not find object with given id');
+        active = record.element;
         view = active?.ownerDocument?.defaultView;
       }
       if (!view) return { exceptionDetails:{ exception:{ description:'Error: Missing execution context' } } };
-      const values = args.arguments.map(item => item.objectId ? elements.get(Number(item.objectId.slice('element-'.length))) : item.value);
+      const values = args.arguments.map(item => item.objectId ? objects.get(item.objectId)?.element : item.value);
       try {
         const value = await view.eval(`(${args.functionDeclaration})`).apply(active, values);
         return { result:{ value } };

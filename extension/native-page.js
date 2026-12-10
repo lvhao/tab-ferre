@@ -1370,6 +1370,10 @@ export class NativePage {
   #framesDirty = true;
   #framesVersion = 0;
   #objects = new Map();
+  // Every handle resolved into #objectGroup stays live until the group is released, so the
+  // cache map alone cannot size the group: a raced miss or a replaced handle is no longer
+  // addressable from the map yet still holds renderer memory. This set is the real count.
+  #handles = new Set();
   #globals = new Map();
   #objectGroup;
   #topFrame;
@@ -1474,10 +1478,10 @@ export class NativePage {
     if (frameId && frameId === this.#topFrame) this.#topUrl = safeUrl(url);
   }
   async #releaseObjects() {
-    if (!this.#objects.size) return;
+    if (!this.#handles.size) return;
     try { await this.#send('Runtime.releaseObjectGroup', { objectGroup: this.#objectGroup }); }
     catch {}
-    finally { this.#objects.clear(); }
+    finally { this.#objects.clear(); this.#handles.clear(); }
   }
   async #prepare(identity) {
     const changed = this.#document !== identity.document;
@@ -1494,25 +1498,56 @@ export class NativePage {
     await this.#discoverFrames(identity);
     this.#document = identity.document;
   }
-  async #callElement(entry, action, args = {}) {
-    if (!entry.context) throw new Error('Frame is unavailable for fixed actions');
+  async #resolveElement(entry) {
     const { object } = await this.#send('DOM.resolveNode', {
-      backendNodeId: entry.backend, executionContextId: entry.context
+      backendNodeId: entry.backend, executionContextId: entry.context,
+      objectGroup: this.#objectGroup
     });
     if (!object?.objectId) throw stale();
+    this.#handles.add(object.objectId);
+    return object.objectId;
+  }
+  // Snapshot entries carry a ref; internal entries (a child frame's owner iframe) do not, but
+  // their backend node id is just as stable while the document is, so key on both and let the
+  // per-entry context/document check invalidate either kind.
+  #objectKey(entry) {
+    return entry.ref ? `ref:${entry.ref}` : `node:${entry.context}:${entry.backend}`;
+  }
+  #rememberElement(key, objectId, entry) {
+    this.#objects.set(key, { objectId, context: entry.context, document: this.#document });
+  }
+  async #callElement(entry, action, args = {}) {
+    if (!entry.context) throw new Error('Frame is unavailable for fixed actions');
+    const key = this.#objectKey(entry);
+    const cached = this.#objects.get(key);
+    // A hit needs no new handle, so it must not pay the cap's group release (and lose it).
+    const hit = cached && cached.context === entry.context && cached.document === this.#document;
+    // One group release clears every handle at once, so a long-lived tab never accumulates
+    // remote objects past the cap and never pays a per-ref release round trip.
+    if (!hit && this.#handles.size >= NativePage.MAX_OBJECTS) await this.#releaseObjects();
+    let objectId = hit ? cached.objectId : await this.#resolveElement(entry);
+    if (!hit) this.#rememberElement(key, objectId, entry);
+    const call = () => this.#send('Runtime.callFunctionOn', {
+      objectId, functionDeclaration: elementAction.toString(),
+      arguments: [action, args, entry.origin].map(value => ({ value })), returnByValue: true, awaitPromise: true
+    });
+    let result;
     try {
-      const result = await this.#send('Runtime.callFunctionOn', {
-        objectId: object.objectId, functionDeclaration: elementAction.toString(),
-        arguments: [action, args, entry.origin].map(value => ({ value })), returnByValue: true, awaitPromise: true
-      });
-      if (result.exceptionDetails) {
-        const description = result.exceptionDetails.exception?.description || result.exceptionDetails.text || 'Element action failed';
-        throw new Error(description.split('\n')[0].replace(/^(?:\w*Error):\s*/, ''));
-      }
-      return result.result.value;
-    } finally {
-      await this.#send('Runtime.releaseObject', { objectId: object.objectId }).catch(() => {});
+      result = await call();
+    } catch (error) {
+      // A framework re-render can discard the remote object while the element still matches
+      // the ref. Re-resolve once; a second loss is a real failure and surfaces unchanged.
+      if (!/Could not find object/.test(String(error?.message || error))) throw error;
+      this.#objects.delete(key);
+      objectId = await this.#resolveElement(entry);
+      this.#rememberElement(key, objectId, entry);
+      result = await call();
     }
+    if (result.exceptionDetails) {
+      const description = result.exceptionDetails.exception?.description || result.exceptionDetails.text || 'Element action failed';
+      throw new Error(description.split('\n')[0].replace(/^(?:\w*Error):\s*/, ''));
+    }
+    return result.result.value;
   }
   async #callDrag(source, target) {
     if (!source.context || source.context !== target.context || source.frame !== target.frame || source.origin !== target.origin)
