@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { validate } from '../src/actions.js';
-import { toolList } from '../src/mcp.js';
+import { allTools, toolList } from '../src/mcp.js';
 import {
   closeManyProperties, mapLimit, openManyProperties, rampWaves, readManyProperties,
   redactUrl, sameOriginReferrer
@@ -98,10 +98,10 @@ test('batch tools are part of the core MCP surface', () => {
     assert.ok(core.has(name), `missing core tool ${name}`);
     assert.ok(full.has(name), `missing full tool ${name}`);
   }
-  const openMany = full.get('tab_ferre_open_many');
+  const openMany = allTools.find(tool => tool.name === 'tab_ferre_open_many');
   assert.deepEqual(openMany.inputSchema.required, ['urls']);
   assert.equal(openMany.inputSchema.additionalProperties, false);
   assert.equal(openMany.inputSchema.properties.urls.maxItems, 10);
-  assert.equal(full.get('tab_ferre_read_many').inputSchema.properties.sessions.maxItems, 10);
-  assert.equal(full.get('tab_ferre_close_many').inputSchema.properties.sessions.maxItems, 10);
+  assert.equal(allTools.find(tool => tool.name === 'tab_ferre_read_many').inputSchema.properties.sessions.maxItems, 10);
+  assert.equal(allTools.find(tool => tool.name === 'tab_ferre_close_many').inputSchema.properties.sessions.maxItems, 10);
 });
