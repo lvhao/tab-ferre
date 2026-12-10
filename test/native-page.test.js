@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { JSDOM } from 'jsdom';
 import { NativePage } from '../extension/native-page.js';
+import { runSteps } from '../src/batch.js';
 import { cdpFixture } from './cdp-fixture.js';
 
 function fixture(context, html = '<button>Read</button><label>Query<input></label>', origin = 'https://fixture.test') {
@@ -21,6 +22,7 @@ const ax = (nodeId, kind, label, extra = {}) => ({
   nodeId:String(nodeId), role:{ value:kind }, name:{ value:label }, ignored:false, ...extra
 });
 const find = (snapshot, kind) => snapshot.nodes.find(node => node.role === kind);
+const count = (cdp, method) => cdp.calls.filter(call => call.method === method).length;
 
 test('snapshot uses native AX roles, names and states, omits values and unlinked child AX nodes, and compresses duplicate text', async context => {
   const f = fixture(context), backend = f.cdp.backend(f.win.document.querySelector('button'));
@@ -157,15 +159,16 @@ test('a slow child frame is skipped instead of failing the whole snapshot', asyn
   assert.equal(slowCalls, 1);
 });
 
-test('click checks occlusion and form boundaries, and releases remote handles after failures', async context => {
+test('click checks occlusion and form boundaries, and keeps cached handles after failures', async context => {
   const f = fixture(context,'<button>Read</button><div id="cover"></div><a href="https://other.test">Other</a><form action="https://other.test"><button>Submit</button></form><input type="file">');
   const snap = await f.page.snapshot(f.identity());
   let clicks = 0;
   f.win.document.querySelector('button').onclick = () => clicks++;
   f.cdp.hit = f.win.document.querySelector('#cover');
+  f.cdp.calls.length = 0;
   await assert.rejects(f.page.act(f.identity(),'click',{ ref:find(snap,'button').ref }),/covered/);
   assert.equal(clicks,0);
-  assert.equal(f.cdp.calls.at(-1).method,'Runtime.releaseObject');
+  assert.equal(count(f.cdp,'Runtime.releaseObject'),0);
   f.cdp.hit = undefined;
   await f.page.act(f.identity(),'click',{ ref:find(snap,'button').ref });
   assert.equal(clicks,1);
@@ -247,8 +250,9 @@ test('fill uses an isolated world, preserves background focus, dispatches events
   assert.equal(resolve.args.executionContextId,7);
   assert.ok(f.cdp.calls.some(call => call.method === 'Page.createIsolatedWorld' && !call.args.grantUniveralAccess));
   input.oninput = () => { input.value = 'Rejected'; };
+  f.cdp.calls.length = 0;
   await assert.rejects(f.page.act(f.identity(),'fill',{ ref,text:'Desired' }),/did not persist/);
-  assert.equal(f.cdp.calls.at(-1).method,'Runtime.releaseObject');
+  assert.equal(count(f.cdp,'Runtime.releaseObject'),0);
 });
 
 test('sensitive inputs and readonly fields are refused, while disabled selects can still be inspected', async context => {
@@ -549,4 +553,142 @@ test('high-risk origins use a curved pointer path, a random landing point and pe
   const plain = await f.page.act(f.identity(),'click',{ ref:button.ref, humanize:false });
   assert.equal(plain.humanized, undefined);
   assert.equal(f.cdp.mouseEvents.filter(event => event.type === 'mouseMoved').length, 1);
+});
+
+test('repeated fills reuse the cached remote object instead of resolving it again', async context => {
+  const f = fixture(context,'<label>Query<input></label>');
+  const snap = await f.page.snapshot(f.identity());
+  const ref = find(snap,'textbox').ref;
+  f.cdp.calls.length = 0;
+  await f.page.act(f.identity(),'fill',{ ref,text:'first' });
+  assert.equal(count(f.cdp,'DOM.resolveNode'),1);
+  assert.equal(count(f.cdp,'Runtime.callFunctionOn'),1);
+  assert.equal(count(f.cdp,'Accessibility.getPartialAXTree'),1);
+  await f.page.act(f.identity(),'fill',{ ref,text:'second' });
+  assert.equal(f.win.document.querySelector('input').value,'second');
+  assert.equal(count(f.cdp,'DOM.resolveNode'),1);
+  assert.equal(count(f.cdp,'Runtime.callFunctionOn'),2);
+  assert.equal(count(f.cdp,'Accessibility.getPartialAXTree'),2);
+  assert.equal(count(f.cdp,'Runtime.releaseObject'),0);
+  assert.equal(count(f.cdp,'Runtime.releaseObjectGroup'),0);
+});
+
+test('a document change releases the cached object group and the next action resolves fresh', async context => {
+  const f = fixture(context,'<label>Query<input></label>');
+  let snap = await f.page.snapshot(f.identity());
+  const ref = find(snap,'textbox').ref;
+  await f.page.act(f.identity(),'fill',{ ref,text:'first' });
+  assert.equal(count(f.cdp,'Runtime.releaseObjectGroup'),0);
+  f.state.document = 'document-2';
+  await assert.rejects(f.page.act(f.identity(),'fill',{ ref,text:'second' }),/Stale or disabled ref/);
+  assert.equal(count(f.cdp,'Runtime.releaseObjectGroup'),1);
+  assert.match(f.cdp.calls.find(call => call.method === 'Runtime.releaseObjectGroup').args.objectGroup,/^tab-ferre-/);
+  f.cdp.calls.length = 0;
+  snap = await f.page.snapshot(f.identity());
+  await f.page.act(f.identity(),'fill',{ ref:find(snap,'textbox').ref,text:'second' });
+  assert.equal(f.win.document.querySelector('input').value,'second');
+  assert.equal(count(f.cdp,'DOM.resolveNode'),1);
+  assert.equal(count(f.cdp,'Runtime.releaseObjectGroup'),0);
+});
+
+test('a removed element fails as stale before any element call', async context => {
+  const f = fixture(context,'<button>Remove</button><button>Keep</button>');
+  const snap = await f.page.snapshot(f.identity());
+  f.win.document.querySelector('button').remove();
+  f.cdp.calls.length = 0;
+  await assert.rejects(f.page.act(f.identity(),'click',{ ref:snap.nodes.find(node => node.name === 'Remove').ref }),
+    /Stale or disabled ref/);
+  assert.equal(count(f.cdp,'Accessibility.getPartialAXTree'),1);
+  assert.equal(count(f.cdp,'DOM.resolveNode'),0);
+  assert.equal(count(f.cdp,'Runtime.callFunctionOn'),0);
+});
+
+test('a lost remote object is re-resolved once and a second loss surfaces unchanged', async context => {
+  const f = fixture(context,'<label>Query<input></label>');
+  const snap = await f.page.snapshot(f.identity());
+  const ref = find(snap,'textbox').ref;
+  f.cdp.calls.length = 0;
+  f.cdp.objectLosses = 1;
+  await f.page.act(f.identity(),'fill',{ ref,text:'recovered' });
+  assert.equal(f.win.document.querySelector('input').value,'recovered');
+  assert.equal(count(f.cdp,'DOM.resolveNode'),2);
+  assert.equal(count(f.cdp,'Runtime.callFunctionOn'),2);
+  f.cdp.calls.length = 0;
+  f.cdp.objectLosses = 2;
+  await assert.rejects(f.page.act(f.identity(),'fill',{ ref,text:'twice' }),/Could not find object with given id/);
+  assert.equal(f.win.document.querySelector('input').value,'recovered');
+  // The second attempt starts from the cache, so its loss costs one re-resolve, not two.
+  assert.equal(count(f.cdp,'DOM.resolveNode'),1);
+  assert.equal(count(f.cdp,'Runtime.callFunctionOn'),2);
+});
+
+test('for_each repeats a fill on one cached ref without resolving it again', async context => {
+  const f = fixture(context,'<label>Query<input></label>');
+  const snap = await f.page.snapshot(f.identity());
+  assert.ok(find(snap,'textbox').ref);
+  f.cdp.calls.length = 0;
+  const call = (action, session, args) => {
+    const result = action === 'snapshot' ? f.page.snapshot(session) : f.page.act(session, action, args);
+    // The loop snapshots once; count only what the ten fills cost on top of that snapshot.
+    if (action === 'snapshot') result.then(() => { f.cdp.calls.length = 0; });
+    return result;
+  };
+  const outcome = await runSteps(call, f.identity(), [{
+    action:'for_each',
+    args:{ role:'textbox', steps:Array.from({ length:10 }, (_, index) => ({ action:'fill', args:{ text:`v${index}` } })) }
+  }]);
+  assert.equal(outcome.ok,true);
+  assert.equal(f.win.document.querySelector('input').value,'v9');
+  assert.equal(count(f.cdp,'DOM.resolveNode'),1);
+  assert.equal(count(f.cdp,'Runtime.callFunctionOn'),10);
+  assert.equal(count(f.cdp,'Runtime.releaseObject'),0);
+});
+
+test('click reuses one cached object for the safe check and the pointer path', async context => {
+  const f = fixture(context,'<button>Read</button>');
+  const snap = await f.page.snapshot(f.identity());
+  f.cdp.nativeInput = true;
+  f.cdp.calls.length = 0;
+  const result = await f.page.act(f.identity(),'click',{ ref:find(snap,'button').ref });
+  assert.equal(result.native,true);
+  assert.equal(count(f.cdp,'DOM.resolveNode'),1);
+  assert.equal(count(f.cdp,'Runtime.callFunctionOn'),2);
+  assert.equal(count(f.cdp,'Runtime.releaseObject'),0);
+  assert.equal(count(f.cdp,'Input.dispatchMouseEvent'),3);
+});
+
+test('drag keeps releasing its own handles and never touches the cache group', async context => {
+  const f = fixture(context,`<div role="button" aria-label="Source" draggable="true">Source</div>
+    <div role="button" aria-label="Target">Target</div>`);
+  const snap = await f.page.snapshot(f.identity());
+  const byName = label => snap.nodes.find(node => node.name === label);
+  f.cdp.calls.length = 0;
+  await f.page.act(f.identity(),'drag',{ source:byName('Source').ref,target:byName('Target').ref });
+  assert.equal(count(f.cdp,'Runtime.releaseObjectGroup'),0);
+  assert.equal(count(f.cdp,'Runtime.releaseObject'),2);
+  assert.equal(count(f.cdp,'DOM.resolveNode'),4);
+  assert.equal(count(f.cdp,'Runtime.callFunctionOn'),3);
+});
+
+test('the object cache releases its group once it reaches MAX_OBJECTS', async context => {
+  const f = fixture(context,Array.from({ length:300 },(_, index) => `<button>Button ${index}</button>`).join(''));
+  const snap = await f.page.snapshot(f.identity());
+  // Reuse the tree the snapshot already built; each action's partial lookup then only filters it.
+  f.cdp.tree = (await f.cdp.send('Accessibility.getFullAXTree',{ frameId:'frame-1' })).nodes;
+  const refs = snap.nodes.filter(node => node.role === 'button').map(node => node.ref);
+  assert.equal(refs.length,300);
+  const original = NativePage.MAX_OBJECTS;
+  NativePage.MAX_OBJECTS = 256;
+  context.after(() => { NativePage.MAX_OBJECTS = original; });
+  f.cdp.calls.length = 0;
+  for (const ref of refs.slice(0,256)) await f.page.act(f.identity(),'focus',{ ref });
+  assert.equal(count(f.cdp,'Runtime.releaseObjectGroup'),0);
+  assert.equal(count(f.cdp,'DOM.resolveNode'),256);
+  f.cdp.calls.length = 0;
+  await f.page.act(f.identity(),'focus',{ ref:refs[256] });
+  assert.equal(count(f.cdp,'Runtime.releaseObjectGroup'),1);
+  assert.equal(count(f.cdp,'DOM.resolveNode'),1);
+  for (const ref of refs.slice(257)) await f.page.act(f.identity(),'focus',{ ref });
+  assert.equal(count(f.cdp,'Runtime.releaseObjectGroup'),1);
+  assert.equal(count(f.cdp,'DOM.resolveNode'),44);
 });

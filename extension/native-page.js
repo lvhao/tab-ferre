@@ -1056,25 +1056,47 @@ export class NativePage {
     await this.#discoverFrames(identity);
     this.#document = identity.document;
   }
-  async #callElement(entry, action, args = {}) {
-    if (!entry.context) throw new Error('Frame is unavailable for fixed actions');
+  async #resolveElement(entry) {
     const { object } = await this.#send('DOM.resolveNode', {
-      backendNodeId: entry.backend, executionContextId: entry.context
+      backendNodeId: entry.backend, executionContextId: entry.context,
+      objectGroup: this.#objectGroup
     });
     if (!object?.objectId) throw stale();
+    return object.objectId;
+  }
+  #rememberElement(ref, objectId, entry) {
+    this.#objects.set(ref, { objectId, context: entry.context, document: this.#document });
+  }
+  async #callElement(entry, action, args = {}) {
+    if (!entry.context) throw new Error('Frame is unavailable for fixed actions');
+    // One group release clears every handle at once, so a long-lived tab never accumulates
+    // remote objects past the cap and never pays a per-ref release round trip.
+    if (this.#objects.size >= NativePage.MAX_OBJECTS) await this.#releaseObjects();
+    const cached = entry.ref ? this.#objects.get(entry.ref) : undefined;
+    const hit = cached && cached.context === entry.context && cached.document === this.#document;
+    let objectId = hit ? cached.objectId : await this.#resolveElement(entry);
+    if (!hit && entry.ref) this.#rememberElement(entry.ref, objectId, entry);
+    const call = () => this.#send('Runtime.callFunctionOn', {
+      objectId, functionDeclaration: elementAction.toString(),
+      arguments: [action, args, entry.origin].map(value => ({ value })), returnByValue: true, awaitPromise: true
+    });
+    let result;
     try {
-      const result = await this.#send('Runtime.callFunctionOn', {
-        objectId: object.objectId, functionDeclaration: elementAction.toString(),
-        arguments: [action, args, entry.origin].map(value => ({ value })), returnByValue: true, awaitPromise: true
-      });
-      if (result.exceptionDetails) {
-        const description = result.exceptionDetails.exception?.description || result.exceptionDetails.text || 'Element action failed';
-        throw new Error(description.split('\n')[0].replace(/^(?:\w*Error):\s*/, ''));
-      }
-      return result.result.value;
-    } finally {
-      await this.#send('Runtime.releaseObject', { objectId: object.objectId }).catch(() => {});
+      result = await call();
+    } catch (error) {
+      // A framework re-render can discard the remote object while the element still matches
+      // the ref. Re-resolve once; a second loss is a real failure and surfaces unchanged.
+      if (!/Could not find object/.test(String(error?.message || error))) throw error;
+      if (entry.ref) this.#objects.delete(entry.ref);
+      objectId = await this.#resolveElement(entry);
+      if (entry.ref) this.#rememberElement(entry.ref, objectId, entry);
+      result = await call();
     }
+    if (result.exceptionDetails) {
+      const description = result.exceptionDetails.exception?.description || result.exceptionDetails.text || 'Element action failed';
+      throw new Error(description.split('\n')[0].replace(/^(?:\w*Error):\s*/, ''));
+    }
+    return result.result.value;
   }
   async #callDrag(source, target) {
     if (!source.context || source.context !== target.context || source.frame !== target.frame || source.origin !== target.origin)
