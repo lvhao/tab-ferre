@@ -475,7 +475,7 @@ export function createWorkspace({
     // Batch callers use this to keep the record even when the bridge call never returns.
     onSession?.(session);
     try {
-      const { value: opened } = await callWithRetry(session, 'open', {
+      const { value: opened, attempt } = await callWithRetry(session, 'open', {
         url: url.href, group: roundKey(owner, round.id), title: round.name,
         window: windowId, ...(referrer ? { referrer } : {}), ...(keepLive ? { keepLive: true } : {}),
         // Pinning the seed makes a whole run reproducible; otherwise each session draws
@@ -486,7 +486,9 @@ export function createWorkspace({
       if (opened?.keepLive !== undefined) session.keepLive = Boolean(opened.keepLive);
       if (Number.isInteger(opened?.windowId)) session.roundWindowId = opened.windowId;
       archive.log(session, 'open');
-      return session;
+      // The retry fact belongs to this open result, not to the stored session: a later inspect
+      // must not claim the session itself was retried.
+      return { session, retried: attempt > 1 };
     } catch (error) {
       // A challenge during open must still hand the tab off (the extension may have created
       // it), so run the stop-all handler while the record is still "opening". Only then apply
@@ -610,11 +612,12 @@ export function createWorkspace({
         round = { id: randomUUID(), owner, name: roundLabel(args.name, url), created: now(), windowId: undefined };
         fresh = true;
       }
-      return summary(await openTab({
+      const opened = await openTab({
         owner, round, url, name: fresh ? round.name : url.host, windowId: round.windowId,
         signal: options.signal, onChallenge: options.onChallenge,
         cleanupRemaining: options.cleanupRemaining
-      }));
+      });
+      return { ...summary(opened.session), ...(opened.retried ? { retried: true } : {}) };
     },
     async endRound(owner, args = {}) {
       validate({}, args || {});
@@ -698,7 +701,7 @@ export function createWorkspace({
           if (target.origin !== session.origin) throw fail('New-tab link leaves the session origin', 409, codes.ORIGIN_MISMATCH);
           const roundId = session.roundEnded ? randomUUID() : (session.roundId || randomUUID());
           const roundName = session.roundEnded ? target.host : (session.roundName || target.host);
-          const child = await openTab({
+          const { session: child } = await openTab({
             owner: session.owner,
             round: { id: roundId, name: roundName, windowId: session.roundWindowId },
             url: target,
@@ -1121,7 +1124,7 @@ export function createWorkspace({
             return skip('quota');
           }
           try {
-            const session = await openTab({
+            const { session } = await openTab({
               owner, round, url, name: fresh ? round.name : url.host,
               keepLive, referrer, windowId, signal: options.signal,
               onChallenge: options.onChallenge, cleanupRemaining: options.cleanupRemaining,

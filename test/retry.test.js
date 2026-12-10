@@ -170,5 +170,16 @@ test('an undispatched open is retried once without creating a second record', as
   assert.equal(attempts, 2);
   assert.equal(state.archive.all().length, 1);
   assert.equal(session.mode, 'agent');
+  assert.equal(session.retried, true);
   assert.deepEqual(state.archive.get(session.id).logs.map(entry => entry.outcome), ['retry', 'ok']);
+  // The retry fact is per result; the stored session and a later inspect must not claim it.
+  assert.equal(Object.hasOwn(state.archive.get(session.id), 'retried'), false);
+  assert.equal(state.workspace.inspect({ owner }, session.id).retried, undefined);
+});
+
+test('an open that does not retry carries no retried flag', async () => {
+  const state = await opened();
+  const result = await state.workspace.open(
+    owner, { url: 'https://fixture.test/two', new_round: true }, state.now());
+  assert.equal(result.retried, undefined);
 });
