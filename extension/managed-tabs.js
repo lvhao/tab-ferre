@@ -118,6 +118,14 @@ export class ManagedTabs {
         };
       } else if (method === 'Page.javascriptDialogClosed') {
         entry.dialog = null;
+      } else if (method === 'Page.frameAttached' || method === 'Page.frameDetached' ||
+          method === 'Page.frameNavigated') {
+        // Frame trees live in NativePage; only the tab that owns the frame may invalidate them.
+        entry.page?.invalidateFrames();
+      } else if (method === 'Page.navigatedWithinDocument') {
+        // pushState/replaceState do not reload the document, so the cached top URL would stay
+        // stale until the next navigation without this event.
+        entry.page?.syncDocumentUrl(params.frameId, text(params.url));
       } else if (method === 'Runtime.consoleAPICalled') {
         entry.console ||= [];
         entry.console.push({
@@ -593,6 +601,8 @@ export class ManagedTabs {
     const page = await this.#page(entry);
     if (action === 'reload') {
       await this.#send(entry, 'Page.reload', { ignoreCache:false });
+      // Redundant with Page.frameNavigated, but navigation events may race the next command.
+      page.invalidateFrames();
       return { ok:true, url:(await this.#browser(entry).tabs.get(entry.tab))?.url || null };
     }
     const history = await this.#send(entry, 'Page.getNavigationHistory');
@@ -602,6 +612,7 @@ export class ManagedTabs {
     if (!target) throw new Error(`No ${action} history entry`);
     if (new URL(target.url).origin !== entry.origin) throw new TabError(codes.ORIGIN_MISMATCH, `Navigation ${action} would leave the session origin`);
     await this.#send(entry, 'Page.navigateToHistoryEntry', { entryId:target.id });
+    page.invalidateFrames();
     return { ok:true, url:target.url };
   }
   async #wait(entry, identity, args) {
@@ -896,6 +907,7 @@ export class ManagedTabs {
       if (url.origin !== entry.origin || url.username || url.password) throw new TabError(codes.ORIGIN_MISMATCH, 'Origin mismatch');
       const chrome = this.#browser(entry);
       await editTabs(() => chrome.tabs.update(entry.tab, { url: url.href }));
+      entry.page?.invalidateFrames();
       return { ok: true };
     }
     const identity = await this.#identity(entry);

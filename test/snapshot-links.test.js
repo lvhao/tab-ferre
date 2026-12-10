@@ -261,7 +261,7 @@ test('snapshot href/src stay within the 64 KiB budget and report linksTruncated'
 // AC3.1/AC3.4: one DOM.describeNode per ref replaces resolveNode+callFunctionOn+releaseObject.
 // The counts are asserted, not just the values, so a regression back to the three-call path
 // fails here even though every href would still be correct.
-test('snapshot include costs one DOM.describeNode per link and leaves the plain snapshot at six', async context => {
+test('snapshot include costs one DOM.describeNode per link and leaves the plain snapshot at four', async context => {
   const anchors = Array.from({ length:200 }, (_, index) => `<a href="/n${index}">Note ${index}</a>`).join('');
   const f = fixture(context, anchors);
   const snap = await f.page.snapshot(f.identity(), true, { include:['href'] });
@@ -285,7 +285,7 @@ test('snapshot include costs one DOM.describeNode per link and leaves the plain 
   assert.equal(f.cdp.calls.filter(call => call.method === 'Runtime.releaseObject').length, 1);
   f.cdp.calls.length = 0;
   const plain = await f.page.snapshot(f.identity(), true, {});
-  assert.equal(f.cdp.calls.length, 6, 'snapshot without include keeps its six calls');
+  assert.equal(f.cdp.calls.length, 4, 'a same-document snapshot reuses the frame tree and keeps four calls');
   assert.ok(plain.nodes.every(node => node.href === undefined));
 });
 

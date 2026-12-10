@@ -899,6 +899,7 @@ function pageExtract(request) {
 }
 
 export class NativePage {
+  static MAX_OBJECTS = 1024;
   #send;
   #verify;
   #origin;
@@ -907,6 +908,10 @@ export class NativePage {
   #refs;
   #document;
   #frames;
+  #framesDirty = true;
+  #framesVersion = 0;
+  #objects = new Map();
+  #objectGroup;
   #topFrame;
   #selectedFrame;
   #topContext;
@@ -921,6 +926,7 @@ export class NativePage {
     this.#origin = origin;
     this.#inputs = input || new NativeInput(send, { timeoutMs:inputMs });
     this.#prefix = crypto.randomUUID();
+    this.#objectGroup = `tab-ferre-${this.#prefix}`;
     this.#sequence = 0;
     this.#refs = new Map();
     this.#frames = new Map();
@@ -934,6 +940,9 @@ export class NativePage {
     return this.#inputs.dispatch(method, args, timeoutMs);
   }
   async #discoverFrames(identity) {
+    // A frame event that arrives while discovery is in flight makes this tree stale as soon as
+    // it returns; the version keeps the dirty flag set for the next snapshot in that case.
+    const version = this.#framesVersion;
     const { frameTree } = await this.#send('Page.getFrameTree');
     if (!frameTree?.frame?.id) throw new Error('Document loading; frame tree unavailable');
     const flattened = [];
@@ -985,14 +994,34 @@ export class NativePage {
     if (!this.#selectedFrame || !frames.has(this.#selectedFrame)) this.#selectedFrame = top.id;
     this.#topContext = top.context;
     this.#topUrl = top.url;
+    this.#framesDirty = version !== this.#framesVersion;
   }
-  async #prepare(identity, refreshFrames = false) {
+  // Frame discovery is authoritative until a frame event, a document change or a failed frame
+  // AX read says otherwise; there is no TTL, because a TTL would refresh trees that events
+  // already proved current and still miss events that arrive inside its window.
+  invalidateFrames() {
+    this.#framesDirty = true;
+    this.#framesVersion++;
+  }
+  syncDocumentUrl(frameId, url) {
+    if (frameId && frameId === this.#topFrame) this.#topUrl = safeUrl(url);
+  }
+  async #releaseObjects() {
+    if (!this.#objects.size) return;
+    try { await this.#send('Runtime.releaseObjectGroup', { objectGroup: this.#objectGroup }); }
+    catch {}
+    finally { this.#objects.clear(); }
+  }
+  async #prepare(identity) {
     const changed = this.#document !== identity.document;
-    if (!changed && !refreshFrames) return;
     if (changed) {
       this.#refs.clear();
+      await this.#releaseObjects();
       this.#document = undefined;
       this.#selectedFrame = undefined;
+    } else if (!this.#framesDirty) {
+      await this.#verify(identity);
+      return;
     }
     await this.#discoverFrames(identity);
     this.#document = identity.document;
@@ -1248,7 +1277,7 @@ export class NativePage {
   }
   async snapshot(identity, publish = true, options) {
     const normalized = normalizeSnapshotArgs(publish, options);
-    await this.#prepare(identity, true);
+    await this.#prepare(identity);
     this.#guardChallenge(await this.#callGlobal(pageChallenge, [false]));
     const { publish: shouldPublish, options: snapshotOptions } = normalized;
     const maxDepth = snapshotOptions.depth === undefined ? Infinity :
@@ -1285,6 +1314,9 @@ export class NativePage {
       } catch (error) {
         const message = String(error?.message || error || 'Frame is unavailable');
         errors.set(frame.id, message);
+        // A frame that failed once may load on the next attempt; rediscovery retries its AX
+        // read, and a persistent failure stays frameUnavailable without blocking other frames.
+        this.#framesDirty = true;
         if (frame.id === this.#topFrame && message === 'Frame accessibility tree timed out')
           throw new TabError(codes.COMMAND_TIMEOUT,
             'Snapshot timed out while reading the top frame; retry with compact, a scoped selector, or frames=top');
