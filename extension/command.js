@@ -6,16 +6,21 @@ import { codes, TabError } from './errors.js';
 export class Command {
   #controller = new AbortController();
   #timeout;
+  #deadline = 0;
   #error;
   #adapters = new WeakMap();
   chrome;
 
   constructor(chrome, timeout, action) {
     this.#timeout = timeout;
+    this.#deadline = Date.now() + timeout;
     this.#error = new TabError(codes.COMMAND_TIMEOUT,
       `${action} timed out inside the extension; outcome unknown, observe the tab before retrying`);
     this.chrome = this.#adapter(chrome);
   }
+  // Milliseconds left before this execution is aborted; callers that add an optional tail
+  // (such as settling after an action) must fit inside it instead of tripping the timeout.
+  get remaining() { return Math.max(0, this.#deadline - Date.now()); }
   async run(work) {
     const timer = setTimeout(() => this.#controller.abort(this.#error), this.#timeout);
     timer?.unref?.();

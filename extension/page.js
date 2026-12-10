@@ -435,6 +435,7 @@
       const { action, args } = msg;
       let value = { ok: true };
       if (action === 'document') value = { document: epoch };
+      else if (action === 'state') value = { document: epoch, readyState: document.readyState };
       else if (action === 'scroll') value = scrollPage(Number(args.dx) || 0, Number(args.dy) || 0);
       else throw new Error('Unknown page action');
       respond({ value });

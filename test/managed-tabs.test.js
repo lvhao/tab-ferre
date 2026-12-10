@@ -773,3 +773,88 @@ test('a stalled wheel falls back to scrolling in the page', async context => {
   assert.equal(scrolled.target, 'window');
   assert.equal(pageScrolls[0].top, 400);
 });
+
+// --- settle after actions (T1) ---
+
+const buttonRef = snapshot => snapshot.nodes.find(node => node.role === 'button').ref;
+
+test('settle: a click that navigates returns the document the next snapshot sees', async context => {
+  const { tabs,host,browserTab } = await fixture(context);
+  const snapshot = await tabs.execute('first','snapshot');
+  browserTab.dom.window.document.querySelector('button').onclick = () =>
+    setTimeout(() => host.chrome.tabs.update(browserTab.id, { url:'https://fixture.test/next' }), 10);
+  const clicked = await tabs.execute('first','click',{ ref:buttonRef(snapshot) });
+  assert.equal(clicked.ok, true);
+  assert.equal(clicked.settled, true);
+  assert.notEqual(clicked.document, snapshot.document);
+  const after = await tabs.execute('first','snapshot');
+  assert.equal(after.document, clicked.document);
+  assert.equal(after.url, 'https://fixture.test/next');
+});
+
+test('settle: a navigation that commits during the click is not reported as a failed action', async context => {
+  const { tabs,host,browserTab } = await fixture(context);
+  const snapshot = await tabs.execute('first','snapshot');
+  browserTab.dom.window.document.querySelector('button').onclick = () => {
+    void host.chrome.tabs.update(browserTab.id, { url:'https://fixture.test/fast' });
+  };
+  const clicked = await tabs.execute('first','click',{ ref:buttonRef(snapshot) });
+  assert.equal(clicked.ok, true);
+  assert.equal(clicked.settled, true);
+  assert.equal((await tabs.execute('first','snapshot')).document, clicked.document);
+});
+
+test('settle: a request started by the action holds the result until the page is quiet', async context => {
+  const { tabs,host,browserTab } = await fixture(context);
+  const snapshot = await tabs.execute('first','snapshot');
+  browserTab.dom.window.document.querySelector('button').onclick = () => {
+    host.chrome.debugger.onEvent.fire({ tabId:browserTab.id }, 'Network.requestWillBeSent', { requestId:'action-1' });
+    setTimeout(() => host.chrome.debugger.onEvent.fire(
+      { tabId:browserTab.id }, 'Network.loadingFinished', { requestId:'action-1' }), 60);
+  };
+  const started = Date.now();
+  const clicked = await tabs.execute('first','click',{ ref:buttonRef(snapshot) });
+  assert.equal(clicked.settled, true);
+  assert.equal(clicked.document, snapshot.document);
+  assert.ok(Date.now() - started >= 450, `settle returned after ${Date.now() - started}ms`);
+});
+
+test('settle: a request that never finishes returns settled:false at the deadline', async context => {
+  const { tabs,host,browserTab } = await fixture(context);
+  const snapshot = await tabs.execute('first','snapshot');
+  host.chrome.debugger.onEvent.fire({ tabId:browserTab.id }, 'Network.requestWillBeSent', { requestId:'long-poll' });
+  context.after(() => host.chrome.debugger.onEvent.fire(
+    { tabId:browserTab.id }, 'Network.loadingFailed', { requestId:'long-poll' }));
+  const started = Date.now();
+  const clicked = await tabs.execute('first','click',{ ref:buttonRef(snapshot), settleTimeout:150 });
+  assert.equal(clicked.ok, true);
+  assert.equal(clicked.settled, false);
+  assert.equal(clicked.document, snapshot.document);
+  // It must have waited out the deadline rather than returning before the network went quiet.
+  assert.ok(Date.now() - started >= 120, `settle returned after ${Date.now() - started}ms`);
+  assert.ok(Date.now() - started < 1_000, `settle waited ${Date.now() - started}ms`);
+});
+
+test('settle: a document that stays loading fails with SETTLE_TIMEOUT and the session survives', async context => {
+  const { tabs,browserTab } = await fixture(context);
+  const snapshot = await tabs.execute('first','snapshot');
+  const document = browserTab.dom.window.document;
+  Object.defineProperty(document, 'readyState', { configurable:true, get:() => 'loading' });
+  await assert.rejects(tabs.execute('first','click',{ ref:buttonRef(snapshot), settleTimeout:200 }),
+    error => error.code === 'SETTLE_TIMEOUT');
+  delete document.readyState;
+  assert.equal((await tabs.execute('first','snapshot')).document, snapshot.document);
+});
+
+test('settle: settle:false returns as soon as the input is sent; navigate settles by default', async context => {
+  const { tabs } = await fixture(context);
+  const snapshot = await tabs.execute('first','snapshot');
+  const started = Date.now();
+  const plain = await tabs.execute('first','click',{ ref:buttonRef(snapshot), settle:false });
+  assert.equal(plain.ok, true);
+  assert.equal(plain.settled, undefined);
+  assert.ok(Date.now() - started < 250, `settle:false took ${Date.now() - started}ms`);
+  const navigated = await tabs.execute('first','navigate',{ url:'https://fixture.test/second' });
+  assert.equal(navigated.settled, true);
+  assert.equal((await tabs.execute('first','snapshot')).document, navigated.document);
+});
