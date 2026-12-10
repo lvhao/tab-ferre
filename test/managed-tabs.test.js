@@ -846,6 +846,77 @@ test('settle: a document that stays loading fails with SETTLE_TIMEOUT and the se
   assert.equal((await tabs.execute('first','snapshot')).document, snapshot.document);
 });
 
+test('settle: a failed poll does not report the document the action left behind', async context => {
+  const { tabs,host,browserTab } = await fixture(context);
+  const snapshot = await tabs.execute('first','snapshot');
+  const send = host.chrome.tabs.sendMessage;
+  const navigate = host.chrome.tabs.update;
+  let blocks = 0;
+  // Fail the reads that land on the document the click navigated to, so the poll that spans the
+  // commit throws instead of returning the new token.
+  host.chrome.tabs.update = async (...params) => {
+    const tab = await navigate(...params);
+    blocks = 2;
+    return tab;
+  };
+  host.chrome.tabs.sendMessage = async (...params) => {
+    if (blocks > 0 && params[1]?.action === 'state') {
+      blocks -= 1;
+      throw new Error('The message port closed before a response was received');
+    }
+    return send(...params);
+  };
+  context.after(() => { host.chrome.tabs.update = navigate; host.chrome.tabs.sendMessage = send; });
+  browserTab.dom.window.document.querySelector('button').onclick = () => {
+    setTimeout(() => { void host.chrome.tabs.update(browserTab.id, { url:'https://fixture.test/after' }); }, 300);
+  };
+  const clicked = await tabs.execute('first','click',{ ref:buttonRef(snapshot), settleTimeout:3_000 });
+  assert.equal(clicked.settled, true);
+  assert.notEqual(clicked.document, snapshot.document,
+    'a failed poll must not fall back to the token of the document the action left');
+  assert.equal((await tabs.execute('first','snapshot')).document, clicked.document);
+});
+
+test('settle: a poll that keeps failing never reports the action as settled', async context => {
+  const { tabs,host,browserTab } = await fixture(context);
+  const snapshot = await tabs.execute('first','snapshot');
+  const send = host.chrome.tabs.sendMessage;
+  host.chrome.tabs.sendMessage = async (...params) => {
+    if (params[1]?.action === 'state') throw new Error('No response from page');
+    return send(...params);
+  };
+  context.after(() => { host.chrome.tabs.sendMessage = send; });
+  await assert.rejects(tabs.execute('first','click',{ ref:buttonRef(snapshot), settleTimeout:200 }),
+    error => error.code === 'SETTLE_TIMEOUT');
+  browserTab.dom.window.document.querySelector('button').onclick = null;
+});
+
+test('settle: a page that is only interactive at the deadline fails with SETTLE_TIMEOUT', async context => {
+  const { tabs,browserTab } = await fixture(context);
+  const snapshot = await tabs.execute('first','snapshot');
+  const document = browserTab.dom.window.document;
+  Object.defineProperty(document, 'readyState', { configurable:true, get:() => 'interactive' });
+  await assert.rejects(tabs.execute('first','click',{ ref:buttonRef(snapshot), settleTimeout:200 }),
+    error => error.code === 'SETTLE_TIMEOUT');
+  delete document.readyState;
+});
+
+test('settle: a hung poll is bounded by settleTimeout instead of the command budget', async context => {
+  const { tabs,host,browserTab } = await fixture(context);
+  const snapshot = await tabs.execute('first','snapshot');
+  const send = host.chrome.tabs.sendMessage;
+  host.chrome.tabs.sendMessage = async (...params) => {
+    if (params[1]?.action === 'state') return new Promise(() => {});
+    return send(...params);
+  };
+  context.after(() => { host.chrome.tabs.sendMessage = send; });
+  const started = Date.now();
+  await assert.rejects(tabs.execute('first','click',{ ref:buttonRef(snapshot), settleTimeout:200 }),
+    error => error.code === 'SETTLE_TIMEOUT');
+  assert.ok(Date.now() - started < 1_000, `settle took ${Date.now() - started}ms`);
+  browserTab.dom.window.document.querySelector('button').onclick = null;
+});
+
 test('settle: settle:false returns as soon as the input is sent; navigate settles by default', async context => {
   const { tabs } = await fixture(context);
   const snapshot = await tabs.execute('first','snapshot');

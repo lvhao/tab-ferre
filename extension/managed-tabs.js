@@ -727,13 +727,44 @@ export class ManagedTabs {
     const timeout = Math.min(requested, budget);
     const started = Date.now(), deadline = started + timeout;
     const status = (state, settled) => ({ settled, document: state.document, readyState: state.readyState });
+    // A poll can hang while the page is being replaced; bound it by what is left of the budget so
+    // settleTimeout stays the real limit and a wedged read cannot eat the command deadline.
+    const poll = async () => {
+      const left = deadline - Date.now();
+      if (left <= 0) throw new TabError(codes.SETTLE_TIMEOUT, `Settle timed out after ${timeout}ms`);
+      let timer;
+      try {
+        return await Promise.race([
+          this.#pageState(entry),
+          new Promise((_, reject) => {
+            timer = setTimeout(() => reject(new TabError(codes.SETTLE_TIMEOUT,
+              `Settle timed out after ${timeout}ms`)), left);
+            timer?.unref?.();
+          }),
+        ]);
+      } finally { clearTimeout(timer); }
+    };
     let state = null;
+    // Only a complete document can be reported as settled:false; an interactive one still has
+    // subresources to load, so the action never saw its page finish.
+    const atDeadline = () => {
+      if (state?.document && state.readyState === 'complete') return status(state, false);
+      throw new TabError(codes.SETTLE_TIMEOUT, `Settle timed out after ${timeout}ms`);
+    };
     for (;;) {
-      try { state = await this.#pageState(entry); }
+      // Checked before polling too: a report that arrived just under the deadline must not turn
+      // into a timeout only because the next read had no budget left.
+      if (Date.now() >= deadline) return atDeadline();
+      try { state = await poll(); }
       catch (error) {
         // The tab left its origin or vanished; waiting cannot make this action settle.
         if (error?.code === codes.ORIGIN_MISMATCH || error?.code === codes.NO_SUCH_TAB)
           return { settled:false, document: before, readyState:null };
+        if (error?.code === codes.SETTLE_TIMEOUT) throw error;
+        // A failed poll proves nothing about the current document, and the previous state may
+        // describe the document the action left; drop it rather than report its token as the one
+        // the action landed on, and keep polling until a read succeeds or the deadline hits.
+        state = null;
       }
       const now = Date.now();
       if (state?.document) {
@@ -745,10 +776,7 @@ export class ManagedTabs {
         if (idle && state.readyState === 'complete' && (navigated || now - started >= settleDefaults.grace))
           return status(state, true);
       }
-      if (now >= deadline) {
-        if (state?.document && state.readyState !== 'loading') return status(state, false);
-        throw new TabError(codes.SETTLE_TIMEOUT, `Settle timed out after ${timeout}ms`);
-      }
+      if (now >= deadline) return atDeadline();
       await sleep(Math.min(100, Math.max(1, deadline - Date.now())));
     }
   }
