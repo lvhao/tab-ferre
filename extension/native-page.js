@@ -898,6 +898,36 @@ function pageExtract(request) {
   return { rows, matched: roots.length };
 }
 
+// A selector snapshot publishes the selected subtree, so it needs the subtree's node ids.
+// The AX tree arrives as one array ordered like the page; a Map from node id to node turns
+// collection into a single O(n) pass, where looking each visited node up with a fresh scan
+// was O(n²) and dominated deep subtrees. `childIds` is the edge flatten() walks, so it is
+// the tree shape here too; `parentId` is optional in CDP replies and is not published.
+// Nodes keep tree order and the scoped root is prepended; flatten() restates depth from it.
+// The root carries the frame being scoped (the selected node's frame by default).
+export function scopeTree(nodes, startId, frameId) {
+  const index = new Map();
+  for (const node of nodes) if (!index.has(node.nodeId)) index.set(node.nodeId, node);
+  const start = index.get(startId);
+  if (!start) return undefined;
+  const included = new Set([start.nodeId]);
+  const stack = [start];
+  while (stack.length) {
+    const node = stack.pop();
+    for (const childId of node.childIds || []) {
+      if (included.has(childId)) continue;
+      included.add(childId);
+      const child = index.get(childId);
+      if (child) stack.push(child);
+    }
+  }
+  const scopedRoot = {
+    nodeId:`selector-${start.nodeId}`, role:{ value:'RootWebArea' }, name:start.name,
+    frameId:frameId ?? start.frameId, childIds:[start.nodeId], ignored:false
+  };
+  return [scopedRoot, ...nodes.filter(node => included.has(node.nodeId))];
+}
+
 export class NativePage {
   static MAX_OBJECTS = 1024;
   #send;
@@ -1338,19 +1368,9 @@ export class NativePage {
       const { node: selectedNode } = await this.#send('DOM.describeNode', { nodeId });
       const start = topTree.find(item => item.backendDOMNodeId === selectedNode?.backendNodeId);
       if (!start) throw new Error('Selected element is not exposed in the accessibility tree');
-      const included = new Set(), stack = [start.nodeId];
-      while (stack.length) {
-        const id = stack.pop();
-        if (included.has(id)) continue;
-        included.add(id);
-        const current = topTree.find(item => item.nodeId === id);
-        for (const child of current?.childIds || []) stack.push(child);
-      }
-      const scopedRoot = {
-        nodeId:`selector-${start.nodeId}`, role:{ value:'RootWebArea' }, name:start.name,
-        frameId:this.#topFrame, childIds:[start.nodeId], ignored:false
-      };
-      trees.set(this.#topFrame, [scopedRoot, ...topTree.filter(item => included.has(item.nodeId))]);
+      const scoped = scopeTree(topTree, start.nodeId, this.#topFrame);
+      if (!scoped) throw new Error('Selected element is not exposed in the accessibility tree');
+      trees.set(this.#topFrame, scoped);
     }
 
     const prior = new Map([...this.#refs.values()].map(entry => [`${entry.frame}:${entry.backend}`, entry]));
