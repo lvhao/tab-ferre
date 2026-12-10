@@ -15,7 +15,7 @@ export function cdpFixture(win) {
   let sequence = 100, contextSequence = 7, active;
   const state = {
     calls, tree: undefined, hit: undefined, contexts, contextWindows, trees, owners, frames,
-    nativeInput: false, nativeKeys: false, mouseEvents: [], keyEvents: []
+    nativeInput: false, nativeKeys: false, mouseEvents: [], keyEvents: [], objectLosses: 0
   };
   state.pauseAction = action => {
     let release, announce, paused = false;
@@ -132,6 +132,7 @@ export function cdpFixture(win) {
       return { executionContextId:contextId };
     }
     if (method === 'Accessibility.enable' || method === 'Runtime.releaseObject') return {};
+    if (method === 'Runtime.releaseObjectGroup') return {};
     if (method === 'Accessibility.getFullAXTree') {
       if (state.tree && args.frameId === 'frame-1') return { nodes:state.tree };
       if (trees.has(args.frameId)) return { nodes:trees.get(args.frameId) };
@@ -189,6 +190,12 @@ export function cdpFixture(win) {
       return { result:{ objectId:`global-${contextId}` } };
     }
     if (method === 'Runtime.callFunctionOn') {
+      // Chrome discards a remote object when its node is re-rendered or its context dies;
+      // the objectId then fails this way. Tests use the counter to replay that loss.
+      if (state.objectLosses > 0) {
+        state.objectLosses--;
+        throw new Error('Could not find object with given id');
+      }
       await state.beforeAction?.(args.arguments[0]?.value);
       let view;
       if (args.objectId.startsWith('global-')) {
