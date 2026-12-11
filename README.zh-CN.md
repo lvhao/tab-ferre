@@ -86,6 +86,11 @@ Agent 会：
 | 留证据 | `screenshot`、`pdf`、`inspect`（动作日志） |
 | 批量处理 | `run`（一次最多 20 步，支持 `for_each` 列表） |
 | 批量标签与流水线 | `extract`、`open-many` / `read-many` / `close-many`、`workflow`（一次有界跨标签运行） |
+| 保存凭据 | `auth`（加密保险库；grant、list、revoke） |
+
+### 凭据保险库
+
+`tab_ferre_auth` 把密码用 32 字节主密钥加密后保存，主密钥放在系统钥匙串里（macOS `security`、Linux `secret-tool`）。状态在 `$TAB_FERRE_HOME/auth`：目录 `0700`、文件 `0600`；`vault.enc` 用 AES-256-GCM，`grants.json` 只存元数据，`audit.jsonl` 按 30 天或 10000 行轮转且用户名只存哈希。每条 grant 绑定一个精确 origin，默认 900 秒过期（60-3600）；同一 origin + 用户名会替换旧 grant；单 origin 1 条、全局 20 条。任何操作都不返回 secret。Windows v1 不支持；钥匙串不可用时 fail closed，不会回退明文。macOS 首次写入时主密钥会作为 `security` 的命令行参数短暂出现在 `ps` 里，密码本身永远不走 argv。
 
 完整命令见 [命令参考](docs/reference.zh-CN.md)。
 

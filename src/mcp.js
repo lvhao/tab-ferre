@@ -8,6 +8,7 @@ import { listSkills, runSkill } from './skills.js';
 import { maxSteps, runSteps } from './batch.js';
 import { closeManyProperties, openManyProperties, readManyProperties } from './many.js';
 import { workflowProperties } from './workflow.js';
+import { createAuthStore } from './auth/store.js';
 import { packageVersion, secret } from './config.js';
 import { lifecyclePolicy } from './lifecycle.js';
 import { redactDeep, redactText } from './redact.js';
@@ -122,11 +123,24 @@ export const allTools = [
     'Run one installed name@version skill in your session.',
     { session, skill: { type: 'string', minLength: 1, maxLength: 100 } },
     'Run one installed name@version skill in your session.'
+  ),
+  tool('auth',
+    'Manage the local credential vault. status reports the backend; grant encrypts a password under a keychain-held master key; list returns metadata only; revoke removes a grant by id or origin. Secrets are never returned and never stored in plaintext.',
+    {
+      operation: { type: 'string', enum: ['status', 'grant', 'list', 'revoke'] },
+      origin: { type: 'string', optional: true, maxLength: 2048 },
+      username: { type: 'string', optional: true, maxLength: 256 },
+      secret: { type: 'string', optional: true, maxLength: 4096 },
+      label: { type: 'string', optional: true, maxLength: 64 },
+      ttlSeconds: { type: 'integer', optional: true },
+      grantId: { type: 'string', optional: true, maxLength: 64 }
+    },
+    'Manage the local credential vault at $TAB_FERRE_HOME/auth (directory 0700, files 0600). grant takes an exact http(s) origin (scheme, host and port; no path, query, fragment or userinfo), username, secret, optional label and ttlSeconds (60-3600, default 900), encrypts the secret with AES-256-GCM and stores the 32-byte master key in the system keychain (macOS security, Linux secret-tool). One effective grant per origin and 20 overall; the same origin+username replaces the previous grant. list returns metadata only, sorted by expiresAt. revoke takes grantId or origin. status reports backend, vaultReady, grantCount and auditPath, and returns vaultReady=false instead of throwing when the backend is unavailable. The secret is never returned; errors use AUTH_BACKEND_UNAVAILABLE, AUTH_PERMISSIONS, AUTH_LIMIT, AUTH_GRANT_MISSING, AUTH_GRANT_EXPIRED and INVALID_ARGS. Windows is not supported in v1.'
   )
 ];
 // Core keeps the everyday navigation, observation, form and round tools. Niche surfaces
 // (pointer primitives, iframe frames, keep-live, emulation, dialogs, diagnostics, PDF) stay in `full`.
-const coreNames = new Set(['help','open','round_end','list','inspect','run','snapshot','read','get','is','wait','find','click','dblclick','fill','type','press','hover','focus','check','uncheck','select','scroll','scrollintoview','navigate','back','forward','reload','screenshot','handoff','close','skills','run_skill']
+const coreNames = new Set(['help','open','round_end','list','inspect','run','snapshot','read','get','is','wait','find','click','dblclick','fill','type','press','hover','focus','check','uncheck','select','scroll','scrollintoview','navigate','back','forward','reload','screenshot','handoff','close','skills','run_skill','auth']
   .map(name => `tab_ferre_${name}`));
 coreNames.add('tab_ferre_extract');
 // Multi-tab work stays one tool call, so the batch primitives belong to the core surface.
@@ -169,16 +183,36 @@ function helpResult(requested, active) {
   };
 }
 
+let sharedAuthStore;
+function sharedAuth() {
+  return sharedAuthStore ||= createAuthStore();
+}
+
+// The vault is local state, not a browser action: it runs in the MCP process so a busy tab
+// can never block a grant or a revoke, and the host never receives the secret.
+async function authCall(store, args) {
+  switch (args.operation) {
+    case 'status': return store.status();
+    case 'list': return store.list();
+    case 'grant': return store.grant(args);
+    case 'revoke': return store.revoke(args);
+    default: throw new Error(`Unknown auth operation: ${args.operation}`);
+  }
+}
+
 // One tool call, separated from the transport so tests can drive it with a stub host. `active`
 // is the profile's tool-name set; `invoke` is the lease-wrapped host call. Validation always
 // uses the full schema, never the compact list schema.
-export async function callTool(active, invoke, name, args = {}) {
+export async function callTool(active, invoke, name, args = {}, context = {}) {
   try {
     if (!active.has(name)) throw new Error('Unknown tool');
     const target = allTools.find(item => item.name === name);
     const action = name.slice('tab_ferre_'.length);
     const { session, ...rest } = validateSchema(target.inputSchema, args);
     if (action === 'help') return helpResult(rest.tool, active);
+    if (action === 'auth') return {
+      content: [{ type: 'text', text: JSON.stringify(await authCall(context.auth || sharedAuth(), rest)) }]
+    };
     if (Object.hasOwn(inputs, action)) validateAction(action, rest);
     const result = action === 'run' ? await runSteps(invoke, session, rest.steps, { snapshot: Boolean(rest.snapshot) }) :
       action === 'skills' ? listSkills() :

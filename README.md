@@ -86,6 +86,11 @@ The agent will:
 | Keep evidence | `screenshot`, `pdf`, `inspect` (action log) |
 | Batch work | `run` (up to 20 steps; `for_each` for lists) |
 | Batch tabs and pipelines | `extract`, `open-many` / `read-many` / `close-many`, `workflow` (one bounded cross-tab run) |
+| Saved credentials | `auth` (encrypted vault; grant, list, revoke) |
+
+### Credential vault
+
+`tab_ferre_auth` stores a password encrypted under a 32-byte master key held in the operating system keychain (macOS `security`, Linux `secret-tool`). State lives in `$TAB_FERRE_HOME/auth`: directory `0700`, files `0600`, `vault.enc` with AES-256-GCM, `grants.json` with metadata only, and `audit.jsonl` rotated at 30 days or 10000 lines with usernames hashed. A grant is scoped to one exact origin, expires after 900 seconds by default (60-3600), and the same origin plus username replaces the previous grant; one grant per origin and 20 overall. The secret is never returned. Windows is not supported in v1, and an unavailable keychain fails closed instead of storing plaintext. macOS passes the master key to `security` as an argument, so it can briefly appear in `ps` during the single initial write; your password never goes through argv.
 
 Full command reference: [docs/reference.md](docs/reference.md).
 

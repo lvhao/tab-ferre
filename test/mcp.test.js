@@ -50,7 +50,8 @@ const args = {
   console: { session: id }, errors: { session: id },
   set: { session: id, setting: 'offline', value: 'true' },
   handoff: { session: id }, close: { session: id },
-  skills: {}, run_skill: { session: id, skill: 'tab-ferre@1.0.0' }
+  skills: {}, run_skill: { session: id, skill: 'tab-ferre@1.0.0' },
+  auth: { operation: 'status' }
 };
 
 test('AC-4.1 the tool list meets the full and core byte budgets', () => {
@@ -74,7 +75,7 @@ test('AC-4.3 help lists tools, returns full details and never contacts the host'
   const listing = await callTool(active, invoke, 'tab_ferre_help');
   const listed = JSON.parse(listing.content[0].text).tools;
   assert.equal(listed.length, allTools.length);
-  assert.equal(allTools.length, 52);
+  assert.equal(allTools.length, 53);
   assert.ok(listed.some(item => item.name === 'tab_ferre_help'));
   assert.deepEqual(listed.map(item => item.name), allTools.map(item => item.name));
   assert.ok(listed.every(item => typeof item.summary === 'string' && !('inputSchema' in item)));
@@ -112,7 +113,7 @@ test('AC-4.4 the compact list schema does not relax local validation', async () 
 test('AC-4.5 every advertised tool is callable through the dispatcher', async () => {
   assert.equal(Object.keys(args).length, allTools.length - 1);
   for (const item of allTools) {
-    if (item.name === 'tab_ferre_help') continue;
+    if (item.name === 'tab_ferre_help' || item.name === 'tab_ferre_auth') continue;
     const { calls, invoke } = stub();
     const response = await callTool(active, invoke, item.name, args[item.name.replace('tab_ferre_', '')] || {});
     assert.ok(!response.isError, `${item.name} failed: ${response.content[0].text}`);
@@ -164,7 +165,7 @@ test('the core profile keeps help and is a strict subset of full', () => {
   const full = toolList('full');
   assert.equal(core[0].name, 'tab_ferre_help');
   assert.equal(full[0].name, 'tab_ferre_help');
-  assert.equal(core.length, 39);
+  assert.equal(core.length, 40);
   assert.ok(core.some(item => item.name === 'tab_ferre_run'));
   assert.ok(core.some(item => item.name === 'tab_ferre_workflow'));
   assert.ok(!core.some(item => item.name === 'tab_ferre_pdf'));

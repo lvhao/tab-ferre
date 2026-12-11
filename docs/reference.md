@@ -198,11 +198,32 @@ An MCP process sends owner heartbeats periodically and automatically closes the 
 
 Lifecycle can be adjusted with environment variables: `TAB_FERRE_LEASE_MS` (abnormal-exit lease, default 45000), `TAB_FERRE_HEARTBEAT_MS` (MCP heartbeat interval, default 15000), `TAB_FERRE_SESSION_IDLE_MS` (single-tab idle time, default 600000), `TAB_FERRE_ROUND_IDLE_MS` (fallback close for an inactive round, default 300000), `TAB_FERRE_CLI_ROUND_IDLE_MS` (fallback close for an unleased CLI round, default 1800000), `TAB_FERRE_MAX_TABS_PER_ROUND` (per-round concurrency, default 10) and `TAB_FERRE_COMMAND_TIMEOUT_MS` (single bridge command timeout, default 20000). The browser-wide limit is derived from the per-round limit (default 20, minimum 12) and needs no extra configuration.
 
+## Credential vault
+
+`tab_ferre_auth` keeps a site password so it can be reused later by `grantId`; it never returns the secret. The tool runs in the MCP process, opens no tab and is not part of `run`/`perform`, so a busy session never blocks a grant or a revoke.
+
+| Operation | Arguments | Returns |
+| :-- | :-- | :-- |
+| `status` | none | `{backend, vaultReady, grantCount, auditPath}` |
+| `grant` | `origin`, `username`, `secret`, optional `label`, `ttlSeconds` | `{grant:{grantId, origin, username, label, createdAt, expiresAt}, backend}` |
+| `list` | none | `{grants:[...]}` sorted by `expiresAt`, each with `expired` |
+| `revoke` | `grantId` or `origin` | `{revoked:n}` |
+
+- `origin` is an exact http(s) origin: scheme, host and port all count. Paths, queries, fragments and userinfo are rejected instead of reduced.
+- `ttlSeconds` is 60-3600 and defaults to 900; the clock starts at grant time and does not slide. An expired grant stays listed until revoked, and resolving it returns `AUTH_GRANT_EXPIRED`.
+- One effective grant per origin and 20 overall (`AUTH_LIMIT`). The same origin plus username replaces the previous grant and writes `grant_replaced` to the audit log; the old `grantId` stops resolving.
+- `grant` and `revoke` hold `$TAB_FERRE_HOME/auth/store.lock` while they read-modify-write; a writer in another process waits up to 2 s, then fails with `CONFLICT` (409) instead of silently dropping the other writer's grant. The lock file carries its owner (`pid`, random token, host); an owner on the same host is reclaimed only when its pid is gone, never because the lock is merely old, so a grant that spends longer than 10 s in the keychain keeps the lock. A crashed owner with a dead pid is reclaimed immediately; a lock from another host, or one that could not be read, is reclaimed after 10 s without a heartbeat. A reclaim guard makes the unlink-and-recreate step atomic, and the new owner writes its token and reads it back before entering the critical section.
+- Layout: `$TAB_FERRE_HOME/auth/` is `0700`; `vault.enc` (`0600`, AES-256-GCM, `nonce(12) || ciphertext || tag(16)`, AAD = `origin + "\0" + grantId`), `grants.json` (`0600`, metadata only) and `audit.jsonl` (`0600`, appended, rotated at 30 days or 10000 lines into three archives, username stored as `sha256(username).slice(0,16)`). Looser permissions are refused with `AUTH_PERMISSIONS`; corrupt JSON or a failed decrypt fails closed with `INTERNAL_ERROR`.
+- The 32-byte master key is generated on the first grant and written once to the OS keychain: macOS `security`, Linux `secret-tool`, service `tab-ferre`, account `vault-master`. `TAB_FERRE_VAULT_BACKEND=keychain|secret-service|memory` overrides detection; `memory` is for tests only and loses the key when the process exits. If the key cannot be read, `status.vaultReady` is `false` and `grant`/resolve return `AUTH_BACKEND_UNAVAILABLE`; there is no plaintext fallback. `status` reads the backend even before the first grant, so a keychain binary that exists but fails reports `false`, and metadata without its vault record also reports `false`.
+- Windows is not supported in v1: `status.vaultReady` is `false` and `grant` returns `AUTH_BACKEND_UNAVAILABLE`.
+- Known limitation: the macOS `security` CLI only accepts the secret as an argument, so the master key can briefly appear in `ps` during the single initial write. The user password never goes through argv; it only enters `vault.enc`.
+- Headless CI has no unlocked login keychain. Tests should inject the `memory` backend rather than calling the real one; a production host on such a machine reports `vaultReady:false`.
+
 ## Environment variables
 
 | Variable | Default | Purpose |
 | :-- | :-- | :-- |
-| `TAB_FERRE_HOME` | `~/.tab-ferre` | State directory |
+| `TAB_FERRE_HOME` | `~/.tab-ferre` | State directory (the credential vault lives in `auth/`) |
 | `TAB_FERRE_OWNER` | generated | Per-CLI-agent 32-byte tenant key (set separately when multiple CLI agents share a machine) |
 | `TAB_FERRE_HOST_SOCKET` | `host.sock` in the state directory | Local socket path between host and CLI/MCP |
 | `TAB_FERRE_CHROME_WAIT_MS` | 30000 | How long to wait for the extension after launching Chrome |
@@ -220,6 +241,7 @@ Lifecycle can be adjusted with environment variables: `TAB_FERRE_LEASE_MS` (abno
 | `TAB_FERRE_CLI_ROUND_IDLE_MS` | 1800000 | Fallback close for an unleased CLI round |
 | `TAB_FERRE_COMMAND_TIMEOUT_MS` | 20000 | Single bridge command timeout |
 | `TAB_FERRE_AUTO_UPDATE` | by install type | Set to `0` to disable automatic updates for the current host process |
+| `TAB_FERRE_VAULT_BACKEND` | auto-detected | Credential backend: `keychain` (macOS), `secret-service` (Linux) or `memory` (tests only, not durable) |
 
 ## MCP clients
 

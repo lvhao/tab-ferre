@@ -198,11 +198,32 @@ MCP 进程会定时发送 owner 心跳，并在 stdin 结束或进程正常退�
 
 生命周期可通过环境变量调整：`TAB_FERRE_LEASE_MS`（异常退出租约，默认 45000）、`TAB_FERRE_HEARTBEAT_MS`（MCP 心跳间隔，默认 15000）、`TAB_FERRE_SESSION_IDLE_MS`（单标签闲置时间，默认 600000）、`TAB_FERRE_ROUND_IDLE_MS`（一轮无操作后的兜底关闭，默认 300000）、`TAB_FERRE_CLI_ROUND_IDLE_MS`（无租约 CLI 轮次的兜底关闭，默认 1800000）、`TAB_FERRE_MAX_TABS_PER_ROUND`（每轮并发上限，默认 10）和 `TAB_FERRE_COMMAND_TIMEOUT_MS`（单条桥接命令超时，默认 20000）。浏览器全局上限按每轮上限自动推导（默认 20，最少 12），不需要额外配置。
 
+## 凭据保险库
+
+`tab_ferre_auth` 保存站点密码，之后通过 `grantId` 复用；任何操作都不返回 secret。这个工具在 MCP 进程内执行，不开标签页，也不属于 `run`/`perform`，所以会话繁忙不会阻塞 grant 或 revoke。
+
+| 操作 | 参数 | 返回 |
+| :-- | :-- | :-- |
+| `status` | 无 | `{backend, vaultReady, grantCount, auditPath}` |
+| `grant` | `origin`、`username`、`secret`，可选 `label`、`ttlSeconds` | `{grant:{grantId, origin, username, label, createdAt, expiresAt}, backend}` |
+| `list` | 无 | `{grants:[...]}`，按 `expiresAt` 升序，每条带 `expired` |
+| `revoke` | `grantId` 或 `origin` | `{revoked:n}` |
+
+- `origin` 是精确的 http(s) origin：scheme、host、port 全部参与匹配。带路径、query、fragment 或 userinfo 的值直接拒绝，不做归一化削减。
+- `ttlSeconds` 范围 60-3600，默认 900；从 grant 时刻起算，不滑动续期。过期 grant 在撤销前仍会列出，解析时返回 `AUTH_GRANT_EXPIRED`。
+- 单 origin 最多 1 条有效 grant，全局最多 20 条（`AUTH_LIMIT`）。同一 origin + 用户名再次 grant 会替换旧记录并写入 `grant_replaced` 审计，旧 `grantId` 随即失效。
+- `grant` 与 `revoke` 在读改写期间持有 `$TAB_FERRE_HOME/auth/store.lock`；另一进程的写入最多等待 2 秒，之后返回 `CONFLICT`（409），不会静默覆盖对方的 grant。锁文件记录持有者（`pid`、随机 token、host）：同主机只看 pid 是否存活，不会因为锁「旧」就回收，所以钥匙串写入超过 10 秒的 grant 仍持有锁。持有进程已死（pid 不存在）时立即回收；跨主机或锁文件无法解析时，按 10 秒心跳超时回收。回收本身有 guard 保证「检查 + 删除 + 重建」原子，新持有者写入 token 后会读回校验才进入临界区。
+- 目录结构：`$TAB_FERRE_HOME/auth/` 为 `0700`；`vault.enc`（`0600`，AES-256-GCM，`nonce(12) || ciphertext || tag(16)`，AAD = `origin + "\0" + grantId`）、`grants.json`（`0600`，只存元数据）、`audit.jsonl`（`0600`，追加写，按 30 天或 10000 行轮转，保留三份归档，用户名只存 `sha256(username).slice(0,16)`）。权限更宽时返回 `AUTH_PERMISSIONS`；JSON 损坏或解密失败则 fail closed，返回 `INTERNAL_ERROR`。
+- 32 字节主密钥在首次 grant 时生成，只写一次到系统钥匙串：macOS `security`、Linux `secret-tool`，service `tab-ferre`、account `vault-master`。可用 `TAB_FERRE_VAULT_BACKEND=keychain|secret-service|memory` 覆盖探测；`memory` 仅用于测试，进程退出即丢密钥。取不回主密钥时 `status.vaultReady` 为 `false`，`grant`/解析返回 `AUTH_BACKEND_UNAVAILABLE`，没有明文回退。即使还没有任何 grant，`status` 也会实际读取一次后端：钥匙串二进制存在但执行失败时报告 `false`；元数据存在而 `vault.enc` 缺少记录时同样报告 `false`。
+- v1 不支持 Windows：`status.vaultReady` 为 `false`，`grant` 返回 `AUTH_BACKEND_UNAVAILABLE`。
+- 已知限制：macOS 的 `security` CLI 只接受命令行参数形式的口令，因此首次写入的那一瞬间主密钥可能出现在 `ps` 里。用户密码本身永远不走 argv，只进 `vault.enc`。
+- 无图形界面的 CI 没有解锁的登录钥匙串。测试应注入 `memory` 后端而不是调用真实后端；这类机器上的生产宿主会如实报告 `vaultReady:false`。
+
 ## 环境变量
 
 | 变量 | 默认 | 作用 |
 | :-- | :-- | :-- |
-| `TAB_FERRE_HOME` | `~/.tab-ferre` | 状态目录 |
+| `TAB_FERRE_HOME` | `~/.tab-ferre` | 状态目录（凭据保险库位于 `auth/`） |
 | `TAB_FERRE_OWNER` | 自动生成 | CLI Agent 各自的 32 字节租户 key（多个 CLI Agent 共用一台机器时各自设置） |
 | `TAB_FERRE_HOST_SOCKET` | 状态目录下 `host.sock` | host 与 CLI/MCP 之间的本机 socket 路径 |
 | `TAB_FERRE_CHROME_WAIT_MS` | 30000 | 启动 Chrome 后等待扩展连接的时长 |
