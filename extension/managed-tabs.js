@@ -34,6 +34,9 @@ export const elementActions = new Set(['click','tap','dblclick','type','hover','
 // nothing the next snapshot reads, so settling after them only adds latency.
 const settleActions = new Set(['click','tap','dblclick','type','fill','check','uncheck','select','drag','press','keyboard','navigate','back','forward','reload']);
 const settleDefaults = { quiet:500, timeout:8_000, grace:250 };
+// A navigation that commits and then stops without Page.frameStoppedLoading (cancelled, crashed
+// renderer) must not disable settling for the rest of the session; past this age it stops counting.
+const navigationPendingLimit = 60_000;
 const commandTimeouts = { normal:10_000, heavy:18_000, wait:14_000, input:2_500, handoff:2_000 };
 const heavyCommands = new Set(['open','snapshot','screenshot','pdf','extract']);
 const textCommands = new Set(['type','fill','keyboard']);
@@ -127,8 +130,13 @@ export class ManagedTabs {
         };
       } else if (method === 'Page.javascriptDialogClosed') {
         entry.dialog = null;
-      } else if (method === 'Page.frameAttached' || method === 'Page.frameDetached') {
+      } else if (method === 'Page.frameAttached') {
         // Frame trees live in NativePage; only the tab that owns the frame may invalidate them.
+        entry.page?.invalidateFrames();
+      } else if (method === 'Page.frameDetached') {
+        // A detached frame can never deliver the terminal network events its requests still owe
+        // this session, so they must not keep blocking settle or networkidle.
+        this.#dropInflight(entry, info => info.frameId === params.frameId);
         entry.page?.invalidateFrames();
       } else if (method === 'Page.frameNavigated') {
         // The first top-level commit identifies the main frame; later commits and in-page
@@ -136,10 +144,23 @@ export class ManagedTabs {
         if (!params.frame?.parentId) {
           entry.topFrame ||= params.frame?.id;
           entry.navigationAt = Date.now();
+          entry.navigationPendingAt = 0;
+          const loaderId = text(params.frame?.loaderId);
+          entry.loaderId = loaderId || null;
+          // A top-level commit replaces the document and every child frame below it. Requests
+          // that belonged to the previous loader can never report a terminal event on this
+          // session (the common case is a cross-site iframe whose Document finishes on its own
+          // target), so drop them instead of letting one page poison every later settle.
+          this.#dropInflight(entry, info => !loaderId || info.loaderId !== loaderId);
         }
         entry.page?.invalidateFrames();
       } else if (method === 'Page.frameStartedLoading') {
-        if (!entry.topFrame || params.frameId === entry.topFrame) entry.navigationAt = Date.now();
+        if (!entry.topFrame || params.frameId === entry.topFrame) {
+          entry.navigationAt = Date.now();
+          entry.navigationPendingAt = Date.now();
+        }
+      } else if (method === 'Page.frameStoppedLoading') {
+        if (!entry.topFrame || params.frameId === entry.topFrame) entry.navigationPendingAt = 0;
       } else if (method === 'Page.navigatedWithinDocument') {
         if (!entry.topFrame || params.frameId === entry.topFrame) entry.navigationAt = Date.now();
         // pushState/replaceState do not reload the document, so the cached top URL would stay
@@ -172,7 +193,15 @@ export class ManagedTabs {
         entry[target] = entry[target].slice(-1_000);
       } else if (method === 'Network.requestWillBeSent') {
         entry.inflight ||= new Map();
-        entry.inflight.set(params.requestId, Date.now());
+        // The loader/frame tags are what lets a top-level commit tell the new document's
+        // requests from ones the previous document left behind. Keep no URLs: request URLs can
+        // carry tokens, and nothing here needs them.
+        entry.inflight.set(params.requestId, {
+          at:Date.now(),
+          frameId:text(params.frameId) || null,
+          loaderId:text(params.loaderId) || null,
+          type:text(params.type) || null
+        });
         entry.lastNetworkAt = Date.now();
       } else if (method === 'Network.loadingFinished' || method === 'Network.loadingFailed') {
         entry.inflight ||= new Map();
@@ -729,6 +758,10 @@ export class ManagedTabs {
     await this.#install(entry);
     return this.#message(entry, 'state');
   }
+  #dropInflight(entry, stale) {
+    if (!entry.inflight?.size) return;
+    for (const [requestId, info] of entry.inflight) if (stale(info)) entry.inflight.delete(requestId);
+  }
   // An action returns only once its page has stopped moving: the top document is complete,
   // no request is in flight, and neither navigation nor network activity happened inside the
   // quiet window. Without this, the click's result describes the old document and the next
@@ -743,7 +776,20 @@ export class ManagedTabs {
     if (budget < 100) return { settled:false, document: before, readyState:null };
     const timeout = Math.min(requested, budget);
     const started = Date.now(), deadline = started + timeout;
-    const status = (state, settled) => ({ settled, document: state.document, readyState: state.readyState });
+    // A main-frame navigation that started but has not committed yet means the document in the
+    // tab is still the old one: reporting it as the page the action landed on is wrong (N-1),
+    // and a drip response that never commits must not look settled (N-2). The limit keeps a
+    // cancelled navigation that missed its stop event from blocking the session forever.
+    const pendingNavigation = state => {
+      const since = entry.navigationPendingAt || 0;
+      if (!since || state?.document !== before) return false;
+      if (Date.now() - since > navigationPendingLimit) { entry.navigationPendingAt = 0; return false; }
+      return true;
+    };
+    const status = (state, settled) => ({
+      settled, document: state.document, readyState: state.readyState,
+      ...(settled || !pendingNavigation(state) ? {} : { navigationPending:true })
+    });
     // A poll can hang while the page is being replaced; bound it by what is left of the budget so
     // settleTimeout stays the real limit and a wedged read cannot eat the command deadline.
     const poll = async () => {
@@ -790,7 +836,8 @@ export class ManagedTabs {
           now - Math.max(entry.navigationAt || 0, entry.lastNetworkAt || 0) >= quiet;
         // The grace window gives a navigation triggered by the action time to announce itself;
         // without it a click would settle against the document it is about to leave.
-        if (idle && state.readyState === 'complete' && (navigated || now - started >= settleDefaults.grace))
+        if (!pendingNavigation(state) && idle && state.readyState === 'complete' &&
+            (navigated || now - started >= settleDefaults.grace))
           return status(state, true);
       }
       if (now >= deadline) return atDeadline();

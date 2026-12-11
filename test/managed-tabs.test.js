@@ -835,6 +835,75 @@ test('settle: a request that never finishes returns settled:false at the deadlin
   assert.ok(Date.now() - started < 1_000, `settle waited ${Date.now() - started}ms`);
 });
 
+test('settle: a top-level commit drops requests the previous document left behind', async context => {
+  const { tabs,host,browserTab } = await fixture(context);
+  const snapshot = await tabs.execute('first','snapshot');
+  browserTab.dom.window.document.querySelector('button').onclick = () => {
+    setTimeout(() => {
+      const fire = (method, params) => host.chrome.debugger.onEvent.fire({ tabId:browserTab.id }, method, params);
+      fire('Page.frameStartedLoading', { frameId:'root' });
+      // A cross-site iframe Document finishes on its own target, so this session never sees its
+      // terminal event. It must not survive the commit that tears the iframe down.
+      fire('Network.requestWillBeSent', { requestId:'orphan-doc', frameId:'child', loaderId:'old', type:'Document' });
+      void host.chrome.tabs.update(browserTab.id, { url:'https://fixture.test/next' });
+      fire('Page.frameNavigated', { frame:{ id:'root', loaderId:'nav-2', url:'https://fixture.test/next' } });
+      fire('Network.requestWillBeSent', { requestId:'next-doc', frameId:'root', loaderId:'nav-2', type:'Document' });
+      setTimeout(() => fire('Network.loadingFinished', { requestId:'next-doc' }), 30);
+    }, 0);
+  };
+  const started = Date.now();
+  const clicked = await tabs.execute('first','click',{ ref:buttonRef(snapshot), settleTimeout:2_000 });
+  assert.equal(clicked.settled, true);
+  assert.notEqual(clicked.document, snapshot.document);
+  assert.ok(Date.now() - started < 1_500, `settle waited ${Date.now() - started}ms for an orphaned request`);
+});
+
+test('settle: a detached frame releases the request that can no longer finish', async context => {
+  const { tabs,host,browserTab } = await fixture(context);
+  const snapshot = await tabs.execute('first','snapshot');
+  browserTab.dom.window.document.querySelector('button').onclick = () => {
+    setTimeout(() => {
+      host.chrome.debugger.onEvent.fire({ tabId:browserTab.id }, 'Network.requestWillBeSent',
+        { requestId:'frame-doc', frameId:'child', loaderId:'nav-1', type:'Document' });
+      setTimeout(() => host.chrome.debugger.onEvent.fire(
+        { tabId:browserTab.id }, 'Page.frameDetached', { frameId:'child' }), 20);
+    }, 0);
+  };
+  const clicked = await tabs.execute('first','click',{ ref:buttonRef(snapshot), settleTimeout:1_200 });
+  assert.equal(clicked.settled, true);
+  assert.equal(clicked.document, snapshot.document);
+});
+
+test('settle: a navigation that started but has not committed is reported as pending', async context => {
+  const { tabs,host,browserTab } = await fixture(context);
+  const snapshot = await tabs.execute('first','snapshot');
+  browserTab.dom.window.document.querySelector('button').onclick = () => {
+    setTimeout(() => host.chrome.debugger.onEvent.fire(
+      { tabId:browserTab.id }, 'Page.frameStartedLoading', { frameId:'root' }), 0);
+  };
+  const started = Date.now();
+  const clicked = await tabs.execute('first','click',{ ref:buttonRef(snapshot), settleTimeout:650 });
+  assert.equal(clicked.settled, false);
+  assert.equal(clicked.navigationPending, true);
+  assert.equal(clicked.document, snapshot.document);
+  assert.ok(Date.now() - started >= 600, `settle returned after ${Date.now() - started}ms`);
+});
+
+test('settle: a cancelled navigation releases the pending guard', async context => {
+  const { tabs,host,browserTab } = await fixture(context);
+  const snapshot = await tabs.execute('first','snapshot');
+  browserTab.dom.window.document.querySelector('button').onclick = () => {
+    setTimeout(() => {
+      host.chrome.debugger.onEvent.fire({ tabId:browserTab.id }, 'Page.frameStartedLoading', { frameId:'root' });
+      setTimeout(() => host.chrome.debugger.onEvent.fire(
+        { tabId:browserTab.id }, 'Page.frameStoppedLoading', { frameId:'root' }), 20);
+    }, 0);
+  };
+  const clicked = await tabs.execute('first','click',{ ref:buttonRef(snapshot), settleTimeout:1_500 });
+  assert.equal(clicked.settled, true);
+  assert.equal(clicked.navigationPending, undefined);
+});
+
 test('settle: a document that stays loading fails with SETTLE_TIMEOUT and the session survives', async context => {
   const { tabs,browserTab } = await fixture(context);
   const snapshot = await tabs.execute('first','snapshot');
