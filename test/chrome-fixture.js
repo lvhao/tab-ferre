@@ -15,18 +15,85 @@ function message(bus, msg, sender) {
     if (!results.includes(true)) queueMicrotask(() => reject(new Error('No receiver')));
   });
 }
-export function chromeFixture({ origin = extensionOrigin } = {}) {
+export function chromeFixture({ origin = extensionOrigin, downloads = true } = {}) {
   const tabs = new Map(), captures = [], focus = [], attached = new Set();
   const commands = [], inputs = [], emulation = [], pdfs = [], groups = [], groupState = new Map(), press = new Map(), badge = [];
   const runtime = { id: new URL(origin).hostname, onMessage: event(), getURL: path => `${origin}/${path}` };
   const local = {}, session = {};
+  const downloadCalls = [], downloadQueue = [], downloadItems = new Map(), downloadEvents = event();
+  let nextDownload = 100;
   function storage(bag) {
     return { setAccessLevel: async () => {}, get: async () => structuredClone(bag), set: async value => {
       Object.assign(bag, structuredClone(value));
     } };
   }
+  function downloadItem(spec) {
+    const id = spec.id ?? ++nextDownload;
+    let filename = spec.filename;
+    if (filename === undefined) {
+      let base = 'download';
+      try { base = decodeURIComponent(new URL(spec.url).pathname.split('/').pop() || '') || 'download'; } catch {}
+      filename = `/tmp/Downloads/${base}`;
+    }
+    const item = {
+      id, url:String(spec.url || ''), filename,
+      state:spec.state ?? 'in_progress', bytesReceived:spec.bytesReceived ?? 0,
+      totalBytes:spec.totalBytes ?? 1024, mime:spec.mime ?? 'application/octet-stream',
+      danger:spec.danger ?? 'safe', paused:spec.paused ?? false, exists:spec.exists ?? true,
+      tabId:spec.tabId ?? -1, ...(spec.error ? { error:spec.error } : {})
+    };
+    if (spec.byExtensionId !== undefined) item.byExtensionId = spec.byExtensionId;
+    downloadItems.set(id, item);
+    return item;
+  }
+  // Fake chrome.downloads: API-created items carry byExtensionId, page-created items do not.
+  const downloadsApi = downloads ? {
+    onCreated: downloadEvents,
+    download: async options => {
+      downloadCalls.push({ method:'download', args:options });
+      const spec = downloadQueue.shift() || {};
+      const item = downloadItem({ ...spec, url:options.url,
+        filename:spec.filename ?? (options.filename ? `/tmp/Downloads/${options.filename}` : undefined),
+        byExtensionId:runtime.id });
+      downloadEvents.fire({ ...item });
+      return item.id;
+    },
+    search: async query => {
+      downloadCalls.push({ method:'search', args:query });
+      const id = query?.id;
+      return [...downloadItems.values()]
+        .filter(item => id === undefined || item.id === id)
+        .map(item => ({ ...item }));
+    },
+    cancel: async id => {
+      downloadCalls.push({ method:'cancel', args:id });
+      const item = downloadItems.get(id);
+      if (!item) throw new Error('Invalid download id');
+      item.state = 'interrupted'; item.paused = false; item.error = 'USER_CANCELED';
+    },
+    removeFile: async id => {
+      downloadCalls.push({ method:'removeFile', args:id });
+      const item = downloadItems.get(id);
+      if (!item || item.exists === false) throw new Error('File does not exist');
+      item.exists = false;
+    },
+    erase: async query => {
+      downloadCalls.push({ method:'erase', args:query });
+      downloadItems.delete(query?.id);
+    }
+  } : undefined;
+  const downloadsHandle = {
+    items:downloadItems, calls:downloadCalls,
+    queue(spec) { downloadQueue.push(spec); return downloadsHandle; },
+    create(spec) {
+      const item = downloadItem(spec);
+      downloadEvents.fire({ ...item });
+      return item;
+    }
+  };
   const chrome = {
     runtime, i18n: i18n('zh_CN'), storage: { local: storage(local), session: storage(session), onChanged: event() },
+    ...(downloadsApi ? { downloads:downloadsApi } : {}),
     windows: {
       getLastFocused: async () => ({ id: 1 }),
       get: async id => { if (id !== 1) throw new Error('No such window'); return { id }; },
@@ -175,7 +242,7 @@ export function chromeFixture({ origin = extensionOrigin } = {}) {
       } }
   };
   let next = 20, nextGroup = 14;
-  return { chrome, captures, focus, tabs, attached, commands, inputs, emulation, pdfs, groups, badge,
+  return { chrome, captures, focus, tabs, attached, commands, inputs, emulation, pdfs, groups, badge, downloads:downloadsHandle,
     async close() {
       for (const tab of tabs.values()) tab.cdp?.resumeAction?.();
       for (const tab of tabs.values()) tab.dom?.window.close();

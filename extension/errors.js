@@ -28,7 +28,8 @@ export const codes = Object.freeze({
   VERSION_MISMATCH: 'VERSION_MISMATCH',
   UPDATE_BUSY: 'UPDATE_BUSY',
   DAEMON_OFFLINE: 'DAEMON_OFFLINE',
-  ACTION_FAILED: 'ACTION_FAILED'
+  ACTION_FAILED: 'ACTION_FAILED',
+  UNAVAILABLE: 'UNAVAILABLE'
 });
 
 export class TabError extends Error {
@@ -49,6 +50,10 @@ export function codeFor(error) {
   if (message.startsWith('Document changed')) return codes.DOCUMENT_CHANGED;
   if (message.startsWith('Stale or disabled ref')) return codes.STALE_REF;
   if (message.startsWith('Human has control')) return codes.HUMAN_CONTROL;
+  // Clicking a download link or a file input cannot be completed by the agent; leave those
+  // gestures to the human instead of reporting a generic action failure.
+  if (message.startsWith('File inputs require human control') ||
+      message.startsWith('External navigation or download requires human control')) return codes.HUMAN_CONTROL;
   if (message.startsWith('No such managed tab')) return codes.NO_SUCH_TAB;
   if (message.includes('session origin') || message.startsWith('Origin mismatch')) return codes.ORIGIN_MISMATCH;
   return codes.ACTION_FAILED;

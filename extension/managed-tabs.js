@@ -85,6 +85,7 @@ export class ManagedTabs {
   #groupState = new Map();
   #queues = new Map();
   #commands = new Map();
+  #ownedDownloads = new Map();
   #saving = Promise.resolve();
   #ready;
 
@@ -93,6 +94,7 @@ export class ManagedTabs {
     this.#connection = connection;
     this.#timeouts = { ...commandTimeouts, ...timeouts };
     this.#ready = this.#restore();
+    this.#guardDownloads();
     chrome.tabs.onUpdated.addListener((tab, change) => {
       if (change.status === 'complete' || (change.url && change.url !== 'about:blank')) this.#owned(tab, async entry => {
         const current = await this.#browser(entry).tabs.get(tab);
@@ -350,6 +352,127 @@ export class ManagedTabs {
     entry.errors = [];
     entry.settings = {};
     this.#sessions.delete(entry.id);
+    for (const [id, owned] of this.#ownedDownloads) {
+      if (owned.session !== entry.id) continue;
+      this.#ownedDownloads.delete(id);
+      // A session that goes away must not leave its download record or partial file behind.
+      void this.#discardDownload(this.#chrome.downloads, id);
+    }
+  }
+  // Page-initiated downloads never belong to the agent: a Content-Disposition response must not
+  // drop an unmanaged file on disk. Explicit download ids are registered as owned and exempt.
+  #guardDownloads() {
+    const downloads = this.#chrome.downloads;
+    if (typeof downloads?.onCreated?.addListener !== 'function') return;
+    downloads.onCreated.addListener(item => { void this.#guardedDownload(item); });
+  }
+  async #guardedDownload(item) {
+    try {
+      const id = item?.id;
+      if (!Number.isInteger(id) || id <= 0) return;
+      if (item.byExtensionId !== undefined && item.byExtensionId === this.#chrome.runtime?.id) return;
+      if (this.#ownedDownloads.has(id)) return;
+      const tab = item.tabId;
+      if (!Number.isInteger(tab) || tab < 0) return;
+      const entry = [...this.#sessions.values()].find(candidate => candidate.tab === tab);
+      if (!entry || entry.mode !== 'agent') return;
+      await this.#discardDownload(this.#chrome.downloads, id);
+    } catch {}
+  }
+  async #discardDownload(downloads, id) {
+    if (!downloads) return;
+    // Any of the three steps may fail on a download Chrome already finished or erased; the
+    // remaining steps still matter, so each is best-effort.
+    try { await downloads.cancel?.(id); } catch {}
+    try { await downloads.removeFile?.(id); } catch {}
+    try { await downloads.erase?.({ id }); } catch {}
+  }
+  #downloads(entry) {
+    const downloads = this.#browser(entry).downloads;
+    if (!downloads || typeof downloads.download !== 'function' || typeof downloads.search !== 'function' ||
+        typeof downloads.cancel !== 'function' || typeof downloads.erase !== 'function')
+      throw new TabError(codes.UNAVAILABLE,
+        'Downloads are unavailable: the extension needs the "downloads" permission; update TabFerre and reload the extension, then retry');
+    return downloads;
+  }
+  #ownedDownload(entry, downloadId) {
+    if (!Number.isInteger(downloadId) || downloadId <= 0)
+      throw new TabError(codes.INVALID_REQUEST, 'Invalid download id');
+    const owned = this.#ownedDownloads.get(downloadId);
+    if (!owned || owned.session !== entry.id)
+      throw new TabError(codes.INVALID_REQUEST, 'Unknown download id');
+    return owned;
+  }
+  #downloadView(item) {
+    return { state:item.state, bytesReceived:item.bytesReceived, totalBytes:item.totalBytes,
+      filename:item.filename, mime:item.mime, danger:item.danger,
+      paused:Boolean(item.paused), error:item.error ?? null };
+  }
+  async #downloadControl(entry, action, args) {
+    // These actions address an id this extension created. Ownership is the gate, so a tab
+    // that was handed off can still report or clean up its own download.
+    const owned = this.#ownedDownload(entry, args.downloadId);
+    const downloads = this.#downloads(entry);
+    const id = args.downloadId;
+    if (action === 'download_status') {
+      if (args.maxBytes !== undefined && (!Number.isFinite(args.maxBytes) || args.maxBytes <= 0))
+        throw new TabError(codes.INVALID_REQUEST, 'Invalid maxBytes');
+      const [item] = await downloads.search({ id });
+      if (!item) {
+        // Only a download this extension cancelled keeps reporting its observed state; a record
+        // removed elsewhere (user cleared it) is gone, and the host must not wait for a timeout.
+        if (owned.item?.state === 'interrupted') return this.#downloadView(owned.item);
+        throw new TabError(codes.ACTION_FAILED, 'Download record no longer exists');
+      }
+      owned.item = item;
+      const limit = args.maxBytes;
+      if (Number.isFinite(limit) && (Number(item.totalBytes) > limit || Number(item.bytesReceived) > limit)) {
+        await this.#discardDownload(downloads, id);
+        owned.item = { ...item, state:'interrupted', error:'USER_CANCELED' };
+        return this.#downloadView(owned.item);
+      }
+      return this.#downloadView(item);
+    }
+    if (action === 'download_cancel') {
+      await this.#discardDownload(downloads, id);
+      this.#ownedDownloads.delete(id);
+      return { downloadId:id };
+    }
+    if (args.removeFile !== undefined && typeof args.removeFile !== 'boolean')
+      throw new TabError(codes.INVALID_REQUEST, 'Invalid removeFile');
+    // A release usually follows a completed download; cancel is harmless then, and keeps an
+    // active download from being erased mid-write if the host gives up early.
+    try { await downloads.cancel?.(id); } catch {}
+    if (args.removeFile) { try { await downloads.removeFile(id); } catch {} }
+    try { await downloads.erase({ id }); } catch {}
+    this.#ownedDownloads.delete(id);
+    return { downloadId:id };
+  }
+  async #download(entry, args) {
+    const downloads = this.#downloads(entry);
+    if (typeof args.ref !== 'string' || !args.ref)
+      throw new TabError(codes.INVALID_REQUEST, 'Download requires a ref');
+    if (args.name !== undefined && (typeof args.name !== 'string' || !args.name || args.name.length > 200 ||
+        /[\\/\u0000-\u001f]/.test(args.name) || args.name === '.' || args.name === '..' || /[. ]$/.test(args.name)))
+      throw new TabError(codes.INVALID_REQUEST, 'Invalid download name');
+    const page = await this.#page(entry);
+    const href = await page.get(await this.#identity(entry), { kind:'attr', ref:args.ref, attribute:'href' });
+    if (!href?.value) throw new TabError(codes.INVALID_REQUEST, 'Download requires a link with an href');
+    if (href.value.length > 2048) throw new TabError(codes.INVALID_REQUEST, 'Download URL is too long');
+    let target;
+    try { target = new URL(href.value); }
+    catch { throw new TabError(codes.INVALID_REQUEST, 'Download requires a valid absolute URL'); }
+    if (target.protocol !== 'http:' && target.protocol !== 'https:')
+      throw new TabError(codes.INVALID_REQUEST, 'Downloads require an http(s) URL');
+    if (target.origin !== entry.origin)
+      throw new TabError(codes.ORIGIN_MISMATCH, 'Download URL leaves the session origin');
+    this.#dispatch(entry.id);
+    const downloadId = await downloads.download({ url:target.href,
+      ...(args.name !== undefined ? { filename:args.name } : {}), conflictAction:'uniquify', saveAs:false });
+    if (!Number.isInteger(downloadId) || downloadId <= 0)
+      throw new TabError(codes.ACTION_FAILED, 'Chrome did not return a download id');
+    this.#ownedDownloads.set(downloadId, { session:entry.id, item:null });
+    return { downloadId };
   }
   async #syncGroup(value) {
     const groupId = typeof value === 'number' ? value : value?.group;
@@ -1046,6 +1169,8 @@ export class ManagedTabs {
     if (action === 'open') return this.#open(id, args);
     const entry = this.#sessions.get(id);
     if (!entry) throw new TabError(codes.NO_SUCH_TAB, 'No such managed tab');
+    if (['download_status','download_cancel','download_release'].includes(action))
+      return this.#downloadControl(entry, action, args);
     if (action === 'handoff') { this.#dispatch(id); return this.#setMode(entry, 'human'); }
     if (action === 'ungroup') {
       // Ending a round removes its Chrome group without closing pages the human has taken over.
@@ -1071,6 +1196,7 @@ export class ManagedTabs {
       return { mode: 'closed' };
     }
     await this.#scope(entry);
+    if (action === 'download') return this.#download(entry, args);
     if (['back','forward','reload'].includes(action)) {
       const before = await this.#documentToken(entry);
       const result = await this.#navigate(entry, action);

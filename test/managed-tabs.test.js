@@ -5,7 +5,7 @@ import { NativePage } from '../extension/native-page.js';
 import { chromeFixture } from './chrome-fixture.js';
 
 async function fixture(context, options = {}) {
-  const host = chromeFixture(), events = [], connection = { online:true };
+  const host = chromeFixture({ downloads:options.downloads !== false }), events = [], connection = { online:true };
   await host.chrome.storage.local.set({ config:{ port:17373 } });
   const tabs = new ManagedTabs(host.chrome,{ notify:event => events.push(event), connected:() => connection.online }, options);
   context.after(async () => {
@@ -1033,6 +1033,187 @@ test('a failure before dispatch is marked retryable; a page failure is not', asy
   await assert.rejects(tabs.execute('first','click',{ ref:'missing-ref' }), error => {
     assert.equal(error.code, 'STALE_REF');
     assert.equal(error.dispatched, true);
+    return true;
+  });
+});
+
+async function downloadRef(tabs, browserTab, { href = '/files/report.pdf', text = 'report', download = null } = {}) {
+  const anchor = browserTab.dom.window.document.createElement('a');
+  anchor.href = href;
+  anchor.textContent = text;
+  if (download !== null) anchor.setAttribute('download', download);
+  browserTab.dom.window.document.querySelector('main').append(anchor);
+  const snapshot = await tabs.execute('first','snapshot');
+  return snapshot.nodes.find(node => node.role === 'link' && node.name === text).ref;
+}
+const downloadCallsFor = (host, id) => host.downloads.calls.filter(call => call.args === id || call.args?.id === id);
+
+test('download: an explicit link starts one owned download and status reports progress', async context => {
+  const { tabs,host,browserTab } = await fixture(context);
+  const ref = await downloadRef(tabs,browserTab);
+  host.downloads.queue({ filename:'/tmp/Downloads/report.pdf', mime:'application/pdf',
+    state:'in_progress', totalBytes:100, bytesReceived:40, paused:true });
+  const started = await tabs.execute('first','download',{ ref, name:'report.pdf' });
+  assert.deepEqual(Object.keys(started), ['downloadId']);
+  assert.equal(host.downloads.items.get(started.downloadId).byExtensionId, host.chrome.runtime.id);
+  assert.deepEqual(host.downloads.calls.find(call => call.method === 'download').args,
+    { url:'https://fixture.test/files/report.pdf', filename:'report.pdf', conflictAction:'uniquify', saveAs:false });
+  assert.deepEqual(await tabs.execute('first','download_status',{ downloadId:started.downloadId, maxBytes:200 }), {
+    state:'in_progress', bytesReceived:40, totalBytes:100, filename:'/tmp/Downloads/report.pdf',
+    mime:'application/pdf', danger:'safe', paused:true, error:null });
+  assert.deepEqual(await tabs.execute('first','download_cancel',{ downloadId:started.downloadId }),
+    { downloadId:started.downloadId });
+  assert.deepEqual(downloadCallsFor(host,started.downloadId).map(call => call.method),
+    ['search','cancel','removeFile','erase']);
+  assert.equal(host.downloads.items.has(started.downloadId), false);
+  await assert.rejects(tabs.execute('first','download_status',{ downloadId:started.downloadId }),
+    error => error.code === 'INVALID_REQUEST');
+  // The page-initiated guard must leave the explicit download alone.
+  assert.equal(host.downloads.calls.filter(call => call.method === 'cancel').length, 1);
+});
+
+test('download: rejects missing, non-http and cross-origin hrefs', async context => {
+  const { tabs,host,browserTab } = await fixture(context);
+  const external = await downloadRef(tabs,browserTab,{ href:'https://other.test/x', text:'external' });
+  await assert.rejects(tabs.execute('first','download',{ ref:external }),
+    error => error.code === 'ORIGIN_MISMATCH');
+  for (const [href,text] of [['javascript:void(0)','js'],['data:text/plain,hi','data'],['file:///etc/passwd','file']]) {
+    const ref = await downloadRef(tabs,browserTab,{ href, text });
+    await assert.rejects(tabs.execute('first','download',{ ref }),
+      error => error.code === 'INVALID_REQUEST', `${href} must be rejected`);
+  }
+  const button = (await tabs.execute('first','snapshot')).nodes.find(node => node.role === 'button').ref;
+  await assert.rejects(tabs.execute('first','download',{ ref:button }),
+    error => error.code === 'INVALID_REQUEST');
+  assert.equal(host.downloads.calls.length, 0);
+});
+
+test('download_status: exceeding maxBytes cancels and erases for total or received bytes', async context => {
+  const { tabs,host,browserTab } = await fixture(context);
+  const ref = await downloadRef(tabs,browserTab);
+  host.downloads.queue({ totalBytes:2_000, bytesReceived:10 });
+  const first = await tabs.execute('first','download',{ ref });
+  const status = await tabs.execute('first','download_status',{ downloadId:first.downloadId, maxBytes:1_000 });
+  assert.equal(status.state, 'interrupted');
+  assert.equal(status.error, 'USER_CANCELED');
+  assert.equal(status.totalBytes, 2_000);
+  assert.deepEqual(downloadCallsFor(host,first.downloadId).map(call => call.method),
+    ['search','cancel','removeFile','erase']);
+  assert.equal(host.downloads.items.has(first.downloadId), false);
+  // Once the record is gone, status still reports the observed failure so the host can map it.
+  assert.equal((await tabs.execute('first','download_status',{ downloadId:first.downloadId })).state, 'interrupted');
+
+  host.downloads.queue({ totalBytes:10_000, bytesReceived:1_001 });
+  const second = await tabs.execute('first','download',{ ref });
+  const received = await tabs.execute('first','download_status',{ downloadId:second.downloadId, maxBytes:1_000 });
+  assert.equal(received.state, 'interrupted');
+  assert.equal(received.bytesReceived, 1_001);
+
+  // Cleanup stays idempotent after the guard already erased the record.
+  await tabs.execute('first','download_cancel',{ downloadId:first.downloadId });
+  await assert.rejects(tabs.execute('first','download_cancel',{ downloadId:first.downloadId }),
+    error => error.code === 'INVALID_REQUEST');
+});
+
+test('download_status: an interrupted download reports the Chrome error and cancel cleans the record', async context => {
+  const { tabs,host,browserTab } = await fixture(context);
+  const ref = await downloadRef(tabs,browserTab);
+  host.downloads.queue({ state:'interrupted', error:'NETWORK_FAILED', bytesReceived:12, totalBytes:100 });
+  const { downloadId } = await tabs.execute('first','download',{ ref });
+  const status = await tabs.execute('first','download_status',{ downloadId });
+  assert.equal(status.state, 'interrupted');
+  assert.equal(status.error, 'NETWORK_FAILED');
+  assert.equal(status.bytesReceived, 12);
+  await tabs.execute('first','download_cancel',{ downloadId });
+  assert.equal(host.downloads.items.has(downloadId), false);
+  assert.deepEqual(downloadCallsFor(host,downloadId).map(call => call.method),
+    ['search','cancel','removeFile','erase']);
+});
+
+test('download_release: optionally removes the source file, erases the record and drops ownership', async context => {
+  const { tabs,host,browserTab } = await fixture(context);
+  const ref = await downloadRef(tabs,browserTab);
+  host.downloads.queue({ state:'complete', bytesReceived:100, totalBytes:100 });
+  const { downloadId } = await tabs.execute('first','download',{ ref });
+  assert.deepEqual(await tabs.execute('first','download_release',{ downloadId, removeFile:true }),
+    { downloadId });
+  assert.equal(host.downloads.items.has(downloadId), false);
+  const calls = downloadCallsFor(host,downloadId).map(call => call.method);
+  assert.ok(calls.includes('removeFile'));
+  assert.ok(calls.includes('erase'));
+  await assert.rejects(tabs.execute('first','download_release',{ downloadId, removeFile:true }),
+    error => error.code === 'INVALID_REQUEST');
+});
+
+test('download_status: another session cannot read or cancel an owned id', async context => {
+  const { tabs,host,browserTab } = await fixture(context);
+  const ref = await downloadRef(tabs,browserTab);
+  const { downloadId } = await tabs.execute('first','download',{ ref });
+  await tabs.execute('second','open',{ url:'https://fixture.test/second' });
+  for (const action of ['download_status','download_cancel','download_release'])
+    await assert.rejects(tabs.execute('second',action,{ downloadId, removeFile:true }),
+      error => error.code === 'INVALID_REQUEST');
+  assert.equal(host.downloads.items.has(downloadId), true);
+});
+
+test('download guard: cancels page-started downloads in agent tabs, not human or unmanaged tabs', async context => {
+  const { tabs,host,browserTab } = await fixture(context);
+  const pageItem = host.downloads.create({ tabId:browserTab.id, url:'https://fixture.test/secret.bin' });
+  await until(() => !host.downloads.items.has(pageItem.id));
+  assert.deepEqual(downloadCallsFor(host,pageItem.id).map(call => call.method),
+    ['cancel','removeFile','erase']);
+
+  await tabs.execute('first','handoff');
+  const humanItem = host.downloads.create({ tabId:browserTab.id, url:'https://fixture.test/human.bin' });
+  const unmanaged = host.downloads.create({ tabId:999, url:'https://fixture.test/other.bin' });
+  await new Promise(resolve => setTimeout(resolve, 25));
+  assert.equal(host.downloads.items.has(humanItem.id), true);
+  assert.equal(host.downloads.items.has(unmanaged.id), true);
+  assert.equal(downloadCallsFor(host,humanItem.id).length + downloadCallsFor(host,unmanaged.id).length, 0);
+});
+
+test('download guard: two agent tabs downloading at once are both cleaned up', async context => {
+  const { tabs,host } = await fixture(context);
+  await tabs.execute('second','open',{ url:'https://fixture.test/second' });
+  const [firstTab,secondTab] = [...host.tabs.values()];
+  const first = host.downloads.create({ tabId:firstTab.id, url:'https://fixture.test/a.bin' });
+  const second = host.downloads.create({ tabId:secondTab.id, url:'https://fixture.test/b.bin' });
+  await until(() => !host.downloads.items.has(first.id) && !host.downloads.items.has(second.id));
+  for (const item of [first,second])
+    assert.deepEqual(downloadCallsFor(host,item.id).map(call => call.method),
+      ['cancel','removeFile','erase']);
+});
+
+test('download: an extension without the downloads permission reports UNAVAILABLE before dispatch', async context => {
+  const { tabs,host,browserTab } = await fixture(context,{ downloads:false });
+  const ref = await downloadRef(tabs,browserTab);
+  await assert.rejects(tabs.execute('first','download',{ ref }), error => {
+    assert.equal(error.code, 'UNAVAILABLE');
+    assert.equal(error.dispatched, false);
+    assert.match(error.message, /downloads/);
+    assert.match(error.message, /reload/i);
+    return true;
+  });
+  assert.deepEqual(host.downloads.calls, []);
+});
+
+test('download: download links and file inputs still require human control', async context => {
+  const { tabs,browserTab } = await fixture(context);
+  const link = await downloadRef(tabs,browserTab,{ href:'/files/a.pdf', text:'saved', download:'a.pdf' });
+  await assert.rejects(tabs.execute('first','click',{ ref:link }), error => {
+    assert.equal(error.code, 'HUMAN_CONTROL');
+    assert.match(error.message, /download/i);
+    return true;
+  });
+  browserTab.dom.window.document.querySelector('label').remove();
+  const input = browserTab.dom.window.document.createElement('input');
+  input.type = 'file';
+  browserTab.dom.window.document.querySelector('main').append(input);
+  const snapshot = await tabs.execute('first','snapshot');
+  const fileRef = snapshot.nodes.find(node => node.role === 'textbox').ref;
+  await assert.rejects(tabs.execute('first','click',{ ref:fileRef }), error => {
+    assert.equal(error.code, 'HUMAN_CONTROL');
+    assert.match(error.message, /File inputs/);
     return true;
   });
 });
