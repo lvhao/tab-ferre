@@ -46,6 +46,7 @@ const args = {
   frame: { session: id }, frame_main: { session: id },
   keep_live: { session: id, enabled: true },
   screenshot: { session: id }, pdf: { session: id },
+  download: { session: id, ref: 'r1' },
   dialog: { session: id, action: 'status' },
   console: { session: id }, errors: { session: id },
   set: { session: id, setting: 'offline', value: 'true' },
@@ -75,7 +76,7 @@ test('AC-4.3 help lists tools, returns full details and never contacts the host'
   const listing = await callTool(active, invoke, 'tab_ferre_help');
   const listed = JSON.parse(listing.content[0].text).tools;
   assert.equal(listed.length, allTools.length);
-  assert.equal(allTools.length, 53);
+  assert.equal(allTools.length, 54);
   assert.ok(listed.some(item => item.name === 'tab_ferre_help'));
   assert.deepEqual(listed.map(item => item.name), allTools.map(item => item.name));
   assert.ok(listed.every(item => typeof item.summary === 'string' && !('inputSchema' in item)));
@@ -170,5 +171,5 @@ test('the core profile keeps help and is a strict subset of full', () => {
   assert.ok(core.some(item => item.name === 'tab_ferre_workflow'));
   assert.ok(!core.some(item => item.name === 'tab_ferre_pdf'));
   assert.ok(core.every(item => full.some(other => other.name === item.name)));
-  assert.deepEqual(Object.keys(inputs).length, 38);
+  assert.deepEqual(Object.keys(inputs).length, 39);
 });

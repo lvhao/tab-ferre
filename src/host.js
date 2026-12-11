@@ -51,7 +51,7 @@ export async function nativeHost({
   };
   const bridge = new NativeBridge(event => workspace?.bridgeEvent(event), { timeoutMs: policy.commandMs, send: sendNative });
   const safety = createSafety({ now });
-  workspace = createWorkspace({ archive, bridge, policy, now, safety });
+  workspace = createWorkspace({ archive, bridge, policy, now, home, safety });
   const workflow = createWorkflow({ workspace, safety, now });
   // Retain run artifacts for seven days. Prune on host start as well as on every run write,
   // so an idle machine still drops expired artifacts without a new workflow.

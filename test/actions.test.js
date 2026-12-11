@@ -110,3 +110,26 @@ test('action constraints validate cross-field requirements', () => {
     condition:'ref', value:'r', state:'visible'
   }), { condition:'ref', value:'r', state:'visible' });
 });
+
+test('download requires a ref and accepts an optional file name and timeout', () => {
+  assert.deepEqual(validateAction('download', { ref: 'r1' }), { ref: 'r1' });
+  assert.deepEqual(validateAction('download', { ref: 'r1', path: 'report.pdf', timeout: 120000 }),
+    { ref: 'r1', path: 'report.pdf', timeout: 120000 });
+  assert.deepEqual(schema(inputs.download).required, ['ref']);
+});
+
+test('download rejects missing, extra and out-of-range arguments', () => {
+  assert.throws(() => validateAction('download', {}), error => error.code === 'INVALID_REQUEST');
+  assert.throws(() => validateAction('download', { ref: 'r1', extra: true }),
+    error => error.code === 'INVALID_REQUEST');
+  assert.throws(() => validateAction('download', { ref: 'r1', timeout: 999 }),
+    error => error.code === 'INVALID_REQUEST');
+  assert.throws(() => validateAction('download', { ref: 'r1', timeout: 120001 }),
+    error => error.code === 'INVALID_REQUEST');
+  assert.throws(() => validateAction('download', { ref: 'r1', timeout: 1.5 }),
+    error => error.code === 'INVALID_REQUEST');
+  assert.throws(() => validateAction('download', { ref: 'r1', path: '' }),
+    error => error.code === 'INVALID_REQUEST');
+  assert.throws(() => validateAction('download', { ref: 'r1', path: 'x'.repeat(201) }),
+    error => error.code === 'INVALID_REQUEST');
+});

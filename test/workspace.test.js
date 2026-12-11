@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
 import { createWorkspace, internalRaw, rawHrefsOf } from '../src/workspace.js';
 import { lifecyclePolicy } from '../src/lifecycle.js';
@@ -16,8 +19,12 @@ function memoryArchive() {
     prune() {}
   };
 }
-function fakeBridge({ navUrl, clickResult, dialogResult } = {}) {
+function fakeBridge({
+  navUrl, clickResult, dialogResult, downloadResult, downloadError, statuses = [],
+  statusFn = null, statusError = null, statusGate = null
+} = {}) {
   const calls = [], snapshots = [];
+  let nextDownloadId = 7;
   return {
     ws: {},
     calls,
@@ -34,6 +41,19 @@ function fakeBridge({ navUrl, clickResult, dialogResult } = {}) {
       if (action === 'reload' || action === 'back' || action === 'forward')
         return { ok: true, url: navUrl ?? 'https://fixture.test/next' };
       if (action === 'dialog') return dialogResult ?? { dialog: null };
+      if (action === 'download') {
+        if (downloadError) throw downloadError;
+        return downloadResult ?? { downloadId: nextDownloadId++ };
+      }
+      if (action === 'download_status') {
+        if (statusGate) await statusGate();
+        if (statusError) throw statusError;
+        if (statusFn) return statusFn(args);
+        const next = statuses.shift();
+        if (next === undefined) throw Object.assign(new Error('No fixture status'), { code: 'COMMAND_TIMEOUT' });
+        return typeof next === 'function' ? next(args) : next;
+      }
+      if (action === 'download_cancel' || action === 'download_release') return { downloadId: args.downloadId };
       if (action === 'snapshot') return snapshots.length ? snapshots.shift() : { nodes: [] };
       // URL-bearing replies mirror the extension: raw page URLs (path and query tokens) that
       // the host must redact only on the public exit.
@@ -66,11 +86,14 @@ function fakeBridge({ navUrl, clickResult, dialogResult } = {}) {
   };
 }
 function fixture(env = {}, bridgeOptions = {}) {
-  const archive = memoryArchive(), bridge = fakeBridge(bridgeOptions);
+  const { home = null, advanceTime = false, ...options } = bridgeOptions;
+  const archive = memoryArchive(), bridge = fakeBridge(options);
   let current = 1000;
   const workspace = createWorkspace({
     archive, bridge, policy: lifecyclePolicy({ TAB_FERRE_MAX_TABS_PER_ROUND: '2', ...env }),
-    now: () => current
+    now: () => current,
+    ...(home ? { home } : {}),
+    ...(advanceTime ? { sleep: async ms => { current += ms; } } : {})
   });
   return { archive, bridge, workspace, at: value => { current = value; }, advance: value => { current += value; }, now: () => current };
 }
@@ -453,4 +476,279 @@ test('sessions stay inside their owner', async () => {
   assert.deepEqual(workspace.list({ owner: other }), []);
   assert.equal(workspace.list({ owner }).length, 1);
   await assert.rejects(workspace.perform({ owner: other }, opened.id, 'read', {}), error => error.code === 'UNKNOWN_SESSION');
+});
+
+// --- T7c download orchestration -------------------------------------------------
+function downloadHome(t) {
+  const home = mkdtempSync(join(tmpdir(), 'tab-ferre-download-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  return home;
+}
+function chromeFile(home, name, bytes = 'payload') {
+  const dir = join(home, 'chrome');
+  mkdirSync(dir, { recursive: true });
+  const path = join(dir, name);
+  writeFileSync(path, bytes);
+  return path;
+}
+const openSession = async (workspace, now, name = '下载') =>
+  workspace.open(owner, { url: 'https://fixture.test/one', name, new_round: true }, now());
+
+test('AC-F1: a download is polled, moved into the session sandbox and released', async t => {
+  const home = downloadHome(t);
+  const source = chromeFile(home, 'report.pdf');
+  const { workspace, bridge, now } = fixture({ TAB_FERRE_FILES: '1' }, {
+    home,
+    statuses: [
+      { state: 'in_progress', filename: '', bytesReceived: 0, totalBytes: 7 },
+      { state: 'complete', filename: source, bytesReceived: 7, totalBytes: 7, mime: 'application/pdf' }
+    ]
+  });
+  const opened = await openSession(workspace, now);
+  const result = await workspace.perform({ owner }, opened.id, 'download', { ref: 'r1', path: 'report.pdf' });
+  assert.deepEqual(result, {
+    path: join(home, 'downloads', opened.id, 'report.pdf'), name: 'report.pdf', bytes: 7
+  });
+  assert.equal(readFileSync(result.path, 'utf8'), 'payload');
+  assert.equal(existsSync(source), false, 'the Chrome source is unlinked');
+  assert.deepEqual(bridge.calls.map(call => call.action),
+    ['open', 'download', 'download_status', 'download_status', 'download_release']);
+  assert.deepEqual(bridge.calls[1].args, { ref: 'r1', name: 'report.pdf', timeout: 30000 });
+  assert.deepEqual(bridge.calls.at(-1).args, { downloadId: 7, removeFile: true });
+  assert.equal(bridge.calls[2].args.maxBytes, 200 * 1024 * 1024);
+  if (process.platform !== 'win32') {
+    assert.equal(statSync(result.path).mode & 0o777, 0o600);
+    assert.equal(statSync(join(home, 'downloads', opened.id)).mode & 0o777, 0o700);
+  }
+});
+
+test('a download without path keeps the sanitized Chrome file name', async t => {
+  const home = downloadHome(t);
+  const source = chromeFile(home, 'Q3 report.pdf');
+  const { workspace, now } = fixture({ TAB_FERRE_FILES: '1' }, {
+    home, statuses: [{ state: 'complete', filename: source, bytesReceived: 7, totalBytes: 7 }]
+  });
+  const opened = await openSession(workspace, now);
+  const result = await workspace.perform({ owner }, opened.id, 'download', { ref: 'r1' });
+  assert.equal(result.name, 'Q3 report.pdf');
+  assert.equal(existsSync(result.path), true);
+});
+
+test('AC-F2: path is a file name only and hostile names never dispatch', async t => {
+  const home = downloadHome(t);
+  const source = chromeFile(home, 'ok.bin');
+  const { workspace, bridge, now } = fixture({ TAB_FERRE_FILES: '1' }, {
+    home, statuses: [{ state: 'complete', filename: source, bytesReceived: 2, totalBytes: 2 }]
+  });
+  const opened = await openSession(workspace, now);
+  for (const path of ['../x', '/tmp/x', 'a/b', 'CON', 'x.', 'x ']) {
+    await assert.rejects(workspace.perform({ owner }, opened.id, 'download', { ref: 'r1', path }), error => {
+      assert.equal(error.code, 'PATH_DENIED', path);
+      assert.equal(error.status, 403, path);
+      return true;
+    });
+  }
+  assert.equal(bridge.calls.filter(call => call.action === 'download').length, 0);
+  const result = await workspace.perform({ owner }, opened.id, 'download', { ref: 'r1', path: 'a..b' });
+  assert.equal(result.name, 'a..b', 'a double dot inside a name is not a path segment');
+});
+
+test('AC-F3: a second download with the same name gets a sibling suffix', async t => {
+  const home = downloadHome(t);
+  const first = chromeFile(home, 'first.pdf', 'first bytes');
+  const second = chromeFile(home, 'second.pdf', 'second bytes');
+  const { workspace, now } = fixture({ TAB_FERRE_FILES: '1' }, {
+    home, statuses: [
+      { state: 'complete', filename: first, bytesReceived: 11, totalBytes: 11 },
+      { state: 'complete', filename: second, bytesReceived: 12, totalBytes: 12 }
+    ]
+  });
+  const opened = await openSession(workspace, now);
+  const one = await workspace.perform({ owner }, opened.id, 'download', { ref: 'r1', path: 'report.pdf' });
+  const two = await workspace.perform({ owner }, opened.id, 'download', { ref: 'r1', path: 'report.pdf' });
+  assert.equal(one.name, 'report.pdf');
+  assert.equal(two.name, 'report-1.pdf');
+  assert.equal(readFileSync(one.path, 'utf8'), 'first bytes', 'the first file is untouched');
+  assert.equal(readFileSync(two.path, 'utf8'), 'second bytes');
+});
+
+test('AC-F4: a download above the byte limit is cancelled and never lands', async t => {
+  const home = downloadHome(t);
+  const { workspace, bridge, now } = fixture(
+    { TAB_FERRE_FILES: '1', TAB_FERRE_DOWNLOAD_BYTES: '100' },
+    { home, statuses: [{ state: 'in_progress', filename: 'big.bin', bytesReceived: 101, totalBytes: 200 }] }
+  );
+  const opened = await openSession(workspace, now);
+  await assert.rejects(workspace.perform({ owner }, opened.id, 'download', { ref: 'r1' }), error => {
+    assert.equal(error.code, 'FILE_TOO_LARGE');
+    assert.equal(error.status, 413);
+    return true;
+  });
+  assert.ok(bridge.calls.some(call => call.action === 'download_cancel'));
+  assert.equal(existsSync(join(home, 'downloads', opened.id)), false);
+});
+
+test('AC-F5: timeout cancels the download, reports DOWNLOAD_TIMEOUT and leaves the session usable', async t => {
+  const home = downloadHome(t);
+  const { workspace, bridge, now } = fixture({ TAB_FERRE_FILES: '1' }, {
+    home, advanceTime: true,
+    statusFn: () => ({ state: 'in_progress', filename: 'slow.bin', bytesReceived: 1, totalBytes: 10 })
+  });
+  const opened = await openSession(workspace, now);
+  await assert.rejects(workspace.perform({ owner }, opened.id, 'download', { ref: 'r1', timeout: 1000 }), error => {
+    assert.equal(error.code, 'DOWNLOAD_TIMEOUT');
+    assert.equal(error.status, 409);
+    return true;
+  });
+  assert.ok(bridge.calls.some(call => call.action === 'download_cancel'));
+  assert.equal((await workspace.perform({ owner }, opened.id, 'read', {})).title, 'Fixture');
+});
+
+test('AC-F16: a paused save prompt is reported as HUMAN_CONTROL after ten seconds', async t => {
+  const home = downloadHome(t);
+  const { workspace, bridge, now } = fixture({ TAB_FERRE_FILES: '1' }, {
+    home, advanceTime: true,
+    statusFn: () => ({ state: 'in_progress', filename: '', bytesReceived: 0, totalBytes: 0 })
+  });
+  const opened = await openSession(workspace, now);
+  await assert.rejects(workspace.perform({ owner }, opened.id, 'download', { ref: 'r1' }), error => {
+    assert.equal(error.code, 'HUMAN_CONTROL');
+    assert.equal(error.status, 409);
+    return true;
+  });
+  assert.ok(bridge.calls.some(call => call.action === 'download_cancel'));
+});
+
+test('AC-F6: an interrupted download reports DOWNLOAD_FAILED with the Chrome error', async t => {
+  const home = downloadHome(t);
+  const source = chromeFile(home, 'broken.bin');
+  const { workspace, bridge, now } = fixture({ TAB_FERRE_FILES: '1' }, {
+    home, statuses: [{ state: 'interrupted', error: 'NETWORK_FAILED', filename: source }]
+  });
+  const opened = await openSession(workspace, now);
+  await assert.rejects(workspace.perform({ owner }, opened.id, 'download', { ref: 'r1' }), error => {
+    assert.equal(error.code, 'DOWNLOAD_FAILED');
+    assert.equal(error.status, 502);
+    assert.deepEqual(error.details, { chromeError: 'NETWORK_FAILED' });
+    return true;
+  });
+  assert.ok(bridge.calls.some(call => call.action === 'download_cancel'));
+  assert.equal(existsSync(join(home, 'downloads', opened.id)), false);
+});
+
+test('a lost status poll is not retried and reports OUTCOME_UNKNOWN', async t => {
+  const home = downloadHome(t);
+  const { workspace, bridge, now } = fixture({ TAB_FERRE_FILES: '1' }, {
+    home, statusError: Object.assign(new Error('status timed out'), { code: 'COMMAND_TIMEOUT' })
+  });
+  const opened = await openSession(workspace, now);
+  await assert.rejects(workspace.perform({ owner }, opened.id, 'download', { ref: 'r1' }), error => {
+    assert.equal(error.code, 'OUTCOME_UNKNOWN');
+    assert.equal(error.status, 504);
+    return true;
+  });
+  assert.equal(bridge.calls.filter(call => call.action === 'download_status').length, 1);
+  assert.ok(bridge.calls.some(call => call.action === 'download_cancel'));
+});
+
+test('a completed download whose Chrome file disappeared returns FILE_NOT_FOUND', async t => {
+  const home = downloadHome(t);
+  const { workspace, bridge, now } = fixture({ TAB_FERRE_FILES: '1' }, {
+    home, statuses: [{
+      state: 'complete', filename: join(home, 'missing.bin'), bytesReceived: 3, totalBytes: 3
+    }]
+  });
+  const opened = await openSession(workspace, now);
+  await assert.rejects(workspace.perform({ owner }, opened.id, 'download', { ref: 'r1' }), error => {
+    assert.equal(error.code, 'FILE_NOT_FOUND');
+    assert.equal(error.status, 404);
+    return true;
+  });
+  assert.ok(bridge.calls.some(call => call.action === 'download_cancel'));
+});
+
+test('AC-F9: a second download on the same session is TAB_BUSY, two sessions run in parallel', async t => {
+  const home = downloadHome(t);
+  const one = chromeFile(home, 'one.bin', 'one');
+  const two = chromeFile(home, 'two.bin', 'two');
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  let gated = false;
+  const { workspace, now } = fixture({ TAB_FERRE_FILES: '1', TAB_FERRE_MAX_TABS_PER_ROUND: '3' }, {
+    home,
+    statusGate: async () => { if (!gated) { gated = true; await gate; } },
+    statusFn: args => ({
+      state: 'complete', bytesReceived: 3, totalBytes: 3,
+      filename: args.downloadId === 7 ? one : two
+    })
+  });
+  const first = await openSession(workspace, now, '并发一');
+  const second = await workspace.open(owner, { url: 'https://fixture.test/two', name: '并发二', new_round: true }, now());
+  const pending = workspace.perform({ owner }, first.id, 'download', { ref: 'r1' });
+  await new Promise(resolve => setImmediate(resolve));
+  await assert.rejects(workspace.perform({ owner }, first.id, 'download', { ref: 'r1' }), error => {
+    assert.equal(error.code, 'TAB_BUSY');
+    return true;
+  });
+  release();
+  const [a, b] = await Promise.all([
+    pending,
+    workspace.perform({ owner }, second.id, 'download', { ref: 'r1' })
+  ]);
+  assert.equal(readFileSync(a.path, 'utf8'), 'one');
+  assert.equal(readFileSync(b.path, 'utf8'), 'two');
+  assert.notEqual(a.path, b.path, 'each session keeps its own directory');
+});
+
+test('download is UNAVAILABLE by default and older extensions get a reload hint', async t => {
+  const home = downloadHome(t);
+  const off = fixture({}, { home });
+  const opened = await openSession(off.workspace, off.now);
+  await assert.rejects(off.workspace.perform({ owner }, opened.id, 'download', { ref: 'r1' }), error => {
+    assert.equal(error.code, 'UNAVAILABLE');
+    assert.equal(error.status, 503);
+    return true;
+  });
+  assert.equal(off.bridge.calls.filter(call => call.action === 'download').length, 0);
+
+  const old = fixture({ TAB_FERRE_FILES: '1' }, {
+    home, downloadError: Object.assign(new Error('Unknown action'), { code: 'UNKNOWN_ACTION', status: 409 })
+  });
+  const live = await openSession(old.workspace, old.now);
+  await assert.rejects(old.workspace.perform({ owner }, live.id, 'download', { ref: 'r1' }), error => {
+    assert.equal(error.code, 'UNAVAILABLE');
+    assert.equal(error.status, 503);
+    assert.match(error.message, /reload/i);
+    return true;
+  });
+});
+
+test('download timeout bounds are rejected before dispatch', async t => {
+  const home = downloadHome(t);
+  const { workspace, bridge, now } = fixture({ TAB_FERRE_FILES: '1' }, { home });
+  const opened = await openSession(workspace, now);
+  for (const timeout of [999, 120001]) {
+    await assert.rejects(workspace.perform({ owner }, opened.id, 'download', { ref: 'r1', timeout }), error => {
+      assert.equal(error.code, 'INVALID_REQUEST');
+      return true;
+    });
+  }
+  assert.equal(bridge.calls.filter(call => call.action === 'download').length, 0);
+});
+
+test('closing a session removes an empty download directory but keeps files', async t => {
+  const home = downloadHome(t);
+  const { workspace, now } = fixture({ TAB_FERRE_FILES: '1' }, { home });
+  const empty = await openSession(workspace, now);
+  const emptyDir = join(home, 'downloads', empty.id);
+  mkdirSync(emptyDir, { recursive: true });
+  await workspace.perform({ owner }, empty.id, 'close', {});
+  assert.equal(existsSync(emptyDir), false);
+
+  const kept = await openSession(workspace, now);
+  const keptDir = join(home, 'downloads', kept.id);
+  mkdirSync(keptDir, { recursive: true });
+  writeFileSync(join(keptDir, 'mine.txt'), 'user data');
+  await workspace.perform({ owner }, kept.id, 'close', {});
+  assert.equal(existsSync(join(keptDir, 'mine.txt')), true, 'a non-empty directory is user data');
 });

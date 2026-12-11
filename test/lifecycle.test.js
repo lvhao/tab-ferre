@@ -19,3 +19,17 @@ test('rounds idle out after five minutes by default and stay configurable', () =
   assert.equal(lifecyclePolicy({ TAB_FERRE_ROUND_IDLE_MS: '900' }).roundIdleMs, 900);
   assert.throws(() => lifecyclePolicy({ TAB_FERRE_ROUND_IDLE_MS: '100' }), /greater than or equal to 200/);
 });
+
+test('file tools stay off until enabled and cap download limits', () => {
+  const off = lifecyclePolicy({});
+  assert.equal(off.filesEnabled, false);
+  assert.equal(lifecyclePolicy({ TAB_FERRE_FILES: '1' }).filesEnabled, true);
+  assert.equal(lifecyclePolicy({ TAB_FERRE_FILES: '0' }).filesEnabled, false);
+  assert.equal(off.downloadBytes, 200 * 1024 * 1024);
+  assert.equal(off.uploadBytes, 50 * 1024 * 1024);
+  assert.equal(off.downloadTtlMs, 7 * 24 * 60 * 60 * 1000);
+  assert.equal(lifecyclePolicy({ TAB_FERRE_DOWNLOAD_BYTES: '4096' }).downloadBytes, 4096);
+  assert.equal(lifecyclePolicy({ TAB_FERRE_DOWNLOAD_BYTES: '999999999999' }).downloadBytes, 1024 * 1024 * 1024);
+  assert.equal(lifecyclePolicy({ TAB_FERRE_UPLOAD_BYTES: '999999999999' }).uploadBytes, 200 * 1024 * 1024);
+  assert.throws(() => lifecyclePolicy({ TAB_FERRE_DOWNLOAD_BYTES: '0' }), /greater than or equal to 1/);
+});

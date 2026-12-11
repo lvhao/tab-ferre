@@ -144,6 +144,11 @@ export const inputs = {
     annotated: optionalBoolean
   },
   pdf: {},
+  download: {
+    ref,
+    path: optional({ type: 'string', minLength: 1, maxLength: 200 }),
+    timeout: optional(integer(1000, 120000))
+  },
   dialog: {
     action: option(['accept', 'dismiss', 'status']),
     text: optional({ type: 'string', maxLength: 2048 })
@@ -206,6 +211,7 @@ export const descriptions = {
   keep_live: 'Keep this background tab running at foreground speed without focusing Chrome.',
   screenshot: 'Capture a viewport or full-page JPEG/PNG, optionally with numbered refs. Use only when the user asks to see the page or visual state cannot be read from the snapshot.',
   pdf: 'Render the current page as PDF base64 data.',
+  download: 'Download the file behind a same-origin link ref into the session sandbox. path is an optional file name (no directories); timeout is 1000-120000 ms, default 30000.',
   dialog: 'Inspect, accept or dismiss a pending JavaScript dialog.',
   console: 'Read or clear bounded page console messages.',
   errors: 'Read or clear bounded uncaught page errors.',
@@ -247,6 +253,7 @@ export const details = {
   keep_live: 'Keep this background tab running at foreground speed without focusing Chrome.',
   screenshot: 'Capture a viewport or full-page JPEG/PNG, optionally with numbered refs. Use only when the user asks to see the page or when visual state cannot be read from the snapshot; not for routine verification.',
   pdf: 'Render the current page as PDF base64 data.',
+  download: 'Download the file behind a same-origin link ref into ~/.tab-ferre/downloads/<session>/. The returned path is inside that directory; path is an optional plain file name, never a directory or absolute path. The extension must have the downloads permission; the tool returns UNAVAILABLE when TAB_FERRE_FILES is not 1. timeout is the whole download budget in ms (1000-120000, default 30000).',
   dialog: 'Inspect, accept or dismiss a pending JavaScript dialog.',
   console: 'Read or clear bounded page console messages.',
   errors: 'Read or clear bounded uncaught page errors.',

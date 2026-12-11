@@ -1,4 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { rmdirSync } from 'node:fs';
+import { basename } from 'node:path';
 import { isHighRisk } from '../extension/policy.js';
 import { automaticRetryLimit, inputs, newRoundSpec, validate, validateAction, webUrl } from './actions.js';
 import { codes, fail, undispatched, withAttempt } from './errors.js';
@@ -7,6 +9,7 @@ import {
   manyMaxConcurrency, manyMaxTabs, manyMaxTotalChars, mapLimit, openManyProperties, rampWaves,
   readManyProperties, redactUrl, sameOriginReferrer
 } from './many.js';
+import { moveInto, safeFilename, sessionDownloadDir } from './files.js';
 import { redactError, redactText } from './redact.js';
 import { createSafety } from './safety.js';
 
@@ -159,7 +162,7 @@ function snapshotDelta(previous, current, snapshotId) {
 // Owns rounds, sessions, leases, quotas and control transitions. The socket/native layer only
 // maps requests onto this interface; tests can drive it with a fake bridge and session store.
 export function createWorkspace({
-  archive, bridge, policy, now = () => Date.now(),
+  archive, bridge, policy, now = () => Date.now(), home = null,
   sleep = delay => new Promise(resolve => setTimeout(resolve, delay)),
   safety = createSafety({ now })
 }) {
@@ -214,6 +217,7 @@ export function createWorkspace({
       closeErrors.delete(session.id);
       archive.log(session, 'auto-close', reason);
       archive.prune();
+      removeEmptyDownloadDir(session.id);
       return true;
     } catch (error) {
       // Redact before the message reaches state.json or the failures list; the comparison uses
@@ -528,6 +532,118 @@ export function createWorkspace({
       }
     }
   }
+  // A download is one session action from dispatch to a moved file: a second download (or
+  // any other action) on the same tab sees TAB_BUSY until it settles. Failures clean up
+  // through the extension, never by unlinking a Chrome-owned path from the host.
+  async function cancelDownload(session, downloadId) {
+    try { await bridge.call(session.id, 'download_cancel', { downloadId }); } catch {}
+  }
+  async function releaseDownload(session, downloadId) {
+    // The host already unlinked the Chrome source; removeFile can fail, and erase still runs
+    // in the extension. A release failure must not turn a completed download into an error.
+    try {
+      await bridge.call(session.id, 'download_release', { downloadId, removeFile: true });
+    } catch {}
+  }
+  function unavailableDownload(error) {
+    // An older extension has no download action. Tell the person how to fix it instead of
+    // surfacing the generic unknown-action code; upload gets the same rewrite once it lands.
+    if (error?.code === codes.UNKNOWN_ACTION)
+      return fail('Downloads need an updated TabFerre extension; reload it in chrome://extensions and retry',
+        503, codes.UNAVAILABLE);
+    return error;
+  }
+  async function downloadSession(session, args, options) {
+    if (!policy.filesEnabled)
+      throw fail('Downloads are disabled; set TAB_FERRE_FILES=1 on the host to enable them',
+        503, codes.UNAVAILABLE);
+    if (!home) throw fail('Downloads need a state directory', 503, codes.UNAVAILABLE);
+    const name = args.path === undefined ? undefined : safeFilename(args.path);
+    const timeout = args.timeout ?? 30_000;
+    const started = now();
+    let sent;
+    try {
+      sent = await callWithRetry(session, 'download',
+        { ref: args.ref, ...(name && { name }), timeout }, { signal: options.signal });
+    } catch (error) {
+      if (error?.code === codes.COMMAND_TIMEOUT)
+        throw fail('Download did not confirm; it may have started', 504, codes.OUTCOME_UNKNOWN);
+      throw unavailableDownload(error);
+    }
+    const downloadId = sent.value?.downloadId;
+    if (!Number.isInteger(downloadId) || downloadId < 0)
+      throw fail('Download did not start', 502, codes.DOWNLOAD_FAILED);
+    for (;;) {
+      let status;
+      try {
+        status = await bridge.call(session.id, 'download_status',
+          { downloadId, maxBytes: policy.downloadBytes }, { ...(options.signal ? { signal: options.signal } : {}) });
+      } catch (error) {
+        // One failed poll is not retried: the download may already be running, and a retry
+        // could only duplicate work. Cancel what we know about and report an unknown outcome.
+        await cancelDownload(session, downloadId);
+        if (error?.code === codes.COMMAND_TIMEOUT || error?.code === codes.EXTENSION_OFFLINE)
+          throw fail('Download status was lost; the file may have completed', 504, codes.OUTCOME_UNKNOWN);
+        throw error;
+      }
+      if (!status || typeof status !== 'object') {
+        await cancelDownload(session, downloadId);
+        throw fail('Download returned no status', 502, codes.DOWNLOAD_FAILED);
+      }
+      const received = Number(status.bytesReceived) || 0;
+      const total = Number(status.totalBytes) || 0;
+      if (received > policy.downloadBytes || total > policy.downloadBytes) {
+        await cancelDownload(session, downloadId);
+        throw fail(`Download exceeds the ${policy.downloadBytes}-byte limit`, 413, codes.FILE_TOO_LARGE);
+      }
+      if (status.state === 'complete') {
+        const source = typeof status.filename === 'string' ? status.filename : '';
+        if (!source) {
+          await cancelDownload(session, downloadId);
+          throw fail('The completed download has no file', 502, codes.DOWNLOAD_FAILED);
+        }
+        const dir = sessionDownloadDir(home, session.id);
+        const target = name || safeFilename(basename(source), { sanitize: true });
+        let moved;
+        try {
+          moved = moveInto(source, dir, target);
+        } catch (error) {
+          await cancelDownload(session, downloadId);
+          if ([codes.FILE_NOT_FOUND, codes.PATH_DENIED, codes.INVALID_REQUEST].includes(error?.code))
+            throw error;
+          throw fail('Could not move the completed download into the sandbox', 502, codes.DOWNLOAD_FAILED);
+        }
+        await releaseDownload(session, downloadId);
+        return { value: { path: moved.path, name: moved.name, bytes: moved.bytes }, attempt: sent.attempt };
+      }
+      if (status.state === 'interrupted') {
+        await cancelDownload(session, downloadId);
+        const error = fail('The download failed', 502, codes.DOWNLOAD_FAILED);
+        if (status.error) error.details = { chromeError: String(status.error).slice(0, 200) };
+        throw error;
+      }
+      const elapsed = now() - started;
+      // Chrome asks for a save location or confirms a dangerous file without changing state.
+      // TabFerre never answers that prompt for the person; 10s is enough to notice it.
+      if (!status.filename && elapsed >= 10_000) {
+        await cancelDownload(session, downloadId);
+        throw fail('Chrome is waiting for a save location or a dangerous-file confirmation; finish it in Chrome and retry',
+          409, codes.HUMAN_CONTROL);
+      }
+      if (elapsed >= timeout) {
+        await cancelDownload(session, downloadId);
+        throw fail(`Download did not finish within ${timeout}ms`, 409, codes.DOWNLOAD_TIMEOUT);
+      }
+      const interval = elapsed < 10_000 ? 250 : 500;
+      await sleep(Math.min(interval, Math.max(0, started + timeout - now())));
+    }
+  }
+  // Only whole, empty per-session directories are removed on close. Files are user data and
+  // a non-empty directory stays; cleanup never fails a close.
+  function removeEmptyDownloadDir(id) {
+    if (!home) return;
+    try { rmdirSync(sessionDownloadDir(home, id, { create: false })); } catch {}
+  }
   function sessionFor(actor, id) {
     const session = archive.get(id);
     if (!session || session.owner !== actor.owner) throw fail('Unknown session', 404, codes.UNKNOWN_SESSION);
@@ -693,7 +809,9 @@ export function createWorkspace({
             : null;
           await safety.guardNavigation(session.owner, { origin: session.origin, tabs });
         }
-        const sent = await callWithRetry(session, action, args, { signal: options.signal });
+        const sent = action === 'download'
+          ? await downloadSession(session, args, options)
+          : await callWithRetry(session, action, args, { signal: options.signal });
         let result = sent.value;
         if (sent.attempt > 1) result = { ...result, retried: true };
         if (action === 'click' && args.new_tab) {
@@ -714,6 +832,7 @@ export function createWorkspace({
           result.newTab = summary(child);
         }
         if (['handoff', 'close'].includes(action) && result?.mode) session.mode = result.mode;
+        if (action === 'close' && session.mode === 'closed') removeEmptyDownloadDir(session.id);
         if (action === 'snapshot') {
           const snapshotId = randomUUID();
           const full = { ...result, snapshotId };
