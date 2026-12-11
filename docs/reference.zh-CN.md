@@ -229,7 +229,7 @@ MCP 进程会定时发送 owner 心跳，并在 stdin 结束或进程正常退�
 | `grantId` | 与标签页 origin 完全一致的 grant |
 | `submit` | 默认 `false`；为 `true` 时填充后按 Enter |
 
-宿主先核对 grant 与标签页 origin，再生成一次性 `fillToken`（30 秒，绑定 session/ref/grant）；扩展在碰页面前消费该 token。返回 `{filled, submitted, ref, origin, challenge}`，其中 `challenge` 为 `{tier, kinds}`，没有检测到风控标记时 `tier` 为 0。secret 不会出现在返回值、日志、审计或归档里。只读或禁用的密码框在输入前就被拒绝；填充后还会读回值长度，字段吞掉按键时按失败返回，而不是假成功。失败不自动重试，`STALE_REF`、`SETTLE_TIMEOUT` 原样返回；iframe 内的密码框返回 `AUTH_FRAME_UNSUPPORTED`，需要改用 `handoff`。`secret_fill` 不能作为 `run` 或 `for_each` 的步骤（`INVALID_ARGS`）。
+宿主先核对 grant 与标签页 origin，再生成一次性 `fillToken`（30 秒，绑定 session/ref/grant）；扩展在碰页面前消费该 token。返回 `{filled, submitted, ref, origin, submit, challenge}`，其中 `challenge` 为 `{tier, kinds}`，没有检测到风控标记时 `tier` 为 0；请求了 `submit` 时还会带 `submit` 字段。secret 不会出现在返回值、日志、审计或归档里。只读或禁用的密码框在输入前就被拒绝；填充后还会读回值长度，字段吞掉按键时按失败返回，而不是假成功。输入走逐键事件；这些事件卡住或被丢弃时（登录表单里的 autofill 和密码管理器会这样），会清空字段并用一次 `Input.insertText` 重试，因此带用户名+密码的完整登录表单和只有密码框的页面一样能填。失败会保留自己的错误码——调试会话丢失是 `DEBUGGER_DETACHED`，渲染进程不再应答输入是 `COMMAND_TIMEOUT`——不再统一成 `ACTION_FAILED`。`submit: true` 时通过 `form.requestSubmit(submitter)` 提交所在表单，不可用就用真实指针点击提交按钮，只有页面确实提交了才返回 `submitted: true`；页面取消了 submit 事件或密码框不在表单内时返回 `submitted: false` 并带 `submit.code=SUBMIT_UNCONFIRMED`。失败不自动重试，`STALE_REF`、`SETTLE_TIMEOUT` 原样返回；iframe 内的密码框返回 `AUTH_FRAME_UNSUPPORTED`，需要改用 `handoff`。`secret_fill` 不能作为 `run` 或 `for_each` 的步骤（`INVALID_ARGS`）。
 
 `set setting: "credentials"` 仍然保留，用于旧的页面级凭据路径，但已废弃，使用时会审计 `deprecated_credentials_path`；新流程用 `tab_ferre_auth` + `tab_ferre_secret_fill`。
 

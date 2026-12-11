@@ -30,6 +30,8 @@ export const codes = Object.freeze({
   SETTLE_TIMEOUT: 'SETTLE_TIMEOUT',
   COMMAND_TIMEOUT: 'COMMAND_TIMEOUT',
   OUTCOME_UNKNOWN: 'OUTCOME_UNKNOWN',
+  DEBUGGER_DETACHED: 'DEBUGGER_DETACHED',
+  SUBMIT_UNCONFIRMED: 'SUBMIT_UNCONFIRMED',
   EXTENSION_OFFLINE: 'EXTENSION_OFFLINE',
   VERSION_MISMATCH: 'VERSION_MISMATCH',
   UPDATE_BUSY: 'UPDATE_BUSY',
@@ -62,6 +64,9 @@ export function codeFor(error) {
   if (message.startsWith('File inputs require human control') ||
       message.startsWith('External navigation or download requires human control')) return codes.HUMAN_CONTROL;
   if (message.startsWith('No such managed tab')) return codes.NO_SUCH_TAB;
+  // chrome.debugger drops the session when the renderer swaps, the tab closes or another
+  // client takes the target; Chrome reports it as a rejection, not a protocol error.
+  if (/^Debugger is not attached to the tab\b/i.test(message)) return codes.DEBUGGER_DETACHED;
   if (message.includes('session origin') || message.startsWith('Origin mismatch')) return codes.ORIGIN_MISMATCH;
   return codes.ACTION_FAILED;
 }

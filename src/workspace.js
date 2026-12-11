@@ -767,11 +767,18 @@ export function createWorkspace({
         usernameHash: hashUsername(grant.grant.username), result: 'ok'
       });
       const reasons = Array.isArray(result?.challenge) ? result.challenge.map(String).slice(0, 8) : [];
+      const submit = result?.submit && typeof result.submit === 'object'
+        ? { ok: result.submit.ok === true,
+            ...(typeof result.submit.method === 'string' && { method: result.submit.method }),
+            ...(typeof result.submit.code === 'string' && { code: result.submit.code }),
+            ...(typeof result.submit.reason === 'string' && { reason: result.submit.reason }) }
+        : undefined;
       return {
         filled: result?.filled === true,
         submitted: result?.submitted === true,
         ref: args.ref,
         origin: session.origin,
+        ...(submit && { submit }),
         challenge: { tier: reasons.length ? 2 : 0, kinds: reasons }
       };
     } catch (error) {

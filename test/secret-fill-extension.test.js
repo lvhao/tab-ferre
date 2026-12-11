@@ -22,24 +22,181 @@ function fixture(context, html = '<form><input type="password" name="pw"><button
 }
 
 const field = snapshot => snapshot.nodes.find(node => node.role === 'textbox').ref;
+const password = snapshot => snapshot.nodes.filter(node => node.role === 'textbox').at(-1).ref;
+// The login form QA's live run used: a username field and a password field in one form with
+// a real submit button. Only the password field is filled by secret_fill.
+const loginForm = '<form method="post" action="/submitted">' +
+  '<input name="user" autocomplete="username">' +
+  '<input type="password" name="pw" autocomplete="current-password">' +
+  '<button id="submit" type="submit">Sign in</button></form>';
 
-test('secretFill types into a top-frame password field and reports submitted', async context => {
-  const typed = [];
-  let pressed = false;
+// The keyboard path a page receives. A fake must write the characters it was given, or a
+// test would pass while the field stayed empty.
+function typingInput({ onType, onDispatch } = {}) {
+  const target = () => input.win.document.querySelector('input[type=password]');
   const input = {
+    typed: [], pressed: 0, dispatched: [],
     async type(value, opts) {
-      typed.push({ value, opts });
-      f.win.document.querySelector('input').value = value;
+      input.typed.push({ value, opts });
+      if (onType) return onType(value, opts);
+      target().value = value;
       return [...value].length;
     },
-    async press(key, opts) { pressed = key === 'Enter' && opts?.natural === true; return { ok: true }; }
+    async press() { input.pressed++; return { ok: true }; },
+    async dispatch(method, args) {
+      input.dispatched.push({ method, args });
+      if (onDispatch) return onDispatch(method, args);
+      if (method === 'Input.insertText') target().value = String(target().value ?? '') + args.text;
+      return {};
+    }
   };
-  const f = fixture(context, undefined, undefined, { input });
-  const ref = field(await f.page.snapshot(f.identity()));
+  return input;
+}
+
+test('secretFill submits a username+password form once, without pressing Enter', async context => {
+  const input = typingInput();
+  const f = fixture(context, loginForm, undefined, { input });
+  input.win = f.win;
+  let submits = 0;
+  f.win.document.querySelector('form').addEventListener('submit', event => {
+    submits++;
+    event.preventDefault();
+  });
+  const ref = password(await f.page.snapshot(f.identity()));
   const result = await f.page.secretFill(f.identity(), { ref, value: 'correct horse', submit: true });
-  assert.deepEqual(result, { filled: true, submitted: true });
-  assert.deepEqual(typed, [{ value: 'correct horse', opts: { natural: true } }]);
-  assert.equal(pressed, true);
+  assert.equal(result.filled, true);
+  // A cancelled submit event is the page's own fetch login, not a submission.
+  assert.equal(result.submitted, false);
+  assert.equal(result.submit.code, 'SUBMIT_UNCONFIRMED');
+  assert.equal(submits, 1);
+  assert.equal(input.pressed, 0);
+  assert.equal(f.win.document.querySelector('input[type=password]').value, 'correct horse');
+});
+
+test('secretFill reports submitted only when the form actually submits', async context => {
+  const input = typingInput();
+  const f = fixture(context, loginForm, undefined, { input });
+  input.win = f.win;
+  let submits = 0;
+  f.win.document.querySelector('form').addEventListener('submit', () => { submits++; });
+  const ref = password(await f.page.snapshot(f.identity()));
+  const result = await f.page.secretFill(f.identity(), { ref, value: 's3cret', submit: true });
+  assert.deepEqual(result.submit, { ok: true, method: 'requestSubmit' });
+  assert.equal(result.submitted, true);
+  assert.equal(submits, 1);
+  assert.equal(input.pressed, 0);
+});
+
+test('secretFill does not report submitted when the field is not inside a form', async context => {
+  const input = typingInput();
+  const f = fixture(context, '<input type="password" name="pw">', undefined, { input });
+  input.win = f.win;
+  const ref = password(await f.page.snapshot(f.identity()));
+  const result = await f.page.secretFill(f.identity(), { ref, value: 's3cret', submit: true });
+  assert.equal(result.filled, true);
+  assert.equal(result.submitted, false);
+  assert.equal(result.submit.code, 'SUBMIT_UNCONFIRMED');
+  assert.match(result.submit.reason, /not inside a submittable form/);
+});
+
+test('secretFill falls back to a real pointer press when requestSubmit is unavailable', async context => {
+  const input = typingInput();
+  const f = fixture(context, loginForm, undefined, { input });
+  input.win = f.win;
+  const form = f.win.document.querySelector('form');
+  const requestSubmit = form.requestSubmit;
+  delete f.win.HTMLFormElement.prototype.requestSubmit;
+  context.after(() => { f.win.HTMLFormElement.prototype.requestSubmit = requestSubmit; });
+  let submits = 0;
+  form.addEventListener('submit', () => { submits++; });
+  const ref = password(await f.page.snapshot(f.identity()));
+  const result = await f.page.secretFill(f.identity(), { ref, value: 's3cret', submit: true });
+  const presses = input.dispatched.filter(call => call.method === 'Input.dispatchMouseEvent');
+  assert.deepEqual(presses.map(call => call.args.type), ['mouseMoved', 'mousePressed', 'mouseReleased']);
+  // The fake pointer does not move focus, so the button never fires: the fill still reports
+  // the truth instead of claiming the form submitted.
+  assert.equal(result.submitted, false);
+  assert.equal(result.submit.code, 'SUBMIT_UNCONFIRMED');
+  assert.match(result.submit.reason, /no submit event after pressing the submit button/);
+  assert.equal(submits, 0);
+});
+
+test('secretFill confirms a submission that only the button press triggers', async context => {
+  // requestSubmit is unavailable and the button's own default action is what submits. The press
+  // has to be confirmed by a submit event that came after it, not by an earlier one.
+  const input = typingInput();
+  const f = fixture(context, loginForm, undefined, { input });
+  input.win = f.win;
+  const form = f.win.document.querySelector('form');
+  const button = f.win.document.querySelector('button[type=submit]');
+  const requestSubmit = f.win.HTMLFormElement.prototype.requestSubmit;
+  delete f.win.HTMLFormElement.prototype.requestSubmit;
+  input.dispatch = async (method, args) => {
+    input.dispatched.push({ method, args });
+    // What the browser's default action does on a mouse release over the button.
+    if (method === 'Input.dispatchMouseEvent' && args.type === 'mouseReleased') button.click();
+    return {};
+  };
+  let submits = 0;
+  form.addEventListener('submit', () => { submits++; });
+  const ref = password(await f.page.snapshot(f.identity()));
+  const result = await f.page.secretFill(f.identity(), { ref, value: 's3cret', submit: true });
+  f.win.HTMLFormElement.prototype.requestSubmit = requestSubmit;
+  assert.equal(result.filled, true);
+  assert.deepEqual(result.submit, { ok: true, method: 'click' });
+  assert.equal(result.submitted, true);
+  assert.equal(submits, 1);
+  assert.equal(input.dispatched.filter(call => call.method === 'Input.dispatchMouseEvent').length, 3);
+});
+
+test('secretFill recovers a login form whose per-key events stall', async context => {
+  // Chrome's password manager and autofill sit between the trusted key event and the editor
+  // of a login form; when those events stall or land nowhere, one editing command still
+  // commits the value. The fill has to use that instead of failing on the first keystroke.
+  const input = typingInput({
+    onType() {
+      const error = new Error('keyDown stalled; the tab is not processing input');
+      error.code = 'COMMAND_TIMEOUT';
+      throw error;
+    }
+  });
+  const f = fixture(context, loginForm, undefined, { input });
+  input.win = f.win;
+  const ref = password(await f.page.snapshot(f.identity()));
+  const result = await f.page.secretFill(f.identity(), { ref, value: 'correct horse' });
+  assert.equal(result.filled, true);
+  assert.deepEqual(input.dispatched, [{ method: 'Input.insertText', args: { text: 'correct horse' } }]);
+  assert.equal(f.win.document.querySelector('input[type=password]').value, 'correct horse');
+});
+
+test('secretFill recovers a login form whose keystrokes are dropped', async context => {
+  // The trusted key events are accepted by the renderer but the autofilled login form drops
+  // them, so typing reports characters the field does not have. The read-back must catch that
+  // and one editing command must commit the value, instead of failing on a live field.
+  const input = typingInput({
+    onType(value, opts) { input.typed.push({ value, opts }); return [...value].length; }
+  });
+  const f = fixture(context, loginForm, undefined, { input });
+  input.win = f.win;
+  const ref = password(await f.page.snapshot(f.identity()));
+  const result = await f.page.secretFill(f.identity(), { ref, value: 'correct horse' });
+  assert.equal(result.filled, true);
+  assert.deepEqual(input.dispatched, [{ method: 'Input.insertText', args: { text: 'correct horse' } }]);
+  assert.equal(f.win.document.querySelector('input[type=password]').value, 'correct horse');
+});
+
+test('secretFill reports the detach code instead of a generic failure', async context => {
+  const input = typingInput({
+    onType() { throw new Error('Debugger is not attached to the tab with id: 42'); },
+    onDispatch() { throw new Error('Debugger is not attached to the tab with id: 42'); }
+  });
+  const f = fixture(context, loginForm, undefined, { input });
+  input.win = f.win;
+  const ref = password(await f.page.snapshot(f.identity()));
+  await assert.rejects(
+    f.page.secretFill(f.identity(), { ref, value: 'correct horse' }),
+    error => error.code === 'DEBUGGER_DETACHED' && /not attached to the tab with id: 42/.test(error.message)
+  );
 });
 
 test('secretFill refuses a non-password element even when the ref is live', async context => {
@@ -66,8 +223,9 @@ test('secretFill refuses a read-only password field without typing', async conte
 
 test('secretFill fails when the field does not keep the typed characters', async context => {
   const input = {
+    // Both input paths claim success; the page keeps nothing either way.
     async type(value) { return value.length; },
-    async press() { return { ok: true }; }
+    async dispatch() { return {}; }
   };
   const f = fixture(context, undefined, undefined, { input });
   const ref = field(await f.page.snapshot(f.identity()));

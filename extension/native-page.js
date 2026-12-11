@@ -555,6 +555,66 @@ async function elementAction(action, args, origin) {
     if (document.activeElement !== node) throw new Error('Element could not receive focus');
     return { ok: true };
   }
+  if (action === 'submit') {
+    ensureEnabled();
+    // A form that posts to another origin is a navigation the agent may not take on its own,
+    // exactly like clicking a button that does it.
+    safeNavigation();
+    const form = node.form;
+    if (!form || !form.isConnected) return { submitted: false, reason: 'the field is not inside a submittable form' };
+    // Only a submit button of this form is a valid submitter: requestSubmit rejects anything
+    // else, and a button that belongs to a nested form would submit the wrong one.
+    const submitter = [...form.querySelectorAll('button,input')].find(candidate =>
+      candidate.form === form && !candidate.disabled && candidate.isConnected &&
+      (candidate.tagName === 'BUTTON'
+        ? (candidate.getAttribute('type') || 'submit').toLowerCase() === 'submit'
+        : String(candidate.type || '').toLowerCase() === 'submit')) || null;
+    // The mark is what the caller reports, so it records the browser's decision rather than
+    // the return value of a call: a submit event that fired and was not cancelled means the
+    // form really submitted. A page that cancels it and logs in over fetch did not submit.
+    // Every event is kept (bounded) so the decision is taken after the handlers ran: a
+    // listener registered later than ours still marks the event cancelled, and a click that
+    // follows a submittish requestSubmit needs its own event, not the first one.
+    const mark = { form, events: [] };
+    Object.defineProperty(win, '__tabFerreSubmit', { value: mark, configurable: true, writable: true });
+    form.addEventListener('submit', event => {
+      if (mark.events.length < 8) mark.events.push(event);
+    });
+    const point = submitter ? (() => {
+      const rect = submitter.getBoundingClientRect();
+      if (!rect.width || !rect.height) return undefined;
+      return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+    })() : undefined;
+    let reason, method = 'none';
+    if (typeof form.requestSubmit === 'function') {
+      // Runs the same validation and submit pipeline as a person pressing the button; the
+      // event is the browser's own, not a synthetic dispatch.
+      try {
+        if (submitter) { try { form.requestSubmit(submitter); } catch { form.requestSubmit(); } }
+        else form.requestSubmit();
+        method = 'requestSubmit';
+      } catch (cause) { reason = String(cause?.message || cause).slice(0, 120); }
+      // The submit event fires synchronously; the timeout lets a handler that settles over a
+      // microtask mark the event as cancelled before the decision is taken.
+      await new Promise(resolve => win.setTimeout(resolve, 0));
+    } else reason = 'NO_REQUEST_SUBMIT';
+    const event = mark.events.at(-1);
+    const prevented = Boolean(event?.defaultPrevented);
+    return { form: true, events: mark.events.length, prevented, method,
+      submitted: mark.events.length > 0 && !prevented,
+      ...(reason && { reason }), ...(point && { point }) };
+  }
+  if (action === 'submit_state') {
+    const mark = win.__tabFerreSubmit;
+    if (!mark || mark.form !== node.form)
+      return { events: 0, submitted: false, reason: 'NO_SUBMISSION' };
+    // A click can leave the submit event to the default action, which runs after the input
+    // dispatch returns; one task turn is enough for it and for chained microtasks.
+    await new Promise(resolve => win.setTimeout(resolve, 0));
+    const event = mark.events.at(-1);
+    return { events: mark.events.length, prevented: Boolean(event?.defaultPrevented),
+      submitted: mark.events.length > 0 && !event?.defaultPrevented, method: 'click' };
+  }
   if (action === 'click' || action === 'dblclick') {
     ensureEnabled();
     safeNavigation();
@@ -2203,28 +2263,99 @@ export class NativePage {
     await guard();
     try { await this.#callElement(entry, 'secret_clear'); }
     catch (error) { throw new TabError(codeFor(error), error.message); }
-    await this.#callElement(entry, 'focus');
-    let typed;
+    const start = async () => {
+      await this.#callElement(entry, 'secret_clear');
+      await this.#callElement(entry, 'focus');
+    };
+    await start();
+    let typed = 0;
+    let cause;
     try { typed = await this.#inputs.type(value, { natural: true }); }
-    catch { throw new TabError(codes.ACTION_FAILED, 'The password field did not accept the secret'); }
-    if (!typed) throw new TabError(codes.ACTION_FAILED, 'The password field did not accept the secret');
-    // Dispatched characters are not proof the field kept them: a readOnly or page-managed
-    // input can swallow the keystrokes. Read the length back (never the value) so the
-    // caller does not get filled:true for an unchanged field.
-    const after = await guard();
-    if (Number(after?.length) !== value.length)
-      throw new TabError(codes.ACTION_FAILED, 'The password field did not retain the secret');
-    let submitted = false;
-    if (args.submit === true) {
-      try { await this.#inputs.press('Enter', { natural: true }); }
-      catch { throw new TabError(codes.ACTION_FAILED, 'The password was filled but Enter could not be pressed'); }
-      submitted = true;
+    catch (error) { cause = error; }
+    // Dispatched characters are not proof the field kept them: a readOnly, page-managed or
+    // autofilled input can drop some of them. Read the length back (never the value) so the
+    // caller does not get filled:true for a field that holds something else.
+    let kept = typed ? Number((await guard())?.length) : -1;
+    if (!typed || kept !== value.length) {
+      // Trusted per-key events stall or land nowhere inside a login form: autofill and the
+      // password manager sit between the dispatch and the editor, and a form with a username
+      // field is what turns those paths on. One editing command commits the same value, so
+      // retry once from a clean field and let the read-back make the decision.
+      await start();
+      try { await this.#inputs.dispatch('Input.insertText', { text: value }); }
+      catch (error) {
+        throw new TabError(codeFor(cause ?? error),
+          `Typing the secret failed: ${String((cause ?? error)?.message ?? (cause ?? error))}`, cause ?? error);
+      }
+      // A detached debugger or a dead renderer fails above with its own code, never a
+      // generic "did not accept"; a field that still drops the value is reported as such.
+      if (Number((await guard())?.length) !== value.length)
+        throw new TabError(codes.ACTION_FAILED, typed > 0
+          ? 'The password field did not retain the secret'
+          : 'The password field did not accept the secret');
     }
+    let submission;
+    if (args.submit === true) submission = await this.#submit(entry);
+    const submitted = submission?.submitted === true;
     const reasons = await this.#callGlobal(pageChallenge, [false]).catch(() => []);
     return {
       filled: true, submitted,
+      ...(submission && { submit: submitted
+        ? { ok: true, ...(submission.method && { method: submission.method }) }
+        : { ok: false, code: submission.code || codes.SUBMIT_UNCONFIRMED,
+            ...(submission.reason && { reason: submission.reason }) } }),
       ...(Array.isArray(reasons) && reasons.length ? { challenge: reasons } : {})
     };
+  }
+  // `submitted:true` has to mean the page submitted. The DOM path runs the browser's own
+  // submit pipeline; when that reports no submission the submit button is pressed with real
+  // pointer input; when neither can prove it, the fill stays a fill and the caller is told
+  // the submission was not confirmed.
+  async #submit(entry) {
+    let result;
+    try { result = await this.#callElement(entry, 'submit'); }
+    catch (cause) {
+      const message = String(cause?.message ?? cause ?? '');
+      // A navigation started by the submission destroys this execution context. That loss is
+      // the submission itself, not a failure to submit, so it still counts as confirmed.
+      if ([codes.DOCUMENT_CHANGED, codes.DOCUMENT_LOADING].includes(codeFor(cause)) ||
+          /context (?:was )?(?:destroyed|not found)|Cannot find context|navigated or closed|Inspected target/i.test(message))
+        return { submitted: true, method: 'requestSubmit', navigated: true };
+      // Leaving the origin needs the person. Report it as a submit code, not as a failed fill:
+      // the secret is already in the field and the caller has to see both facts.
+      return { submitted: false, code: codeFor(cause), reason: message.slice(0, 160) };
+    }
+    if (result?.submitted === true) return { submitted: true, method: result.method || 'requestSubmit' };
+    if (result?.point && Number.isFinite(result.point.x) && Number.isFinite(result.point.y)) {
+      const before = Number(result.events) || 0;
+      try {
+        await this.#pointerClick(result.point);
+        const state = await this.#callElement(entry, 'submit_state');
+        const fired = (Number(state?.events) || 0) > before;
+        if (fired && state?.submitted === true) return { submitted: true, method: 'click' };
+        return { submitted: false, code: codes.SUBMIT_UNCONFIRMED,
+          reason: fired ? 'the page cancelled the submit event'
+            : 'no submit event after pressing the submit button' };
+      } catch (cause) {
+        const message = String(cause?.message ?? cause ?? '');
+        // The button did submit and the page navigated away; the lost context is the result.
+        if ([codes.DOCUMENT_CHANGED, codes.DOCUMENT_LOADING].includes(codeFor(cause)) ||
+            /context (?:was )?(?:destroyed|not found)|Cannot find context|navigated or closed|Inspected target/i.test(message))
+          return { submitted: true, method: 'click', navigated: true };
+        return { submitted: false, code: codeFor(cause), reason: message.slice(0, 160) };
+      }
+    }
+    return { submitted: false, code: codes.SUBMIT_UNCONFIRMED,
+      reason: result?.prevented ? 'the page cancelled the submit event'
+        : (result?.reason || 'the field is not inside a submittable form') };
+  }
+  async #pointerClick(point) {
+    const send = (type, extra = {}) => this.#input('Input.dispatchMouseEvent', {
+      type, x: point.x, y: point.y, button: 'none', clickCount: 0, modifiers: 0, ...extra
+    });
+    await send('mouseMoved');
+    await send('mousePressed', { button: 'left', buttons: 1, clickCount: 1 });
+    await send('mouseReleased', { button: 'left', buttons: 0, clickCount: 1 });
   }
   async act(identity, action, args = {}, options = {}) {
     const settle = options.settle === true;
