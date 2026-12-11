@@ -1256,6 +1256,8 @@ export class ManagedTabs {
     if (action === 'screenshot') { await this.#page(entry); this.#dispatch(id); return this.#capture(entry, identity, args); }
     if (action === 'scroll') return this.#withInput(entry, () => { this.#dispatch(id); return this.#scroll(entry, args); });
     const page = await this.#page(entry);
+    if (action === 'login') { this.#dispatch(id); return page.login(identity); }
+    if (action === 'login_state') { this.#dispatch(id); return page.loginState(identity, args); }
     if (action === 'snapshot') { this.#dispatch(id); return this.#withoutControls(entry, identity, () => page.snapshot(identity, true, args)); }
     if (action === 'frame_main' && typeof page.frame === 'function') { this.#dispatch(id); return page.frame(identity, { main:true }); }
     if (action === 'frame' && typeof page.frame === 'function') { this.#dispatch(id); return page.frame(identity, args); }

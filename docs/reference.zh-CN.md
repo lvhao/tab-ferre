@@ -233,6 +233,27 @@ MCP 进程会定时发送 owner 心跳，并在 stdin 结束或进程正常退�
 
 `set setting: "credentials"` 仍然保留，用于旧的页面级凭据路径，但已废弃，使用时会审计 `deprecated_credentials_path`；新流程用 `tab_ferre_auth` + `tab_ferre_secret_fill`。
 
+### 登录表单识别与结果判定
+
+`tab_ferre_login` 读一次无障碍快照，返回页面上可见的登录表单；不输入、不聚焦、不点击，也不读取任何字段值。
+
+| 参数 | 含义 |
+| :-- | :-- |
+| `session` | 活动会话；页面仍受批准 origin 限制 |
+
+返回 `{snapshotId, forms, challenge}`。每个表单包含 `formRef`、`origin`、`usernameRef`、`passwordRef`、`submitRef`、`method`、`confidence`、`iframe`；`formRef` 标识表单分组，另外三个是当前快照的 ref。密码框是必需项。用户名字段优先按 `autocomplete=username|email` 选择，其次看输入类型和 name/placeholder 提示；提交控件按 `type=submit` 或 `Sign in`、`登录` 等文案识别。隐藏、禁用、只读控件一律忽略。只有密码框的页面 `usernameRef` 为 `null`。跨域 iframe 内的表单标记 `iframe:true`，`secret_fill` 会拒绝，需要改用 `handoff`。表单按 confidence 降序；前两名相差小于 `0.1` 时返回 `LOGIN_FORM_AMBIGUOUS`（409），且不给出候选 ref。没有可见密码框时返回 `LOGIN_FORM_NOT_FOUND`（404）。ref 属于 `snapshotId`；把它传给 `login_result`，比较的才是实际填充的那个表单。
+
+`tab_ferre_login_result` 轮询该表单并判定结果。`timeoutMs` 默认 8000，最大 20000，轮询间隔 250ms。
+
+| 结果 | 条件 |
+| :-- | :-- |
+| `challenge` | 出现风控标记（captcha、滑块、OTP、限流或账号锁定）；`challenge` 带 `tier` 和 `kinds` |
+| `success` | 密码框消失，且 URL 变化或原表单消失 |
+| `failed` | 密码框仍在，且出现可见 alert 或通用失败文案 |
+| `unconfirmed` | 超时且以上都不成立；`signals` 含 `timeout`，密码框仍在时另含 `password_field_present` |
+
+返回 `{result, signals, url, challenge}`。仅 URL 变化不算成功，欢迎语不算成功；`failed` 只报告一次，不自动重试。传入 `tab_ferre_login` 返回的 `snapshotId`；未知或已被替换的 id 会在轮询前返回 `STALE_REF`（409）。挑战检测最先执行，所以挑战页优先于密码框消失。
+
 ## 环境变量
 
 | 变量 | 默认 | 作用 |

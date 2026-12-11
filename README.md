@@ -87,6 +87,7 @@ The agent will:
 | Batch work | `run` (up to 20 steps; `for_each` for lists) |
 | Batch tabs and pipelines | `extract`, `open-many` / `read-many` / `close-many`, `workflow` (one bounded cross-tab run) |
 | Saved credentials | `auth` (encrypted vault; grant, list, revoke) |
+| Sign in | `login` (form refs and challenge), `login_result` (success / failed / challenge / unconfirmed) |
 
 ### Credential vault
 

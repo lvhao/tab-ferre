@@ -87,6 +87,7 @@ Agent 会：
 | 批量处理 | `run`（一次最多 20 步，支持 `for_each` 列表） |
 | 批量标签与流水线 | `extract`、`open-many` / `read-many` / `close-many`、`workflow`（一次有界跨标签运行） |
 | 保存凭据 | `auth`（加密保险库；grant、list、revoke） |
+| 登录 | `login`（表单 ref 与风控识别）、`login_result`（成功 / 失败 / 挑战 / 未确认） |
 
 ### 凭据保险库
 

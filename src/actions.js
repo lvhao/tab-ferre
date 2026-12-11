@@ -112,6 +112,11 @@ export const inputs = {
     grantId: { type: 'string', minLength: 1, maxLength: 64 },
     submit: optionalBoolean
   },
+  login: {},
+  login_result: {
+    snapshotId: optional({ type: 'string', minLength: 1, maxLength: 100 }),
+    timeoutMs: optional(integer(250, 20000))
+  },
   press: { key: { type: 'string', minLength: 1, maxLength: 100 }, ...settle },
   keyboard: { mode: option(['type', 'inserttext']), text, humanize: optionalBoolean, ...settle },
   hover: { ref, humanize: optionalBoolean },
@@ -197,6 +202,8 @@ export const descriptions = {
   fill: 'Fill a non-sensitive editable field by ref. Pass humanize=true to type with per-key events; high-risk sites type by default.',
   type: 'Append text to a non-sensitive editable field by ref. Types with per-key events by default; pass humanize=false for a direct value update.',
   secret_fill: 'Fill a password field from a local vault grant by ref; the secret never enters tool arguments.',
+  login: 'Find visible login forms; return username, password and submit refs plus the challenge.',
+  login_result: 'Poll a submitted login: success, failed, challenge or unconfirmed. Default 8s, max 20s.',
   press: 'Press a keyboard key or chord at the current page focus.',
   keyboard: 'Type or insert text into the current page focus without selecting an element.',
   hover: 'Hover a current snapshot ref.',
@@ -240,6 +247,8 @@ export const details = {
   fill: 'Fill a non-sensitive editable field by ref. Pass humanize=true to type with per-key events instead of setting the value; high-risk sites type by default.',
   type: 'Append text to a non-sensitive editable field by ref. Types with per-key events by default; pass humanize=false for the fastest value update.',
   secret_fill: 'Fill a password input from a grant in the local vault. The grant must match the session origin and be unexpired; the host resolves the secret and sends it once. The ref must be a current password input in the top frame. submit=true presses Enter after filling without waiting for the page. Values never appear in results, errors, logs or audit records.',
+  login: 'Read one accessibility snapshot and return the visible login forms on the page. Each form carries a formRef, origin, usernameRef, passwordRef, submitRef, method, confidence and iframe flag. Password fields are required; the username is chosen by autocomplete and input type, and a submit control by type or label. Hidden, disabled and readonly controls are ignored. The snapshot id binds the refs: fill them through secret_fill before the next snapshot, and pass the id to login_result; an unknown or replaced id returns STALE_REF. When two forms are within 0.1 confidence the call fails with LOGIN_FORM_AMBIGUOUS instead of guessing, and a challenge page returns challenge.tier with no forms. Cross-origin iframe forms are marked iframe=true and are not fillable.',
+  login_result: 'Poll the page for up to timeoutMs (default 8000, maximum 20000) and return result = success, failed, challenge or unconfirmed, with signals and the current URL. A challenge page wins over every other signal. Success requires the password field to disappear and either the URL to change or the original form to disappear; a URL change alone is never success. Failure requires the password field to remain and a visible alert or generic failure text to appear. Timeout returns unconfirmed. A failed login is never retried automatically. Pass the snapshotId from login to compare against the exact form that was filled.',
   press: 'Press a keyboard key or chord at the current page focus.',
   keyboard: 'Type or insert text into the current page focus without selecting an element.',
   hover: 'Hover a current snapshot ref.',

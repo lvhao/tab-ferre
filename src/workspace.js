@@ -76,6 +76,7 @@ const publicResult = (action, args, result) => {
   if (action === 'read' || action === 'snapshot' ||
     action === 'reload' || action === 'back' || action === 'forward') return redactUrlField(result);
   if (action === 'wait' && args?.condition === 'url') return redactUrlField(result);
+  if (action === 'login_result') return redactUrlField(result);
   if ((action === 'frame' || action === 'frame_main') && result.frame)
     return { ...result, frame: redactUrlField(result.frame) };
   if (action === 'get' && args?.kind === 'url') return redactUrlField(result, 'value');
@@ -661,6 +662,71 @@ export function createWorkspace({
     return session;
   }
 
+  // Polls the page for a login outcome. The extension only reports the current shape; the
+  // classification order lives here so success and failure stay mutually exclusive: challenge
+  // wins, success needs the password field gone AND either a URL change or the form gone, and
+  // failure needs the password field still present with an error signal. A plain URL change is
+  // never success, and a failed attempt is reported once without any retry.
+  async function loginResult(session, args, options = {}) {
+    const timeoutMs = Math.min(20_000, Math.max(250, Number(args.timeoutMs) || 8_000));
+    let baseline = null;
+    if (args.snapshotId !== undefined) {
+      if (session.ax?.snapshotId !== args.snapshotId || session.loginBaseline?.snapshotId !== args.snapshotId)
+        throw fail('The login snapshot is stale; run tab_ferre_login again', 409, codes.STALE_REF);
+      baseline = session.loginBaseline;
+    } else if (session.loginBaseline && session.ax?.snapshotId === session.loginBaseline.snapshotId) {
+      baseline = session.loginBaseline;
+    }
+    // A success must have seen a password field at some point. Without a login snapshot the
+    // first poll supplies the baseline, so a page that already has no password cannot be
+    // mistaken for a completed login just because the URL later changed.
+    let sawPassword = Boolean(baseline?.hadPassword || baseline?.passwordRef);
+    const started = now();
+    let last = null;
+    for (;;) {
+      let probe = null;
+      try {
+        probe = await bridge.call(session.id, 'login_state', { baseline }, {
+          ...(options.signal ? { signal: options.signal } : {}),
+          deadline: now() + Math.min(5_000, Math.max(250, timeoutMs))
+        });
+      } catch (error) {
+        if (error?.code !== codes.DOCUMENT_LOADING) throw error;
+      }
+      if (probe?.baseline && !baseline) {
+        baseline = probe.baseline;
+        sawPassword = Boolean(baseline.hadPassword);
+      }
+      if (probe?.challenge?.tier > 0)
+        return { result: 'challenge', signals: ['challenge'], url: probe.url, challenge: probe.challenge };
+      if (probe) {
+        last = probe;
+        if (probe.passwordPresent) sawPassword = true;
+        const passwordGone = !probe.passwordPresent;
+        if (passwordGone && sawPassword && (probe.urlChanged || probe.formGone)) {
+          const signals = ['password_field_gone'];
+          if (probe.urlChanged) signals.push('url_changed');
+          if (probe.formGone) signals.push('form_gone');
+          return { result: 'success', signals, url: probe.url, challenge: { tier: 0, kinds: [] } };
+        }
+        if (!passwordGone && probe.errorSignal)
+          return {
+            result: 'failed', signals: ['password_field_present', 'error_text'],
+            url: probe.url, challenge: { tier: 0, kinds: [] }
+          };
+      }
+      const remaining = timeoutMs - (now() - started);
+      if (remaining <= 0) break;
+      await sleep(Math.min(250, remaining));
+    }
+    const signals = [];
+    if (last?.passwordPresent) signals.push('password_field_present');
+    signals.push('timeout');
+    return {
+      result: 'unconfirmed', signals, url: last?.url || session.ax?.url || session.url,
+      challenge: { tier: 0, kinds: [] }
+    };
+  }
   // The secret only exists in the payload of one native command. It is never written to the
   // session, the archive, an audit record or a result; the returned shape is rebuilt here so
   // an extension field can never leak through.
@@ -890,7 +956,9 @@ export function createWorkspace({
           ? await downloadSession(session, args, options)
           : action === 'secret_fill'
             ? { value: await secretFill(session, args, options), attempt: 1 }
-            : await callWithRetry(session, action, args, { signal: options.signal });
+            : action === 'login_result'
+              ? { value: await loginResult(session, args, options), attempt: 1 }
+              : await callWithRetry(session, action, args, { signal: options.signal });
         let result = sent.value;
         if (sent.attempt > 1) result = { ...result, retried: true };
         if (action === 'click' && args.new_tab) {
@@ -923,6 +991,31 @@ export function createWorkspace({
               ? snapshotDelta(previous, full, snapshotId)
               : { ...full, sinceStale: true };
           } else result = full;
+        }
+        if (action === 'login') {
+          const snapshotId = randomUUID();
+          const forms = Array.isArray(result.forms) ? result.forms : [];
+          session.ax = {
+            document: result.document, title: result.title, url: result.url, frame: result.frame,
+            nodes: result.nodes || [], truncated: Boolean(result.truncated), snapshotId
+          };
+          session.axAt = now();
+          const top = forms[0];
+          session.loginBaseline = top
+            ? {
+                snapshotId, url: result.url, frame: top.frame, formIndex: top.formIndex,
+                hasForm: top.hasForm !== false, passwordRef: top.passwordRef,
+                hadPassword: Boolean(top.passwordRef)
+              }
+            : {
+                snapshotId, url: result.url, frame: result.frame,
+                formIndex: -1, hasForm: false, passwordRef: null
+              };
+          result = {
+            snapshotId,
+            forms: forms.map(({ frame, formIndex, hasForm, ...form }) => form),
+            challenge: result.challenge || { tier: 0, kinds: [] }
+          };
         }
         if (action === 'keep_live') session.keepLive = Boolean(result.keepLive);
         if (action === 'extract') {

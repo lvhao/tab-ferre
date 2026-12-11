@@ -392,6 +392,30 @@ async function elementAction(action, args, origin) {
     return { matches, values };
   }
 
+  if (action === 'login_profile') {
+    // Read-only shape for login-form detection. Values are never read: only the attributes
+    // that identify a control, so a username or password typed by the person cannot leak.
+    const form = node.form || node.closest('form');
+    const forms = form ? Array.from(form.ownerDocument.querySelectorAll('form')) : [];
+    const type = node.tagName === 'INPUT' ? String(node.type || '').toLowerCase() : '';
+    const buttonType = node.tagName === 'BUTTON' ? String(node.type || 'submit').toLowerCase() : '';
+    return {
+      tag: String(node.tagName || '').toLowerCase(),
+      type,
+      autocomplete: attr('autocomplete').toLowerCase(),
+      name: attr('name') || node.id || '',
+      placeholder: attr('placeholder'),
+      text: textOf(80),
+      formIndex: form ? forms.indexOf(form) : -1,
+      method: form ? String(form.getAttribute('method') || 'get').toLowerCase() : '',
+      visible: visibleState().visible,
+      enabled: !isDisabled(),
+      readonly: node.readOnly === true,
+      submitLike: type === 'submit' || buttonType === 'submit',
+      order: 0
+    };
+  }
+
   if (action === 'secret_guard') {
     ensureEnabled();
     // Only a top-frame password input may receive a vault secret. The host already matched
@@ -656,12 +680,24 @@ function pageChallenge(includeText) {
     reasons.push('url');
   if (/^(?:安全验证|人机验证|访问验证|Just a moment|Attention Required|Verify you are human)/i.test(String(document.title || '').trim()))
     reasons.push('title');
-  try {
-    if (document.querySelector(
-      'iframe[src*="captcha" i],[id*="nc_1_wrapper" i],[class*="geetest" i],' +
-      '[class*="captcha" i],[class*="slider-verify" i],[class*="verify-slider" i]'
-    )) reasons.push('element');
-  } catch {}
+  const visibleChallengeNode = node => {
+    if (!node || !node.isConnected) return false;
+    for (let parent = node; parent; parent = parent.parentElement || parent.getRootNode().host) {
+      if (parent.hidden || parent.inert || parent.getAttribute?.('aria-hidden') === 'true') return false;
+      const style = getComputedStyle(parent);
+      if (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse' ||
+          (style.opacity !== '' && Number(style.opacity) === 0)) return false;
+    }
+    const rect = node.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0;
+  };
+  const visibleChallenge = selector => {
+    try { return Array.from(document.querySelectorAll(selector)).some(visibleChallengeNode); } catch { return false; }
+  };
+  if (visibleChallenge(
+    'iframe[src*="captcha" i],[id*="nc_1_wrapper" i],[class*="geetest" i],' +
+    '[class*="captcha" i],[class*="slider-verify" i],[class*="verify-slider" i]'
+  )) reasons.push('element');
   if (includeText) {
     const text = String((document.body && document.body.innerText) || '').slice(0, 4000);
     if (/(?:请完成安全验证|请按住滑块|拖动滑块完成|人机验证|访问过于频繁|请求过于频繁|unusual traffic|Verify you are human|Press and hold)/i.test(text))
@@ -713,12 +749,24 @@ function pageInfo(limit) {
     challenge.push('url');
   if (/^(?:安全验证|人机验证|访问验证|Just a moment|Attention Required|Verify you are human)/i.test(String(document.title || '').trim()))
     challenge.push('title');
-  try {
-    if (document.querySelector(
-      'iframe[src*="captcha" i],[id*="nc_1_wrapper" i],[class*="geetest" i],' +
-      '[class*="captcha" i],[class*="slider-verify" i],[class*="verify-slider" i]'
-    )) challenge.push('element');
-  } catch {}
+  const visibleChallengeNode = node => {
+    if (!node || !node.isConnected) return false;
+    for (let parent = node; parent; parent = parent.parentElement || parent.getRootNode().host) {
+      if (parent.hidden || parent.inert || parent.getAttribute?.('aria-hidden') === 'true') return false;
+      const style = getComputedStyle(parent);
+      if (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse' ||
+          (style.opacity !== '' && Number(style.opacity) === 0)) return false;
+    }
+    const rect = node.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0;
+  };
+  const visibleChallenge = selector => {
+    try { return Array.from(document.querySelectorAll(selector)).some(visibleChallengeNode); } catch { return false; }
+  };
+  if (visibleChallenge(
+    'iframe[src*="captcha" i],[id*="nc_1_wrapper" i],[class*="geetest" i],' +
+    '[class*="captcha" i],[class*="slider-verify" i],[class*="verify-slider" i]'
+  )) challenge.push('element');
   if (/(?:请完成安全验证|请按住滑块|拖动滑块完成|人机验证|访问过于频繁|请求过于频繁|unusual traffic|Verify you are human|Press and hold)/i.test(joined.slice(0, 4000)))
     challenge.push('text');
   return {
@@ -747,6 +795,199 @@ function pageStatus() {
     )) challenge.push('element');
   } catch {}
   return { readyState: document.readyState, title: String(document.title || '').slice(0, 1024), url, challenge };
+}
+
+// Serialized into the page. Reports only shapes and booleans: no field values, no page text.
+function loginProbe() {
+  const rendered = node => {
+    if (!node || !node.isConnected) return false;
+    for (let parent = node; parent; parent = parent.parentElement || parent.getRootNode().host) {
+      if (parent.hidden || parent.inert || parent.getAttribute?.('aria-hidden') === 'true') return false;
+      const style = getComputedStyle(parent);
+      if (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse' ||
+          (style.opacity !== '' && Number(style.opacity) === 0)) return false;
+    }
+    return node.getClientRects().length > 0;
+  };
+  const usable = node => rendered(node) && !node.disabled && node.readOnly !== true &&
+    !node.matches(':disabled,[aria-disabled="true"]');
+  const passwords = Array.from(document.querySelectorAll('input[type=password]')).filter(usable).length;
+  const forms = Array.from(document.querySelectorAll('form')).map(form => ({
+    visible: rendered(form),
+    hasPassword: Array.from(form.querySelectorAll('input[type=password]')).some(usable)
+  }));
+  let alert = false;
+  try {
+    alert = Array.from(document.querySelectorAll('[role=alert],[aria-live=assertive],.error,.alert'))
+      .some(node => rendered(node) && String(node.textContent || '').replace(/\s+/g, ' ').trim() !== '');
+  } catch {}
+  const bodyText = () => {
+    const body = document.body;
+    if (!body) return '';
+    if (typeof body.innerText === 'string') return body.innerText;
+    const parts = [];
+    const walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
+    for (let node = walker.nextNode(); node && parts.join(' ').length < 4000; node = walker.nextNode()) {
+      if (!rendered(node.parentElement)) continue;
+      const value = String(node.nodeValue || '').replace(/\s+/g, ' ').trim();
+      if (value) parts.push(value);
+    }
+    return parts.join(' ');
+  };
+  const text = bodyText().slice(0, 4000);
+  const failureText = /(?:密码错误|账号或密码|用户名或密码|incorrect|invalid credentials|try again|登录失败|认证失败)/i.test(text);
+  return { passwords, forms, alert, failureText };
+}
+
+// Serialized into the page. Classifies the challenge without ever returning its text.
+function loginChallengeInfo() {
+  const kinds = [];
+  let tier = 0;
+  const visibleChallengeNode = node => {
+    if (!node || !node.isConnected) return false;
+    for (let parent = node; parent; parent = parent.parentElement || parent.getRootNode().host) {
+      if (parent.hidden || parent.inert || parent.getAttribute?.('aria-hidden') === 'true') return false;
+      const style = getComputedStyle(parent);
+      if (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse' ||
+          (style.opacity !== '' && Number(style.opacity) === 0)) return false;
+    }
+    const rect = node.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0;
+  };
+  const visibleChallenge = selector => {
+    try { return Array.from(document.querySelectorAll(selector)).some(visibleChallengeNode); } catch { return false; }
+  };
+  const visibleText = () => {
+    const body = document.body;
+    if (!body) return '';
+    if (typeof body.innerText === 'string') return body.innerText;
+    const parts = [];
+    const walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
+    for (let node = walker.nextNode(); node && parts.join(' ').length < 4000; node = walker.nextNode()) {
+      if (!visibleChallengeNode(node.parentElement)) continue;
+      const value = String(node.nodeValue || '').replace(/\s+/g, ' ').trim();
+      if (value) parts.push(value);
+    }
+    return parts.join(' ');
+  };
+  const text = visibleText().slice(0, 4000);
+  if (visibleChallenge('iframe[src*="captcha" i],img[src*="captcha" i],[class*="captcha" i],[id*="captcha" i]')) {
+    kinds.push('captcha');
+    tier = 2;
+  }
+  if (visibleChallenge(
+    '[class*="slider" i],[id*="nc_1_wrapper" i],[class*="geetest" i],' +
+    '[class*="slider-verify" i],[class*="verify-slider" i]'
+  )) {
+    kinds.push('slider');
+    tier = 2;
+  }
+  if (/(?:验证码|短信验证|verification code|one-time code|one-time password)/i.test(text) &&
+      visibleChallenge('input[autocomplete="one-time-code"],input[type="tel"]')) {
+    kinds.push('otp');
+    tier = 2;
+  }
+  if (/(?:操作过于频繁|请求过于频繁|too many requests|rate limit)/i.test(text)) {
+    kinds.push('rate_limit');
+    tier = Math.max(tier, 1);
+  }
+  if (/(?:账号已锁定|账户已锁定|account locked|account suspended)/i.test(text)) {
+    kinds.push('account_locked');
+    tier = 3;
+  }
+  if (!tier && (/(?:请完成安全验证|请按住滑块|拖动滑块完成|人机验证|unusual traffic|Verify you are human|Press and hold)/i.test(text) ||
+      /^(?:安全验证|人机验证|访问验证|Just a moment|Attention Required|Verify you are human)/i.test(String(document.title || '').trim()) ||
+      /\/(?:captcha|challenge|antispider|_sec_check|punish|security[-_]?verify|verify[-_]?slider)(?:[/?#]|$)/i.test(location.href))) {
+    kinds.push('challenge');
+    tier = 2;
+  }
+  return { tier, kinds: Array.from(new Set(kinds)) };
+}
+
+function pageUrl() {
+  let url = location.href;
+  try {
+    const parsed = new URL(url);
+    parsed.username = '';
+    parsed.password = '';
+    url = parsed.href;
+  } catch {}
+  return url;
+}
+
+const loginSubmitText = /^(?:登录|登陆|登入|注册|sign\s*in|sign-in|log\s*in|login|continue|next|submit|提交|下一步)$/i;
+const loginUserHint = /(?:user|email|account|login|phone|mobile|账号|邮箱|手机)/i;
+const loginAutocompleteTokens = item =>
+  String(item.autocomplete || '').toLowerCase().split(/\s+/).filter(Boolean);
+const loginAutocompleteUser = item => {
+  const tokens = loginAutocompleteTokens(item);
+  return tokens.includes('username') || tokens.includes('email');
+};
+
+// Host-side grouping of read-only element profiles into ranked forms. Kept outside the
+// serialized helpers so tests can exercise it directly.
+export function loginFormsFromProfiles(profiles) {
+  const groups = new Map();
+  for (const profile of profiles) {
+    const key = `${profile.frame}:${profile.formIndex}`;
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(profile);
+  }
+  const forms = [];
+  let ordinal = 0;
+  for (const group of groups.values()) {
+    const password = group
+      .filter(item => item.visible && item.enabled && !item.readonly && item.type === 'password')
+      .sort((left, right) => left.order - right.order)[0];
+    if (!password) continue;
+    const username = group
+      .filter(item => {
+        if (!item.visible || !item.enabled || item.readonly || item.tag !== 'input' ||
+            !['', 'text', 'email', 'tel', 'search'].includes(item.type)) return false;
+        const tokens = loginAutocompleteTokens(item);
+        return !tokens.includes('one-time-code') && !tokens.includes('current-password') &&
+          !tokens.includes('new-password');
+      })
+      .map(item => ({
+        item,
+        score: (loginAutocompleteUser(item) ? 10 : 0) +
+          (item.type === 'email' ? 2 : 0) +
+          (loginUserHint.test(`${item.name} ${item.placeholder}`) ? 2 : 0) +
+          (item.type === 'tel' ? 0.5 : 0)
+      }))
+      .filter(candidate => candidate.score > 0)
+      .sort((left, right) => right.score - left.score || left.item.order - right.item.order)[0]?.item || null;
+    const submit = group
+      .filter(item => item.visible && item.enabled && !item.readonly)
+      .map(item => ({
+        item,
+        score: (loginSubmitText.test(String(item.text || '').trim()) ? 4 : 0) + (item.submitLike ? 3 : 0)
+      }))
+      .filter(candidate => candidate.score > 0)
+      .sort((left, right) => right.score - left.score || left.item.order - right.item.order)[0]?.item || null;
+    ordinal += 1;
+    const confidence = Math.min(0.99, Math.round((
+      0.5 + (username ? 0.2 : 0) + (submit ? 0.15 : 0) +
+      (password.formIndex >= 0 ? 0.05 : 0) +
+      (username && loginAutocompleteUser(username) ? 0.05 : 0)
+    ) * 100) / 100);
+    forms.push({
+      formRef: `form-${ordinal}`,
+      origin: password.origin,
+      usernameRef: username?.ref || null,
+      passwordRef: password.ref,
+      submitRef: submit?.ref || null,
+      method: password.method || 'post',
+      confidence,
+      iframe: Boolean(password.iframe),
+      frame: password.frame,
+      formIndex: password.formIndex,
+      hasForm: password.formIndex >= 0
+    });
+  }
+  forms.sort((left, right) => right.confidence - left.confidence ||
+    String(left.formRef).localeCompare(String(right.formRef), 'en', { numeric: true }));
+  return forms;
 }
 
 function selectorCount(selector) {
@@ -1853,6 +2094,94 @@ export class NativePage {
         return;
       throw error;
     }
+  }
+  // One read-only snapshot, then one profile read per interactive control. The snapshot
+  // supplies refs and their frame contexts; profiles supply the attributes that classify a
+  // login form. Nothing is typed, focused or clicked, and no field value is read.
+  async login(identity) {
+    await this.#prepare(identity);
+    const challenge = await this.#callGlobal(loginChallengeInfo, []);
+    if (challenge.tier > 0) {
+      const info = await this.#callGlobal(pageStatus, []).catch(() => ({ title: '', url: this.#topUrl }));
+      return {
+        document: identity.document, title: info.title || '', url: info.url || this.#topUrl,
+        frame: this.#topFrame, nodes: [], truncated: false, forms: [], challenge
+      };
+    }
+    let snap;
+    try {
+      snap = await this.snapshot(identity, true, { interactive: true });
+    } catch (error) {
+      if (codeFor(error) !== codes.CHALLENGE) throw error;
+      const info = await this.#callGlobal(pageStatus, []).catch(() => ({ title: '', url: this.#topUrl }));
+      return {
+        document: identity.document, title: info.title || '', url: info.url || this.#topUrl,
+        frame: this.#topFrame, nodes: [], truncated: false, forms: [],
+        challenge: { tier: 2, kinds: ['challenge'] }
+      };
+    }
+    const profiles = [];
+    let order = 0;
+    for (const node of snap.nodes) {
+      const submitLink = node.role === 'link' && loginSubmitText.test(String(node.name || '').trim());
+      if (!['textbox', 'searchbox', 'button'].includes(node.role) && !submitLink) continue;
+      const entry = this.#refs.get(node.ref);
+      if (!entry?.context) continue;
+      let profile;
+      try {
+        profile = await this.#callElement(entry, 'login_profile');
+      } catch {
+        continue;
+      }
+      if (!profile) continue;
+      profiles.push({
+        ...profile,
+        ref: node.ref,
+        frame: entry.frame,
+        origin: entry.origin,
+        iframe: entry.frame !== this.#topFrame,
+        order: order++
+      });
+    }
+    const forms = loginFormsFromProfiles(profiles);
+    if (!forms.length)
+      throw new TabError(codes.LOGIN_FORM_NOT_FOUND, 'No visible login form was found on this page');
+    if (forms.length > 1 && forms[0].confidence - forms[1].confidence < 0.1)
+      throw new TabError(codes.LOGIN_FORM_AMBIGUOUS,
+        'Multiple login forms match; refusing to guess which one to fill');
+    return { ...snap, forms, challenge: { tier: 0, kinds: [] } };
+  }
+  // One poll. The host owns the deadline and cadence; this read only reports what the page
+  // looks like now, including whether the URL changed since the login snapshot.
+  async loginState(identity, args = {}) {
+    await this.#prepare(identity);
+    const baseline = args.baseline && typeof args.baseline === 'object' ? args.baseline : null;
+    const challenge = await this.#callGlobal(loginChallengeInfo, []);
+    const topUrl = await this.#callGlobal(pageUrl, []);
+    const frame = baseline ? this.#frames.get(baseline.frame) : this.#frames.get(this.#topFrame);
+    const frameAvailable = !baseline || !baseline.frame || this.#frames.has(baseline.frame);
+    const probe = frameAvailable && frame?.context
+      ? await this.#callGlobal(loginProbe, [], frame.context)
+      : await this.#callGlobal(loginProbe, [], this.#topContext);
+    const resolved = baseline || {
+      url: topUrl,
+      frame: frame?.id ?? this.#topFrame,
+      formIndex: probe.forms.findIndex(form => form.hasPassword),
+      hasForm: probe.forms.some(form => form.hasPassword),
+      hadPassword: probe.passwords > 0
+    };
+    const current = resolved.formIndex >= 0 ? probe.forms[resolved.formIndex] : null;
+    const formPresent = Boolean(current?.visible);
+    return {
+      ...(baseline ? {} : { baseline: resolved }),
+      url: topUrl,
+      urlChanged: topUrl !== resolved.url,
+      passwordPresent: probe.passwords > 0,
+      formPresent,
+      formGone: resolved.hasForm === true && !formPresent,
+      errorSignal: Boolean(probe.alert || probe.failureText),
+      challenge
+    };
   }
   async secretFill(identity, args = {}) {
     await this.#prepare(identity);

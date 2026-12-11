@@ -233,6 +233,27 @@ The host matches the grant to the tab origin before using it, then mints a one-t
 
 `set setting: "credentials"` remains for the legacy page-level credential path but is deprecated and audited as `deprecated_credentials_path`; new work uses `tab_ferre_auth` + `tab_ferre_secret_fill`.
 
+### Login detection and result
+
+`tab_ferre_login` reads one accessibility snapshot and returns the visible login forms without typing, focusing or clicking anything. It never reads a field value.
+
+| Argument | Meaning |
+| :-- | :-- |
+| `session` | live session; the page stays on its approved origin |
+
+The result is `{snapshotId, forms, challenge}`. Each form carries `formRef`, `origin`, `usernameRef`, `passwordRef`, `submitRef`, `method`, `confidence` and `iframe`; `formRef` names the group, and the other three are live snapshot refs. A password field is required. The username is chosen by `autocomplete=username|email` first, then by input type and name/placeholder hints, and a submit control by `type=submit` or a label such as `Sign in` or `登录`. Hidden, disabled and readonly controls are ignored. `usernameRef` is `null` on a password-only page. A form inside a cross-origin iframe is marked `iframe:true`; `secret_fill` refuses it and the page needs `handoff`. Forms are sorted by confidence; if the top two are within `0.1`, the call fails with `LOGIN_FORM_AMBIGUOUS` (409) and returns no candidate refs. A page with no visible password field fails with `LOGIN_FORM_NOT_FOUND` (404). The refs belong to `snapshotId`; pass it to `login_result` so the comparison uses the exact form that was filled.
+
+`tab_ferre_login_result` polls that form and classifies the outcome. `timeoutMs` defaults to 8000 and is capped at 20000; the interval is 250 ms.
+
+| Result | Conditions |
+| :-- | :-- |
+| `challenge` | a bot-check marker is visible (captcha, slider, OTP, rate limit or locked account); `challenge` carries `tier` and `kinds` |
+| `success` | the password field is gone AND either the URL changed or the original form is gone |
+| `failed` | the password field is still present AND a visible alert or generic failure text appeared |
+| `unconfirmed` | the timeout expired with none of the above; `signals` contains `timeout` and, when still present, `password_field_present` |
+
+The result is `{result, signals, url, challenge}`. A URL change alone is never success, welcome text is never success, and `failed` is reported once without an automatic retry. Pass `snapshotId` from `tab_ferre_login`; an unknown or replaced id returns `STALE_REF` (409) before any poll. The challenge check runs first, so a challenge page wins over a missing password field.
+
 ## Environment variables
 
 | Variable | Default | Purpose |
