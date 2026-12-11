@@ -4,6 +4,7 @@ import { JSDOM } from 'jsdom';
 import { NativePage, sanitizeUrl, sensitiveQueryParam, extensionRedactionKeys } from '../extension/native-page.js';
 import { redactUrl, redactionKeys, sensitiveKey } from '../src/redact.js';
 import { cdpFixture } from './cdp-fixture.js';
+import { codeFor, codes } from '../extension/errors.js';
 
 function fixture(context, html, origin = 'https://fixture.test') {
   const dom = new JSDOM(`<title>Fixture</title><main>${html}</main>`, { url:origin, runScripts:'outside-only' });
@@ -261,7 +262,7 @@ test('snapshot href/src stay within the 64 KiB budget and report linksTruncated'
 // AC3.1/AC3.4: one DOM.describeNode per ref replaces resolveNode+callFunctionOn+releaseObject.
 // The counts are asserted, not just the values, so a regression back to the three-call path
 // fails here even though every href would still be correct.
-test('snapshot include costs one DOM.describeNode per link and leaves the plain snapshot at four', async context => {
+test('snapshot include costs one DOM.describeNode per link and leaves the plain snapshot at two', async context => {
   const anchors = Array.from({ length:200 }, (_, index) => `<a href="/n${index}">Note ${index}</a>`).join('');
   const f = fixture(context, anchors);
   const snap = await f.page.snapshot(f.identity(), true, { include:['href'] });
@@ -282,11 +283,79 @@ test('snapshot include costs one DOM.describeNode per link and leaves the plain 
     'no per-node resolveNode is left behind');
   assert.equal(f.cdp.calls.filter(call => call.method === 'Runtime.callFunctionOn').length, 1,
     'the only callFunctionOn is the challenge probe');
-  assert.equal(f.cdp.calls.filter(call => call.method === 'Runtime.releaseObject').length, 1);
+  // The page's `globalThis` handle outlives the snapshot, so there is nothing to release here.
+  assert.equal(f.cdp.calls.filter(call => call.method === 'Runtime.releaseObject').length, 0);
   f.cdp.calls.length = 0;
   const plain = await f.page.snapshot(f.identity(), true, {});
-  assert.equal(f.cdp.calls.length, 4, 'a same-document snapshot reuses the frame tree and keeps four calls');
+  assert.equal(f.cdp.calls.length, 2, 'a same-document snapshot reuses the frame tree and the global handle');
+  assert.equal(f.cdp.calls.filter(call => call.method === 'Runtime.evaluate').length, 0,
+    'the cached globalThis handle saves the evaluate round trip');
   assert.ok(plain.nodes.every(node => node.href === undefined));
+});
+
+test('a document change drops the cached global handle instead of leaking it', async context => {
+  const f = fixture(context, '<button>Read</button>');
+  await f.page.snapshot(f.identity(), true, {});
+  assert.equal(f.cdp.calls.filter(call => call.method === 'Runtime.evaluate').length, 1);
+  f.cdp.calls.length = 0;
+  f.state.document = 'document-2';
+  await f.page.snapshot(f.identity(), true, {});
+  assert.equal(f.cdp.calls.filter(call => call.method === 'Runtime.releaseObject').length, 1,
+    'the handle belonged to the old context and is released, not leaked');
+  assert.equal(f.cdp.calls.filter(call => call.method === 'Runtime.evaluate').length, 1,
+    'the released handle is re-acquired on demand, once per context');
+});
+
+test('a context that dies before the call is reported as a document change', async context => {
+  const f = fixture(context, '<button>Read</button>');
+  let dead = false;
+  const send = async (method, args) => {
+    if (method === 'Runtime.evaluate' && args.expression === 'globalThis' && !dead) {
+      dead = true;
+      throw new Error('Cannot find context with specified id');
+    }
+    return f.cdp.send(method, args);
+  };
+  const page = new NativePage(send, f.verify, f.win.location.origin);
+  await assert.rejects(page.snapshot(f.identity(), true, {}), error => {
+    assert.match(error.message, /Document changed/);
+    assert.equal(codeFor(error), codes.DOCUMENT_CHANGED, 'the caller is told to retake a snapshot');
+    return true;
+  });
+});
+
+test('a handle that keeps failing surfaces the error after one retry', async context => {
+  const f = fixture(context, '<button>Read</button>');
+  let attempts = 0;
+  const send = async (method, args) => {
+    if (method === 'Runtime.callFunctionOn') {
+      attempts++;
+      throw new Error('Could not find object with given id');
+    }
+    return f.cdp.send(method, args);
+  };
+  const page = new NativePage(send, f.verify, f.win.location.origin);
+  await assert.rejects(page.snapshot(f.identity(), true, {}), /Document changed/);
+  assert.equal(attempts, 2, 'bounded to one retry, not a loop');
+});
+
+test('a cached global handle that died with its context is resolved once more', async context => {
+  const f = fixture(context, '<button>Read</button>');
+  let failed = false, attempts = 0;
+  const send = async (method, args) => {
+    if (method === 'Runtime.callFunctionOn') attempts++;
+    if (method === 'Runtime.callFunctionOn' && !failed) {
+      failed = true;
+      throw new Error('Protocol error (Runtime.callFunctionOn): Could not find object with given id');
+    }
+    return f.cdp.send(method, args);
+  };
+  const page = new NativePage(send, f.verify, f.win.location.origin);
+  const snap = await page.snapshot(f.identity(), true, {});
+  assert.ok(snap.nodes.some(node => node.name === 'Read'));
+  assert.equal(f.cdp.calls.filter(call => call.method === 'Runtime.evaluate').length, 2,
+    'the dead handle is replaced by a fresh globalThis, then the call is retried');
+  assert.equal(attempts, 2, 'the failed call is retried once, not reported to the caller');
 });
 
 // The fixture must answer like the browser, not like the implementation. Chrome's generated

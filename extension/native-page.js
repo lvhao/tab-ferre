@@ -1370,6 +1370,7 @@ export class NativePage {
   #framesDirty = true;
   #framesVersion = 0;
   #objects = new Map();
+  #globals = new Map();
   #objectGroup;
   #topFrame;
   #selectedFrame;
@@ -1459,6 +1460,8 @@ export class NativePage {
     this.#topContext = top.context;
     this.#topUrl = top.url;
     this.#framesDirty = version !== this.#framesVersion;
+    // Contexts of dropped frames are gone; keep the handles of the frames that survived.
+    await this.#releaseGlobals(new Set([...frames.values()].map(frame => frame.context)));
   }
   // Frame discovery is authoritative until a frame event, a document change or a failed frame
   // AX read says otherwise; there is no TTL, because a TTL would refresh trees that events
@@ -1481,6 +1484,7 @@ export class NativePage {
     if (changed) {
       this.#refs.clear();
       await this.#releaseObjects();
+      await this.#releaseGlobals();
       this.#document = undefined;
       this.#selectedFrame = undefined;
     } else if (!this.#framesDirty) {
@@ -1726,24 +1730,62 @@ export class NativePage {
     };
     return this.#viewport;
   }
-  async #callGlobal(fn, args = [], context = this.#topContext) {
-    const global = await this.#send('Runtime.evaluate', {
-      expression: 'globalThis', ...(context !== undefined && { contextId: context })
-    });
+  // `globalThis` is one handle per execution context, so resolving and releasing it around
+  // every call cost two extra round trips on the observation path (snapshot, read, extract,
+  // status). The handle lives as long as its context, so it is cached per context and dropped
+  // when the document changes or frame discovery replaces the context.
+  async #globalObject(context) {
+    const cached = this.#globals.get(context);
+    if (cached) return cached;
+    let global;
+    try {
+      global = await this.#send('Runtime.evaluate', {
+        expression: 'globalThis', ...(context !== undefined && { contextId: context })
+      });
+    } catch (error) {
+      throw this.#lostContext(error) ?? error;
+    }
     const objectId = global.result?.objectId;
     if (!objectId) throw new Error('Page context is unavailable');
-    try {
-      const result = await this.#send('Runtime.callFunctionOn', {
-        objectId, functionDeclaration: fn.toString(),
-        arguments: args.map(value => ({ value })), returnByValue: true, awaitPromise: true
-      });
+    this.#globals.set(context, objectId);
+    return objectId;
+  }
+  // A context that dies between `#verify` and the call (navigation, closed frame), and a cached
+  // handle whose context died, both mean the snapshot the caller holds is gone. Reporting that
+  // as a document change lets the caller retake a snapshot instead of failing on a raw CDP error.
+  #lostContext(error) {
+    return /Cannot find context|Execution context was destroyed|Cannot find object|Could not find object/i
+      .test(String(error?.message ?? error)) ? new Error('Document changed; take a fresh snapshot') : undefined;
+  }
+  async #releaseGlobals(keep) {
+    for (const [context, objectId] of this.#globals) {
+      if (keep?.has(context)) continue;
+      this.#globals.delete(context);
+      await this.#send('Runtime.releaseObject', { objectId }).catch(() => {});
+    }
+  }
+  async #callGlobal(fn, args = [], context = this.#topContext) {
+    for (let attempt = 1; ; attempt++) {
+      const objectId = await this.#globalObject(context);
+      let result;
+      try {
+        result = await this.#send('Runtime.callFunctionOn', {
+          objectId, functionDeclaration: fn.toString(),
+          arguments: args.map(value => ({ value })), returnByValue: true, awaitPromise: true
+        });
+      } catch (error) {
+        // A cached handle dies with its context. Resolve a fresh one once, then report.
+        if (attempt === 1 && this.#globals.get(context) === objectId) {
+          this.#globals.delete(context);
+          continue;
+        }
+        throw this.#lostContext(error) ?? error;
+      }
       if (result.exceptionDetails) {
         const description = result.exceptionDetails.exception?.description || result.exceptionDetails.text || 'Page inspection failed';
         throw new Error(description.split('\n')[0].replace(/^(?:\w*Error):\s*/, ''));
       }
       return result.result.value;
-    } finally {
-      await this.#send('Runtime.releaseObject', { objectId }).catch(() => {});
     }
   }
   async #entry(identity, ref, { allowDisabled = false, allowIgnored = false } = {}) {
