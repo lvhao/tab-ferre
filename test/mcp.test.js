@@ -32,6 +32,7 @@ const args = {
   click: { session: id, ref: 'r1' }, tap: { session: id, ref: 'r1' },
   dblclick: { session: id, ref: 'r1' },
   fill: { session: id, ref: 'r1', text: 'x' }, type: { session: id, ref: 'r1', text: 'x' },
+  secret_fill: { session: id, ref: 'r1', grantId: 'g_1' },
   press: { session: id, key: 'Enter' },
   keyboard: { session: id, mode: 'type', text: 'x' },
   hover: { session: id, ref: 'r1' }, focus: { session: id, ref: 'r1' },
@@ -76,7 +77,7 @@ test('AC-4.3 help lists tools, returns full details and never contacts the host'
   const listing = await callTool(active, invoke, 'tab_ferre_help');
   const listed = JSON.parse(listing.content[0].text).tools;
   assert.equal(listed.length, allTools.length);
-  assert.equal(allTools.length, 54);
+  assert.equal(allTools.length, 55);
   assert.ok(listed.some(item => item.name === 'tab_ferre_help'));
   assert.deepEqual(listed.map(item => item.name), allTools.map(item => item.name));
   assert.ok(listed.every(item => typeof item.summary === 'string' && !('inputSchema' in item)));
@@ -166,10 +167,10 @@ test('the core profile keeps help and is a strict subset of full', () => {
   const full = toolList('full');
   assert.equal(core[0].name, 'tab_ferre_help');
   assert.equal(full[0].name, 'tab_ferre_help');
-  assert.equal(core.length, 40);
+  assert.equal(core.length, 41);
   assert.ok(core.some(item => item.name === 'tab_ferre_run'));
   assert.ok(core.some(item => item.name === 'tab_ferre_workflow'));
   assert.ok(!core.some(item => item.name === 'tab_ferre_pdf'));
   assert.ok(core.every(item => full.some(other => other.name === item.name)));
-  assert.deepEqual(Object.keys(inputs).length, 39);
+  assert.deepEqual(Object.keys(inputs).length, 40);
 });

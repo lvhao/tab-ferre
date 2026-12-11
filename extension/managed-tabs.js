@@ -86,6 +86,9 @@ export class ManagedTabs {
   #queues = new Map();
   #commands = new Map();
   #ownedDownloads = new Map();
+  // One-time fill tokens are consumed here, before any page work, so a replayed command can
+  // never reach the input even if the host retries the same message.
+  #fillTokens = new Map();
   #saving = Promise.resolve();
   #ready;
 
@@ -1271,6 +1274,27 @@ export class ManagedTabs {
       try { if (new URL(referrer).origin !== entry.origin) referrer = `${entry.origin}/`; }
       catch { referrer = `${entry.origin}/`; }
       return { newTabUrl:target.href, referrer };
+    }
+    if (action === 'secret_fill') {
+      const token = typeof args.fillToken === 'string' ? args.fillToken : '';
+      if (!token) throw new TabError(codes.AUTH_TOKEN_EXPIRED, 'Missing one-time fill token');
+      const stamp = Date.now();
+      // Judge the presented token before pruning anything: an expired token must fail as
+      // invalid, not be deleted and then mistaken for a brand-new one (which would fill twice).
+      const known = this.#fillTokens.get(token);
+      if (known && known.expiresAt <= stamp) {
+        this.#fillTokens.delete(token);
+        throw new TabError(codes.AUTH_TOKEN_EXPIRED, 'Fill token has expired');
+      }
+      for (const [key, entry] of this.#fillTokens)
+        if (entry.expiresAt <= stamp) this.#fillTokens.delete(key);
+      if (known && known.session === id)
+        throw new TabError(codes.AUTH_TOKEN_EXPIRED, 'Fill token was already used');
+      if (known) throw new TabError(codes.AUTH_TOKEN_EXPIRED, 'Fill token belongs to another session');
+      this.#fillTokens.set(token, { session: id, expiresAt: stamp + 30_000 });
+      // The entry stays until its TTL so a replay inside the window is refused, not silently
+      // treated as a fresh token; expired entries are pruned by the next fill.
+      return this.#withInput(entry, () => { this.#dispatch(id); return page.secretFill(identity, args); });
     }
     if (!elementActions.has(action)) throw new TabError(codes.UNKNOWN_ACTION, 'Unknown tab action');
     const settle = args.settle !== false && settleActions.has(action);

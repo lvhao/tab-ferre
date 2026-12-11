@@ -4,6 +4,7 @@ import {
   forEachMaxItems, forEachMaxSteps, maxSteps, normalizeSteps, runSteps
 } from '../src/batch.js';
 import { toolList } from '../src/mcp.js';
+import { codes } from '../src/errors.js';
 
 test('batch steps are validated against the action catalog', () => {
   assert.throws(() => normalizeSteps([]), /1-20/);
@@ -13,6 +14,20 @@ test('batch steps are validated against the action catalog', () => {
   assert.throws(() => normalizeSteps([{ action: 'screenshot' }]), /Unsupported step/);
   assert.throws(() => normalizeSteps([{ action: 'click', args: {} }]), /Invalid ref/);
   assert.deepEqual(normalizeSteps([{ action: 'read' }]), [{ action: 'read', args: {} }]);
+});
+
+test('secret_fill cannot be hidden inside run or for_each steps', () => {
+  assert.throws(
+    () => normalizeSteps([{ action: 'secret_fill', args: { ref: 'e1', grantId: 'g_1' } }]),
+    error => error.code === codes.INVALID_ARGS
+  );
+  assert.throws(
+    () => normalizeSteps([{ action: 'for_each', args: {
+      role: 'button', name: '*',
+      steps: [{ action: 'secret_fill', args: { grantId: 'g_1' } }]
+    } }]),
+    error => error.code === codes.INVALID_ARGS
+  );
 });
 
 test('batch execution stops at the first failure and keeps partial results', async () => {

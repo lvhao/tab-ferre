@@ -219,6 +219,20 @@ MCP 进程会定时发送 owner 心跳，并在 stdin 结束或进程正常退�
 - 已知限制：macOS 的 `security` CLI 只接受命令行参数形式的口令，因此首次写入的那一瞬间主密钥可能出现在 `ps` 里。用户密码本身永远不走 argv，只进 `vault.enc`。
 - 无图形界面的 CI 没有解锁的登录钥匙串。测试应注入 `memory` 后端而不是调用真实后端；这类机器上的生产宿主会如实报告 `vaultReady:false`。
 
+### 敏感字段填充
+
+`tab_ferre_secret_fill` 用 grant 填充密码框；它与通用 `fill` 分开，secret 不会经过普通文本填充路径。
+
+| 参数 | 含义 |
+| :-- | :-- |
+| `session`、`ref` | 活动会话，以及 `snapshot` 给出的、位于会话 origin 上的 `INPUT[type=password]` ref |
+| `grantId` | 与标签页 origin 完全一致的 grant |
+| `submit` | 默认 `false`；为 `true` 时填充后按 Enter |
+
+宿主先核对 grant 与标签页 origin，再生成一次性 `fillToken`（30 秒，绑定 session/ref/grant）；扩展在碰页面前消费该 token。返回 `{filled, submitted, ref, origin, challenge}`，其中 `challenge` 为 `{tier, kinds}`，没有检测到风控标记时 `tier` 为 0。secret 不会出现在返回值、日志、审计或归档里。只读或禁用的密码框在输入前就被拒绝；填充后还会读回值长度，字段吞掉按键时按失败返回，而不是假成功。失败不自动重试，`STALE_REF`、`SETTLE_TIMEOUT` 原样返回；iframe 内的密码框返回 `AUTH_FRAME_UNSUPPORTED`，需要改用 `handoff`。`secret_fill` 不能作为 `run` 或 `for_each` 的步骤（`INVALID_ARGS`）。
+
+`set setting: "credentials"` 仍然保留，用于旧的页面级凭据路径，但已废弃，使用时会审计 `deprecated_credentials_path`；新流程用 `tab_ferre_auth` + `tab_ferre_secret_fill`。
+
 ## 环境变量
 
 | 变量 | 默认 | 作用 |

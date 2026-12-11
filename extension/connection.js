@@ -50,6 +50,9 @@ export function connectExtension(chrome, {
     } catch (error) {
       if (port) port.postMessage({
         type: 'result', id: message.id, error: error.message, code: codeFor(error),
+        // Protocol details such as a challenge tier/kinds ride with the error; the host
+        // redacts them again before they reach a client.
+        ...(error?.details !== undefined ? { details: error.details } : {}),
         // Present only when the extension knows: absent means the action's fate is unknown,
         // and the host keeps that conservative rather than guessing it was safe to retry.
         ...(typeof error?.dispatched === 'boolean' ? { dispatched: error.dispatched } : {})

@@ -475,6 +475,17 @@ export function redactText(value) {
   catch { return REDACTED; }
 }
 
+// The secret_fill context carries one plaintext value in a command payload. General redaction
+// leaves `value=` alone (it is a common, harmless assignment), so the fill path scrubs those
+// assignments explicitly before the text can reach an error message, a log or a result.
+const secretFillAssignment = /\b(value|password|secret)\s*=\s*(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi;
+export function redactSecretFill(value) {
+  let text;
+  try { text = typeof value === 'string' ? value : String(value ?? ''); }
+  catch { return REDACTED; }
+  return redactText(text).replace(secretFillAssignment, (match, key) => `${key}=${REDACTED}`);
+}
+
 function setOwn(target, key, value) {
   Object.defineProperty(target, key, {
     value, enumerable: true, writable: true, configurable: true

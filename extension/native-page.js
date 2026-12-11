@@ -1,4 +1,4 @@
-import { codes, TabError } from './errors.js';
+import { codeFor, codes, TabError } from './errors.js';
 import { isHighRisk } from './policy.js';
 import { NativeInput } from './input.js';
 import { createRhythm } from './humanize.js';
@@ -390,6 +390,32 @@ async function elementAction(action, args, origin) {
       if (typeof locator[key] === 'string') matches[key] = equal(values[key], locator[key]);
     }
     return { matches, values };
+  }
+
+  if (action === 'secret_guard') {
+    ensureEnabled();
+    // Only a top-frame password input may receive a vault secret. The host already matched
+    // the grant to the tab origin; this check is about the element itself.
+    if (node.tagName !== 'INPUT' || String(node.type || '').toLowerCase() !== 'password')
+      throw new Error('Sensitive input requires human control');
+    if (!node.isConnected) throw new Error('Stale or disabled ref; take a fresh snapshot');
+    if (node.readOnly === true || node.disabled === true || isDisabled())
+      throw new Error('Sensitive input is read-only or disabled');
+    return { ok: true, length: String(node.value ?? '').length };
+  }
+
+  if (action === 'secret_clear') {
+    ensureEnabled();
+    if (node.tagName !== 'INPUT' || String(node.type || '').toLowerCase() !== 'password')
+      throw new Error('Sensitive input requires human control');
+    if (!node.isConnected) throw new Error('Stale or disabled ref; take a fresh snapshot');
+    if (node.readOnly === true || node.disabled === true || isDisabled())
+      throw new Error('Sensitive input is read-only or disabled');
+    // Clear through the prototype setter so a page override cannot veto the reset; the
+    // secret itself never comes back out, only its length for the read-back check.
+    Object.getOwnPropertyDescriptor(win.HTMLInputElement.prototype, 'value').set.call(node, '');
+    dispatchInput();
+    return { ok: true, length: 0 };
   }
 
   if (action === 'guard') {
@@ -1827,6 +1853,49 @@ export class NativePage {
         return;
       throw error;
     }
+  }
+  async secretFill(identity, args = {}) {
+    await this.#prepare(identity);
+    const entry = await this.#entry(identity, args.ref);
+    // Cross-origin iframes cannot be driven with native input, and posting a secret into one
+    // would hand it to an untrusted frame. Leave that page to the human instead.
+    if (entry.frame !== this.#topFrame)
+      throw new TabError(codes.AUTH_FRAME_UNSUPPORTED, 'Password fields inside frames require handoff');
+    if (entry.origin !== this.#origin)
+      throw new TabError(codes.ORIGIN_MISMATCH, 'Element is outside the approved origin');
+    const value = typeof args.value === 'string' ? args.value : '';
+    args.value = '';
+    if (!value) throw new TabError(codes.INVALID_REQUEST, 'A secret value is required');
+    await this.#verify(identity);
+    const guard = async () => {
+      try { return await this.#callElement(entry, 'secret_guard'); }
+      catch (error) { throw new TabError(codeFor(error), error.message); }
+    };
+    await guard();
+    try { await this.#callElement(entry, 'secret_clear'); }
+    catch (error) { throw new TabError(codeFor(error), error.message); }
+    await this.#callElement(entry, 'focus');
+    let typed;
+    try { typed = await this.#inputs.type(value, { natural: true }); }
+    catch { throw new TabError(codes.ACTION_FAILED, 'The password field did not accept the secret'); }
+    if (!typed) throw new TabError(codes.ACTION_FAILED, 'The password field did not accept the secret');
+    // Dispatched characters are not proof the field kept them: a readOnly or page-managed
+    // input can swallow the keystrokes. Read the length back (never the value) so the
+    // caller does not get filled:true for an unchanged field.
+    const after = await guard();
+    if (Number(after?.length) !== value.length)
+      throw new TabError(codes.ACTION_FAILED, 'The password field did not retain the secret');
+    let submitted = false;
+    if (args.submit === true) {
+      try { await this.#inputs.press('Enter', { natural: true }); }
+      catch { throw new TabError(codes.ACTION_FAILED, 'The password was filled but Enter could not be pressed'); }
+      submitted = true;
+    }
+    const reasons = await this.#callGlobal(pageChallenge, [false]).catch(() => []);
+    return {
+      filled: true, submitted,
+      ...(Array.isArray(reasons) && reasons.length ? { challenge: reasons } : {})
+    };
   }
   async act(identity, action, args = {}, options = {}) {
     const settle = options.settle === true;

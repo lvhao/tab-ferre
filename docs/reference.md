@@ -219,6 +219,20 @@ Lifecycle can be adjusted with environment variables: `TAB_FERRE_LEASE_MS` (abno
 - Known limitation: the macOS `security` CLI only accepts the secret as an argument, so the master key can briefly appear in `ps` during the single initial write. The user password never goes through argv; it only enters `vault.enc`.
 - Headless CI has no unlocked login keychain. Tests should inject the `memory` backend rather than calling the real one; a production host on such a machine reports `vaultReady:false`.
 
+### Sensitive field fill
+
+`tab_ferre_secret_fill` fills a password field from a grant. It is deliberately separate from `fill`, so a secret never travels through the generic text-fill path.
+
+| Argument | Meaning |
+| :-- | :-- |
+| `session`, `ref` | live session and a `snapshot` ref that resolves to `INPUT[type=password]` on the session origin |
+| `grantId` | a grant whose origin exactly matches the tab origin |
+| `submit` | defaults to `false`; when `true`, Enter is pressed after the fill |
+
+The host matches the grant to the tab origin before using it, then mints a one-time `fillToken` (30 s, bound to session/ref/grant) that the extension consumes before touching the page. The result is `{filled, submitted, ref, origin, challenge}`, where `challenge` is `{tier, kinds}` and `tier` is 0 when no bot-check markers are visible. The secret never appears in the result, logs, audit records or archives. A read-only or disabled field is refused before typing, and the fill only reports `filled` after reading the value length back, so a field that drops the keystrokes fails instead. Failures are not retried, so `STALE_REF` or `SETTLE_TIMEOUT` is reported as-is; a password inside a frame returns `AUTH_FRAME_UNSUPPORTED` and needs `handoff`. `secret_fill` cannot be used as a `run` or `for_each` step (`INVALID_ARGS`).
+
+`set setting: "credentials"` remains for the legacy page-level credential path but is deprecated and audited as `deprecated_credentials_path`; new work uses `tab_ferre_auth` + `tab_ferre_secret_fill`.
+
 ## Environment variables
 
 | Variable | Default | Purpose |

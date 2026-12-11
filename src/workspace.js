@@ -10,7 +10,8 @@ import {
   readManyProperties, redactUrl, sameOriginReferrer
 } from './many.js';
 import { moveInto, safeFilename, sessionDownloadDir } from './files.js';
-import { redactError, redactText } from './redact.js';
+import { redactError, redactSecretFill, redactText } from './redact.js';
+import { auditLog, hashUsername } from './auth/audit.js';
 import { createSafety } from './safety.js';
 
 const summary = ({ id, origin, name, mode, created, roundId, roundName, roundEnded, closedReason, axAt }) =>
@@ -164,9 +165,19 @@ function snapshotDelta(previous, current, snapshotId) {
 export function createWorkspace({
   archive, bridge, policy, now = () => Date.now(), home = null,
   sleep = delay => new Promise(resolve => setTimeout(resolve, delay)),
-  safety = createSafety({ now })
+  safety = createSafety({ now }), auth = null
 }) {
   const busy = new Set(), ending = new Set(), leases = new Map();
+  // One-time fill tokens live only in this process: the extension enforces single use and the
+  // 30s TTL, while the host keeps the binding so a token can never outlive the grant it came
+  // from or be reused after a failed call. Entries are removed in a finally block.
+  const fillTokens = new Map(), fillTokenTtlMs = 30_000;
+  const audit = auth?.auditPath ? auditLog({ path: auth.auditPath, now }) : null;
+  const recordAudit = entry => {
+    // A vault permission problem must not turn a completed fill into a failed one; the audit
+    // write is best-effort and never carries a secret or page content.
+    try { audit?.record(entry); } catch {}
+  };
   let reaping = false;
   // Host-wide open_many budget. Active tabs of every owner count toward it, and
   // `batchReserved` holds slots a batch has claimed but not yet backed with a session, so
@@ -650,6 +661,69 @@ export function createWorkspace({
     return session;
   }
 
+  // The secret only exists in the payload of one native command. It is never written to the
+  // session, the archive, an audit record or a result; the returned shape is rebuilt here so
+  // an extension field can never leak through.
+  async function secretFill(session, args, options = {}) {
+    if (typeof auth?.resolve !== 'function')
+      throw fail('Credential vault unavailable', 503, codes.AUTH_BACKEND_UNAVAILABLE);
+    let grant;
+    try {
+      grant = await auth.resolve(args.grantId);
+    } catch (error) {
+      recordAudit({
+        op: 'secret_fill', origin: session.origin, grantId: args.grantId,
+        result: 'failed', reason: error?.code || codes.AUTH_GRANT_MISSING
+      });
+      throw error;
+    }
+    if (grant?.grant?.origin !== session.origin) {
+      recordAudit({
+        op: 'secret_fill', origin: session.origin, grantId: args.grantId,
+        result: 'failed', reason: codes.AUTH_ORIGIN_MISMATCH
+      });
+      throw fail('Grant origin does not match the session origin', 403, codes.AUTH_ORIGIN_MISMATCH);
+    }
+    const fillToken = randomUUID();
+    fillTokens.set(fillToken, {
+      session: session.id, ref: args.ref, grantId: args.grantId, expiresAt: now() + fillTokenTtlMs
+    });
+    for (const [token, entry] of fillTokens)
+      if (entry.expiresAt <= now()) fillTokens.delete(token);
+    const payload = { ref: args.ref, value: grant.secret, submit: args.submit === true, fillToken };
+    try {
+      const result = await bridge.call(session.id, 'secret_fill', payload, {
+        ...(options.signal ? { signal: options.signal } : {}),
+        deadline: now() + (Number.isFinite(bridge.timeoutMs) ? bridge.timeoutMs : 20_000)
+      });
+      recordAudit({
+        op: 'secret_fill', origin: session.origin, grantId: args.grantId,
+        usernameHash: hashUsername(grant.grant.username), result: 'ok'
+      });
+      const reasons = Array.isArray(result?.challenge) ? result.challenge.map(String).slice(0, 8) : [];
+      return {
+        filled: result?.filled === true,
+        submitted: result?.submitted === true,
+        ref: args.ref,
+        origin: session.origin,
+        challenge: { tier: reasons.length ? 2 : 0, kinds: reasons }
+      };
+    } catch (error) {
+      recordAudit({
+        op: 'secret_fill', origin: session.origin, grantId: args.grantId,
+        usernameHash: grant.grant.username ? hashUsername(grant.grant.username) : undefined,
+        result: 'failed', reason: error?.code || codes.ACTION_FAILED
+      });
+      if (error && typeof error === 'object')
+        error.message = redactSecretFill(error.message).slice(0, 500);
+      throw error;
+    } finally {
+      payload.value = '';
+      grant.secret = '';
+      fillTokens.delete(fillToken);
+    }
+  }
+
   const workspace = {
     status,
     // Internal quota seam for the workflow scheduler: how many tabs the owner's current round
@@ -800,6 +874,9 @@ export function createWorkspace({
         throw fail('Session is busy; retry after observing it', 409, codes.TAB_BUSY);
       const exclusive = action !== 'handoff';
       if (exclusive) busy.add(id);
+      // The legacy page-level credential path stays for one release; its use is recorded so
+      // the migration off it is visible before v2 removes it.
+      const deprecatedCredentials = action === 'set' && args?.setting === 'credentials';
       try {
         // open, navigate, reload and a new-tab click are the navigation paths: they consume
         // pacing. back/forward stay out of the count (they only replay history).
@@ -811,7 +888,9 @@ export function createWorkspace({
         }
         const sent = action === 'download'
           ? await downloadSession(session, args, options)
-          : await callWithRetry(session, action, args, { signal: options.signal });
+          : action === 'secret_fill'
+            ? { value: await secretFill(session, args, options), attempt: 1 }
+            : await callWithRetry(session, action, args, { signal: options.signal });
         let result = sent.value;
         if (sent.attempt > 1) result = { ...result, retried: true };
         if (action === 'click' && args.new_tab) {
@@ -854,10 +933,17 @@ export function createWorkspace({
         if (action === 'console') session.console = args.clear ? [] : (result.console || []);
         if (action === 'errors') session.errors = args.clear ? [] : (result.errors || []);
         archive.log(session, action);
+        if (deprecatedCredentials)
+          recordAudit({ op: 'deprecated_credentials_path', origin: session.origin, result: 'ok' });
         if (session.mode === 'closed') archive.prune();
         return publicResult(action, args, result);
       } catch (error) {
         archive.log(session, action, 'failed');
+        if (deprecatedCredentials)
+          recordAudit({
+            op: 'deprecated_credentials_path', origin: session.origin,
+            result: 'failed', reason: error?.code || codes.ACTION_FAILED
+          });
         if (error.code === codes.CHALLENGE) {
           notifyChallenge(error, options.onChallenge);
           await stopAfterChallenge(session, error, { cleanupRemaining: options.cleanupRemaining });

@@ -11,6 +11,10 @@ export const codes = Object.freeze({
   HUMAN_CONTROL: 'HUMAN_CONTROL',
   CHALLENGE: 'CHALLENGE',
   ORIGIN_MISMATCH: 'ORIGIN_MISMATCH',
+  AUTH_ORIGIN_MISMATCH: 'AUTH_ORIGIN_MISMATCH',
+  AUTH_FRAME_UNSUPPORTED: 'AUTH_FRAME_UNSUPPORTED',
+  AUTH_TOKEN_EXPIRED: 'AUTH_TOKEN_EXPIRED',
+  SENSITIVE_FIELD_BLOCKED: 'SENSITIVE_FIELD_BLOCKED',
   DOCUMENT_LOADING: 'DOCUMENT_LOADING',
   DOCUMENT_CHANGED: 'DOCUMENT_CHANGED',
   STALE_REF: 'STALE_REF',
@@ -49,6 +53,7 @@ export function codeFor(error) {
   if (message.startsWith('Document loading')) return codes.DOCUMENT_LOADING;
   if (message.startsWith('Document changed')) return codes.DOCUMENT_CHANGED;
   if (message.startsWith('Stale or disabled ref')) return codes.STALE_REF;
+  if (message.startsWith('Sensitive input is read-only or disabled')) return codes.SENSITIVE_FIELD_BLOCKED;
   if (message.startsWith('Human has control')) return codes.HUMAN_CONTROL;
   // Clicking a download link or a file input cannot be completed by the agent; leave those
   // gestures to the human instead of reporting a generic action failure.

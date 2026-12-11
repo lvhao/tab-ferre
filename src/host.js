@@ -4,6 +4,7 @@ import { connect, createServer } from 'node:net';
 import { join } from 'node:path';
 import { setTimeout as wait } from 'node:timers/promises';
 import { Archive } from './archive.js';
+import { createAuthStore } from './auth/store.js';
 import { home, hostSocketPath, packageVersion, protocolVersion, root } from './config.js';
 import { codes, fail } from './errors.js';
 import { createFrameDecoder, encodeFrame } from './framing.js';
@@ -51,7 +52,10 @@ export async function nativeHost({
   };
   const bridge = new NativeBridge(event => workspace?.bridgeEvent(event), { timeoutMs: policy.commandMs, send: sendNative });
   const safety = createSafety({ now });
-  workspace = createWorkspace({ archive, bridge, policy, now, home, safety });
+  // The vault is host-only: the extension never reads it and only sees one resolved value per
+  // secret_fill command. Creating the store is lazy, so startup does not touch the keychain.
+  const auth = createAuthStore({ now });
+  workspace = createWorkspace({ archive, bridge, policy, now, home, safety, auth });
   const workflow = createWorkflow({ workspace, safety, now });
   // Retain run artifacts for seven days. Prune on host start as well as on every run write,
   // so an idle machine still drops expired artifacts without a new workflow.

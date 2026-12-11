@@ -41,7 +41,7 @@ const tool = (name, description, properties, detail) => {
   };
 };
 const runTool = tool('run',
-  'Run up to 20 sequential actions in one session, stopping at the first failure and returning partial results. A for_each step processes a list in one call: snapshot once, match role/name (exact=false is a case-insensitive substring, * is a wildcard), then run the steps per item with the item ref injected. Use waits for async panes.',
+  'Run up to 20 sequential actions in one session, stopping at the first failure with partial results. A for_each step snapshots once, matches role/name (exact=false is case-insensitive, * wildcard), then runs steps per item with its ref injected.',
   {
     session,
     steps: {
@@ -108,7 +108,7 @@ export const allTools = [
     'Open up to 10 same-origin tabs in one call with optional referrer and keep-live. Optional ramp batch sizes and batchPauseMs stagger the first waves. Round and browser quotas are checked before any tab opens; the host-wide batch budget (10 active tabs, shared with concurrent calls) is reserved before each open, and URLs that do not fit are returned as skipped=quota with partial=true instead of over-opening. On any open failure the call stops and closes the tabs it opened (cleanup=close_opened). High-risk sites require a same-origin referrer.'
   ),
   tool('workflow',
-    'Run one bounded declarative pipeline (max 32 fixed steps, no JavaScript) in its own round and return a digest with timings, counts, concurrency, peak tabs, navigations and errors. Steps: open, scroll, extract, open_batch, read_batch, close_batch, pause, assert. Variables are literal $names from earlier as fields. Pass async=true for long runs and fetch with workflow_status.',
+    'Run one bounded declarative pipeline (max 32 fixed steps, no JavaScript) in its own round; returns a digest with timings, counts, concurrency, peak tabs, navigations and errors. Pass async=true and fetch with workflow_status.',
     workflowProperties,
     'Run one bounded declarative pipeline (max 32 fixed steps, no JS or expressions) in its own dedicated round and return a digest with per-phase timings, counts, concurrency, peak tabs, navigations, detailNavigations, errors and partial reason. Step types: open, scroll, extract, open_batch, read_batch, close_batch, pause, assert. Variables are literal $names produced by earlier as fields; the run budget, optional per-step deadlines and the built-in safety governor are enforced. open_batch treats each batch as all-or-nothing: a failed open stops the rest of that batch and close_opened closes what it opened, while later batches still run; batchSize is optional and defaults to one full batch but is lowered to the round\'s remaining free tab slots (so a feed tab in the same round does not fail the batch on quota), and concurrency only sets the wave size inside a batch. Digests contain snippets only; full bodies are written to a local 7-day artifact with redacted URLs. Pass async:true to receive a runId immediately and fetch the digest later with tab_ferre_workflow_status; prefer async for long pipelines such as the 50-detail benchmark.'
   ),
@@ -140,7 +140,7 @@ export const allTools = [
 ];
 // Core keeps the everyday navigation, observation, form and round tools. Niche surfaces
 // (pointer primitives, iframe frames, keep-live, emulation, dialogs, diagnostics, PDF) stay in `full`.
-const coreNames = new Set(['help','open','round_end','list','inspect','run','snapshot','read','get','is','wait','find','click','dblclick','fill','type','press','hover','focus','check','uncheck','select','scroll','scrollintoview','navigate','back','forward','reload','screenshot','handoff','close','skills','run_skill','auth']
+const coreNames = new Set(['help','open','round_end','list','inspect','run','snapshot','read','get','is','wait','find','click','dblclick','fill','secret_fill','type','press','hover','focus','check','uncheck','select','scroll','scrollintoview','navigate','back','forward','reload','screenshot','handoff','close','skills','run_skill','auth']
   .map(name => `tab_ferre_${name}`));
 coreNames.add('tab_ferre_extract');
 // Multi-tab work stays one tool call, so the batch primitives belong to the core surface.

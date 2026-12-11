@@ -1,5 +1,6 @@
 import { inputs, selectorActions, validate, validateAction } from './actions.js';
 import { fail } from './config.js';
+import { codes } from './errors.js';
 
 export const maxSteps = 20;
 // Binary deliverables are returned through their own tools so a batch result stays JSON-sized.
@@ -42,6 +43,10 @@ function normalizeStep(step, index, nested = false) {
   }
   if (typeof action !== 'string' || !Object.hasOwn(inputs, action) || binary.has(action))
     throw fail(`Unsupported step ${index + 1}: ${action ?? 'missing action'}`);
+  // Sensitive fills are one-at-a-time and must stop on the first failure; a batch step would
+  // hide the grant check behind a loop and replay a fill token across iterations.
+  if (action === 'secret_fill')
+    throw fail(`Unsupported step ${index + 1}: ${action}`, 400, codes.INVALID_ARGS);
   if (nested && selectorActions.has(action) && args && typeof args === 'object' && !Array.isArray(args)) {
     if (args.ref === undefined) {
       // The loop supplies the current item's ref; validate everything else now so a bad

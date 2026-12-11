@@ -166,5 +166,5 @@ test('help exposes the auth schema and the core profile carries it', async () =>
 test('auth is not part of perform or the action inputs', async () => {
   const { inputs } = await import('../src/actions.js');
   assert.equal(Object.hasOwn(inputs, 'auth'), false);
-  assert.equal(Object.hasOwn(inputs, 'secret_fill'), false);
+  assert.equal(Object.hasOwn(inputs, 'secret_fill'), true);
 });

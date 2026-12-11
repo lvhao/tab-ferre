@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { codes, fail, statusFor } from './errors.js';
 import { protocolVersion } from './config.js';
-import { redactText } from './redact.js';
+import { redactDeep, redactText } from './redact.js';
 
 // Bridges the workspace to the extension over Chrome's native messaging channel. `ws` is the
 // connected port (null while the extension is offline); `info` and `error` describe its state.
@@ -63,6 +63,7 @@ export class NativeBridge {
       // The extension only sends this when it knows. Missing stays missing, so a timeout or a
       // dropped channel is never mistaken for a provably undispatched action.
       if (typeof message.dispatched === 'boolean') failure.dispatched = message.dispatched;
+      if (message.details !== undefined) failure.details = redactDeep(message.details);
       entry.reject(failure);
     } else {
       entry.resolve(message.value);
