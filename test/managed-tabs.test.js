@@ -889,6 +889,28 @@ test('settle: a navigation that started but has not committed is reported as pen
   assert.ok(Date.now() - started >= 600, `settle returned after ${Date.now() - started}ms`);
 });
 
+test('settle: a navigation that never commits is not reported as settled', async context => {
+  const { tabs,host,browserTab } = await fixture(context);
+  const snapshot = await tabs.execute('first','snapshot');
+  const update = host.chrome.tabs.update;
+  // A drip response keeps the old document on screen; the tab URL update never lands a commit.
+  host.chrome.tabs.update = async (id, options) => {
+    if (options?.url?.endsWith('/drip')) {
+      host.chrome.debugger.onEvent.fire({ tabId:id }, 'Page.frameStartedLoading', { frameId:'root' });
+      return browserTab;
+    }
+    return update(id, options);
+  };
+  context.after(() => { host.chrome.tabs.update = update; });
+  const started = Date.now();
+  const result = await tabs.execute('first','navigate',{ url:'https://fixture.test/drip', settleTimeout:650 });
+  assert.equal(result.ok, true);
+  assert.equal(result.settled, false);
+  assert.equal(result.navigationPending, true);
+  assert.equal(result.document, snapshot.document);
+  assert.ok(Date.now() - started >= 600, `settle returned after ${Date.now() - started}ms`);
+});
+
 test('settle: a cancelled navigation releases the pending guard', async context => {
   const { tabs,host,browserTab } = await fixture(context);
   const snapshot = await tabs.execute('first','snapshot');
