@@ -1037,16 +1037,36 @@ test('a failure before dispatch is marked retryable; a page failure is not', asy
   });
 });
 
-async function downloadRef(tabs, browserTab, { href = '/files/report.pdf', text = 'report', download = null } = {}) {
+async function downloadRef(tabs, browserTab, { href = '/files/report.pdf', text = 'report', download = null, session = 'first' } = {}) {
   const anchor = browserTab.dom.window.document.createElement('a');
   anchor.href = href;
   anchor.textContent = text;
   if (download !== null) anchor.setAttribute('download', download);
   browserTab.dom.window.document.querySelector('main').append(anchor);
-  const snapshot = await tabs.execute('first','snapshot');
+  const snapshot = await tabs.execute(session,'snapshot');
   return snapshot.nodes.find(node => node.role === 'link' && node.name === text).ref;
 }
+// Clicks a link the way an agent would, without settling: the cause window is what the test is
+// about, so the action must return immediately after the click.
+async function clickDownload(tabs, browserTab, { href = '/files/report.pdf', text = 'report', session = 'first' } = {}) {
+  const ref = await downloadRef(tabs, browserTab, { href, text, session });
+  const anchor = [...browserTab.dom.window.document.querySelectorAll('a')]
+    .find(node => node.textContent === text);
+  anchor.addEventListener('click', event => event.preventDefault());
+  await tabs.execute(session,'click',{ ref, settle:false });
+}
 const downloadCallsFor = (host, id) => host.downloads.calls.filter(call => call.args === id || call.args?.id === id);
+// A link only becomes evidence when the snapshot asks for hrefs, which is how an agent sees a
+// cross-origin download target it can never click (clicking one requires human control).
+async function linkedRef(tabs, browserTab, { href, text, session = 'first' }) {
+  const anchor = browserTab.dom.window.document.createElement('a');
+  anchor.href = href;
+  anchor.textContent = text;
+  browserTab.dom.window.document.querySelector('main').append(anchor);
+  const snapshot = await tabs.execute(session,'snapshot',{ include:['href'] });
+  const node = snapshot.nodes.find(item => item.role === 'link' && item.name === text);
+  return { ref:node?.ref, href:node?.href };
+}
 
 test('download: an explicit link starts one owned download and status reports progress', async context => {
   const { tabs,host,browserTab } = await fixture(context);
@@ -1156,32 +1176,176 @@ test('download_status: another session cannot read or cancel an owned id', async
   assert.equal(host.downloads.items.has(downloadId), true);
 });
 
-test('download guard: cancels page-started downloads in agent tabs, not human or unmanaged tabs', async context => {
-  const { tabs,host,browserTab } = await fixture(context);
-  const pageItem = host.downloads.create({ tabId:browserTab.id, url:'https://fixture.test/secret.bin' });
-  await until(() => !host.downloads.items.has(pageItem.id));
-  assert.deepEqual(downloadCallsFor(host,pageItem.id).map(call => call.method),
-    ['cancel','removeFile','erase']);
-
-  await tabs.execute('first','handoff');
-  const humanItem = host.downloads.create({ tabId:browserTab.id, url:'https://fixture.test/human.bin' });
-  const unmanaged = host.downloads.create({ tabId:999, url:'https://fixture.test/other.bin' });
+test('download guard: a person clicking inside an agent-origin iframe keeps the file', async context => {
+  const { tabs,host,events,browserTab } = await fixture(context);
+  // The agent tab has seen the link; under the old rule that alone was enough evidence.
+  await linkedRef(tabs,browserTab,{ href:'https://fixture.test/files/report.pdf', text:'report' });
+  // A person's page elsewhere embeds the agent's origin in an iframe. The click sends the agent
+  // page as the referrer, but nobody acted in the agent tab, so the download is not ours.
+  host.chrome.tabs.create({ url:'https://human.test/', active:false });
+  const item = host.downloads.create({ url:'https://fixture.test/files/report.pdf', referrer:'https://fixture.test/' });
   await new Promise(resolve => setTimeout(resolve, 25));
-  assert.equal(host.downloads.items.has(humanItem.id), true);
-  assert.equal(host.downloads.items.has(unmanaged.id), true);
-  assert.equal(downloadCallsFor(host,humanItem.id).length + downloadCallsFor(host,unmanaged.id).length, 0);
+  assert.equal(host.downloads.items.has(item.id), true);
+  assert.deepEqual(downloadCallsFor(host,item.id), []);
+  assert.equal(events.some(event => event.download?.action === 'blocked'), false);
+  // The blind spot stays visible: the request still names the agent session's origin.
+  const audit = events.find(event => event.download);
+  assert.equal(audit.download.action, 'unattributed');
+  assert.equal(audit.download.reason, 'unmatched_path');
+});
+
+test('download guard: an agent click on a same-origin attachment is blocked', async context => {
+  const { tabs,host,events,browserTab } = await fixture(context);
+  await clickDownload(tabs,browserTab);
+  const item = host.downloads.create({ url:'https://fixture.test/files/report.pdf', referrer:'https://fixture.test/' });
+  assert.equal('tabId' in item, false);
+  await until(() => !host.downloads.items.has(item.id));
+  assert.deepEqual(downloadCallsFor(host,item.id).map(call => call.method), ['cancel','removeFile','erase']);
+  const blocked = events.find(event => event.download?.action === 'blocked');
+  assert.deepEqual(blocked.download, { action:'blocked', origin:'https://fixture.test',
+    url:'https://fixture.test/files/report.pdf', reason:'cause' });
+  // The guard hands the tab back so later commands get HUMAN_CONTROL instead of continuing.
+  assert.equal((await tabs.inventory())[0].mode, 'human');
+});
+
+test('download guard: a click on a button explains a script-driven download', async context => {
+  const { tabs,host,events } = await fixture(context);
+  const button = (await tabs.execute('first','snapshot')).nodes.find(node => node.role === 'button');
+  await tabs.execute('first','click',{ ref:button.ref, settle:false });
+  const item = host.downloads.create({ url:'https://fixture.test/generated.csv', referrer:'https://fixture.test/' });
+  await until(() => !host.downloads.items.has(item.id));
+  assert.equal(events.find(event => event.download)?.download.reason, 'cause');
+});
+
+test('download guard: an Enter press on the page is a cause', async context => {
+  const { tabs,host,events } = await fixture(context);
+  await tabs.execute('first','press',{ key:'Enter', settle:false });
+  const item = host.downloads.create({ url:'https://fixture.test/submitted.pdf', referrer:'https://fixture.test/' });
+  await until(() => !host.downloads.items.has(item.id));
+  assert.equal(events.find(event => event.download)?.download.reason, 'cause');
+});
+
+test('download guard: a download after the cause window is passed and audited', async context => {
+  const { tabs,host,events,browserTab } = await fixture(context,{ downloadCauseMs:25 });
+  await clickDownload(tabs,browserTab);
+  // Three seconds in the real world, 25ms here: the action is outside the window by the time the
+  // download arrives, so the guard must prefer the person's file over an unprovable claim.
+  await new Promise(resolve => setTimeout(resolve, 40));
+  const item = host.downloads.create({ url:'https://fixture.test/files/report.pdf', referrer:'https://fixture.test/' });
+  await new Promise(resolve => setTimeout(resolve, 25));
+  assert.equal(host.downloads.items.has(item.id), true);
+  assert.deepEqual(downloadCallsFor(host,item.id), []);
+  const audit = events.find(event => event.download);
+  assert.equal(audit.download.action, 'unattributed');
+  assert.equal(audit.download.reason, 'unmatched_path');
+});
+
+test('download guard: a failed click leaves no cause behind', async context => {
+  const { tabs,host,events } = await fixture(context);
+  await assert.rejects(tabs.execute('first','click',{ ref:'missing-ref' }), error => error.code === 'STALE_REF');
+  const item = host.downloads.create({ url:'https://fixture.test/files/report.pdf', referrer:'https://fixture.test/' });
+  await new Promise(resolve => setTimeout(resolve, 25));
+  assert.equal(host.downloads.items.has(item.id), true);
+  assert.deepEqual(downloadCallsFor(host,item.id), []);
+  assert.equal(events.some(event => event.download?.action === 'blocked'), false);
 });
 
 test('download guard: two agent tabs downloading at once are both cleaned up', async context => {
   const { tabs,host } = await fixture(context);
+  await tabs.execute('first','navigate',{ url:'https://fixture.test/first' });
+  await clickDownload(tabs,[...host.tabs.values()][0],{ href:'https://fixture.test/a.bin', text:'a' });
   await tabs.execute('second','open',{ url:'https://fixture.test/second' });
-  const [firstTab,secondTab] = [...host.tabs.values()];
-  const first = host.downloads.create({ tabId:firstTab.id, url:'https://fixture.test/a.bin' });
-  const second = host.downloads.create({ tabId:secondTab.id, url:'https://fixture.test/b.bin' });
+  await clickDownload(tabs,[...host.tabs.values()].at(-1),{ href:'https://fixture.test/b.bin', text:'b', session:'second' });
+  const first = host.downloads.create({ url:'https://fixture.test/a.bin', referrer:'https://fixture.test/first' });
+  const second = host.downloads.create({ url:'https://fixture.test/b.bin', referrer:'https://fixture.test/second' });
   await until(() => !host.downloads.items.has(first.id) && !host.downloads.items.has(second.id));
   for (const item of [first,second])
     assert.deepEqual(downloadCallsFor(host,item.id).map(call => call.method),
       ['cancel','removeFile','erase']);
+});
+
+test('download guard: a human tab showing the same page keeps the download and is audited', async context => {
+  const { tabs,host,events } = await fixture(context);
+  await tabs.execute('second','open',{ url:'https://fixture.test/second' });
+  // A person's own tab on the very page the referrer names makes the source unprovable.
+  host.chrome.tabs.create({ url:'https://fixture.test/', active:false });
+  const item = host.downloads.create({ url:'https://fixture.test/ambiguous.bin', referrer:'https://fixture.test/' });
+  await new Promise(resolve => setTimeout(resolve, 25));
+  assert.equal(host.downloads.items.has(item.id), true);
+  assert.equal(downloadCallsFor(host,item.id).length, 0);
+  const audit = events.find(event => event.download);
+  assert.equal(audit.download.action, 'unattributed');
+  assert.equal(audit.download.reason, 'ambiguous_tab');
+  assert.equal(audit.download.origin, 'https://fixture.test');
+});
+
+test('download guard: an origin-only referrer from an agent page is passed but audited', async context => {
+  const { tabs,host,events } = await fixture(context);
+  await tabs.execute('first','close');
+  await tabs.execute('second','open',{ url:'https://fixture.test/second' });
+  // A stripped cross-origin referrer keeps the origin but not the path, so no tab matches.
+  const item = host.downloads.create({ url:'https://fixture.test/file?token=secret', referrer:'https://fixture.test/' });
+  await new Promise(resolve => setTimeout(resolve, 25));
+  assert.equal(host.downloads.items.has(item.id), true);
+  assert.equal(downloadCallsFor(host,item.id).length, 0);
+  const audit = events.find(event => event.download);
+  assert.equal(audit.download.action, 'unattributed');
+  assert.equal(audit.download.reason, 'unmatched_path');
+  assert.equal(audit.download.url, 'https://fixture.test/file?token=secret');
+});
+
+test('download guard: incognito downloads are never matched to a managed tab', async context => {
+  const { host } = await fixture(context);
+  const item = host.downloads.create({ url:'https://fixture.test/private.bin', referrer:'https://fixture.test/', incognito:true });
+  await new Promise(resolve => setTimeout(resolve, 25));
+  assert.equal(host.downloads.items.has(item.id), true);
+  assert.equal(downloadCallsFor(host,item.id).length, 0);
+});
+
+test('download guard: a person downloading cross-origin keeps the file', async context => {
+  const { tabs,host,events } = await fixture(context);
+  // The agent tab sits on the site root; a person's tab is elsewhere on the same site and
+  // downloads from another origin, so the browser sends only the site origin as the referrer.
+  host.chrome.tabs.create({ url:'https://fixture.test/other', active:false });
+  const item = host.downloads.create({ url:'https://downloads-b.test/file.zip', referrer:'https://fixture.test/' });
+  await new Promise(resolve => setTimeout(resolve, 25));
+  assert.equal(host.downloads.items.has(item.id), true);
+  assert.deepEqual(downloadCallsFor(host,item.id), []);
+  assert.equal(events.some(event => event.download?.action === 'blocked'), false);
+});
+
+test('download guard: an agent click cannot claim a file from another site', async context => {
+  const { tabs,host,events,browserTab } = await fixture(context);
+  await clickDownload(tabs,browserTab);
+  // The referrer names the agent page, but the file's origin is elsewhere, which a click on the
+  // agent's page cannot explain.
+  const item = host.downloads.create({ url:'https://downloads-b.test/file.zip', referrer:'https://fixture.test/' });
+  await new Promise(resolve => setTimeout(resolve, 25));
+  assert.equal(host.downloads.items.has(item.id), true);
+  assert.deepEqual(downloadCallsFor(host,item.id), []);
+  assert.equal(events.some(event => event.download?.action === 'blocked'), false);
+  assert.equal(events.find(event => event.download)?.download.reason, 'unmatched_path');
+});
+
+test('download guard: a click explains a blob download with no comparable origin', async context => {
+  const { tabs,host,events,browserTab } = await fixture(context);
+  await clickDownload(tabs,browserTab);
+  const item = host.downloads.create({ url:'blob:https://fixture.test/2f0c4e6a', referrer:'https://fixture.test/' });
+  await until(() => !host.downloads.items.has(item.id));
+  const blocked = events.find(event => event.download?.action === 'blocked');
+  assert.deepEqual(blocked.download, { action:'blocked', origin:'https://fixture.test',
+    url:'blob:https://fixture.test/2f0c4e6a', reason:'cause' });
+});
+
+test('download guard: a person on another page of the same site keeps the file', async context => {
+  const { tabs,host,events } = await fixture(context);
+  await tabs.execute('first','navigate',{ url:'https://fixture.test/files' });
+  host.chrome.tabs.create({ url:'https://fixture.test/other', active:false });
+  const item = host.downloads.create({ url:'https://fixture.test/files/report.pdf', referrer:'https://fixture.test/other' });
+  await new Promise(resolve => setTimeout(resolve, 25));
+  assert.equal(host.downloads.items.has(item.id), true);
+  assert.deepEqual(downloadCallsFor(host,item.id), []);
+  assert.equal(events.some(event => event.download?.action === 'blocked'), false);
 });
 
 test('download: an extension without the downloads permission reports UNAVAILABLE before dispatch', async context => {

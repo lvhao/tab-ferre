@@ -46,8 +46,8 @@ export class Archive {
     writePrivate(join(path, 'state.json'), JSON.stringify(persisted(session)));
     this.#sessions.set(session.id, session);
   }
-  log(session, action, outcome = 'ok') {
-    session.logs.push({ at: Date.now(), action, outcome });
+  log(session, action, outcome = 'ok', details) {
+    session.logs.push({ at: Date.now(), action, outcome, ...(details ? { details } : {}) });
     session.logs = session.logs.slice(-300);
     this.save(session);
   }

@@ -12,8 +12,8 @@ function memoryArchive() {
     get(id) { return sessions.get(id); },
     all() { return [...sessions.values()]; },
     save(session) { sessions.set(session.id, session); },
-    log(session, action, outcome = 'ok') {
-      session.logs.push({ at: 1, action, outcome });
+    log(session, action, outcome = 'ok', details) {
+      session.logs.push({ at: 1, action, outcome, ...(details ? { details } : {}) });
       this.save(session);
     },
     prune() {}
@@ -444,6 +444,28 @@ test('inventory reconciliation closes sessions the extension no longer holds', a
   const info = await workspace.inspect({ owner }, opened.id);
   assert.equal(info.mode, 'closed');
   assert.equal(info.closedReason, 'external');
+});
+
+test('download guard events are archived with the reason and a redacted url', async () => {
+  const { workspace, archive, now } = fixture();
+  const opened = await workspace.open(owner, { url: 'https://fixture.test/one', name: '轮次', new_round: true }, now());
+  workspace.bridgeEvent({ type: 'event', session: opened.id, mode: 'agent', download: {
+    action: 'blocked', origin: 'https://fixture.test',
+    url: 'https://fixture.test/file.bin?token=tok-secret', reason: 'referrer'
+  } });
+  const blocked = archive.get(opened.id).logs.find(entry => entry.action === 'download_blocked');
+  assert.equal(blocked.outcome, 'referrer');
+  assert.deepEqual(blocked.details, {
+    origin: 'https://fixture.test', url: 'https://fixture.test/file.bin?token=redacted'
+  });
+  assert.doesNotMatch(JSON.stringify(blocked), /tok-secret/);
+
+  workspace.bridgeEvent({ type: 'event', session: opened.id, mode: 'agent', download: {
+    action: 'unattributed', origin: 'https://fixture.test',
+    url: 'https://fixture.test/other.bin', reason: 'unmatched_path'
+  } });
+  const audit = archive.get(opened.id).logs.find(entry => entry.action === 'download_unattributed');
+  assert.equal(audit.outcome, 'unmatched_path');
 });
 
 test('closed and still-opening sessions do not report human control', async () => {

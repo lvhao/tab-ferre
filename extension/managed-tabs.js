@@ -29,7 +29,46 @@ const groupName = title => String(title || '')
   .trim();
 const groupWarning = (chrome, name) => localized(chrome, 'groupNeedsHuman', `✋ Needs you · ${name}`, [name]);
 const groupWarned = title => /^✋\s*(?:需要人工|Needs you)\s*·/.test(String(title || ''));
+// Chrome's DownloadItem has no tab id, so a page-started download is attributed causally: it
+// belongs to an agent tab only when that tab ran a click-like action within the last moments and
+// the request still names the page or link that action targeted. A static set of links is not
+// enough, because a person's page can embed an iframe from the agent's origin and click a link
+// there — it shares every URL while nobody in the agent tab acted.
+//
+// Origin plus path is narrow enough to avoid matching a different page on the same site, and
+// leaves query strings (which can carry tokens) out of the comparison.
+function downloadKey(value) {
+  try {
+    const url = new URL(String(value || ''));
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
+    return `${url.origin}${url.pathname}`;
+  } catch { return null; }
+}
+function downloadOrigin(value) {
+  try {
+    const url = new URL(String(value || ''));
+    return url.protocol === 'http:' || url.protocol === 'https:' ? url.origin : null;
+  } catch { return null; }
+}
+// A file the page builds in memory reaches the download as blob: (or data:); that form carries
+// no comparable path, so the recent action is the only evidence of which tab made it.
+function opaqueDownload(value) {
+  try {
+    const protocol = new URL(String(value || '')).protocol;
+    return protocol === 'blob:' || protocol === 'data:';
+  } catch { return false; }
+}
+const downloadCauseDefault = 2_000;
+// The window is short by design; the cap keeps one runaway click loop from retaining causes.
+const downloadCauseLimit = 16;
+function downloadCauseWindow(value) {
+  const ms = Number(value);
+  return Number.isFinite(ms) && ms >= 0 ? Math.min(Math.round(ms), 60_000) : downloadCauseDefault;
+}
 export const elementActions = new Set(['click','tap','dblclick','type','hover','focus','check','uncheck','drag','scrollintoview','fill','select']);
+// Actions whose click can start a download; Enter does too when it submits a form or follows a link.
+const downloadsCausedBy = new Set(['click','tap','dblclick']);
+const pressesEnter = key => String(key || '').split('+').at(-1) === 'Enter';
 // Actions that can start a navigation or a background round trip. Hover/focus/scroll change
 // nothing the next snapshot reads, so settling after them only adds latency.
 const settleActions = new Set(['click','tap','dblclick','type','fill','check','uncheck','select','drag','press','keyboard','navigate','back','forward','reload']);
@@ -91,11 +130,14 @@ export class ManagedTabs {
   #fillTokens = new Map();
   #saving = Promise.resolve();
   #ready;
+  #downloadCauseMs;
 
-  constructor(chrome, connection, { timeouts } = {}) {
+  constructor(chrome, connection, { timeouts, downloadCauseMs } = {}) {
     this.#chrome = chrome;
     this.#connection = connection;
     this.#timeouts = { ...commandTimeouts, ...timeouts };
+    this.#downloadCauseMs = downloadCauseWindow(
+      downloadCauseMs ?? globalThis.process?.env?.TAB_FERRE_DOWNLOAD_CAUSE_MS);
     this.#ready = this.#restore();
     this.#guardDownloads();
     chrome.tabs.onUpdated.addListener((tab, change) => {
@@ -167,7 +209,9 @@ export class ManagedTabs {
       } else if (method === 'Page.frameStoppedLoading') {
         if (!entry.topFrame || params.frameId === entry.topFrame) entry.navigationPendingAt = 0;
       } else if (method === 'Page.navigatedWithinDocument') {
-        if (!entry.topFrame || params.frameId === entry.topFrame) entry.navigationAt = Date.now();
+        if (!entry.topFrame || params.frameId === entry.topFrame) {
+          entry.navigationAt = Date.now();
+        }
         // pushState/replaceState do not reload the document, so the cached top URL would stay
         // stale until the next navigation without this event.
         entry.page?.syncDocumentUrl(params.frameId, text(params.url));
@@ -346,7 +390,9 @@ export class ManagedTabs {
         this.#sessions.has(entry.id) && work(entry));
     }).catch(() => {});
   }
-  #notify(entry) { this.#connection.notify({ type: 'event', session: entry.id, mode: entry.mode }); }
+  #notify(entry, extra) {
+    this.#connection.notify({ type: 'event', session: entry.id, mode: entry.mode, ...extra });
+  }
   #forget(entry) {
     entry.page = undefined;
     entry.attached = false;
@@ -373,14 +419,111 @@ export class ManagedTabs {
     try {
       const id = item?.id;
       if (!Number.isInteger(id) || id <= 0) return;
+      // Incognito downloads belong to a person's private window, never to a managed tab: #open
+      // refuses incognito windows, and matching a private tab by URL would be a false kill.
+      if (item.incognito === true) return;
       if (item.byExtensionId !== undefined && item.byExtensionId === this.#chrome.runtime?.id) return;
       if (this.#ownedDownloads.has(id)) return;
-      const tab = item.tabId;
-      if (!Number.isInteger(tab) || tab < 0) return;
-      const entry = [...this.#sessions.values()].find(candidate => candidate.tab === tab);
-      if (!entry || entry.mode !== 'agent') return;
-      await this.#discardDownload(this.#chrome.downloads, id);
+      // Chrome does not set tabId on a real click; keep it as a fast path in case a future
+      // revision adds it, but never require it.
+      if (Number.isInteger(item.tabId) && item.tabId >= 0) {
+        const entry = [...this.#sessions.values()].find(candidate => candidate.tab === item.tabId);
+        if (!entry || entry.mode !== 'agent') return;
+        await this.#blockDownload(entry, item, 'tab');
+        return;
+      }
+      await this.#attributeDownload(item);
     } catch {}
+  }
+  async #attributeDownload(item) {
+    // Without the tab list no ownership can be proved; letting the person keep the file is
+    // narrower than blocking every download while one agent tab happens to be open.
+    const tabs = await this.#chrome.tabs.query({}).catch(() => null);
+    if (!tabs) return;
+    const agents = new Map();
+    for (const entry of this.#sessions.values())
+      if (entry.mode === 'agent') agents.set(entry.tab, entry);
+    if (!agents.size) return;
+    const referrerKey = downloadKey(item.referrer);
+    const target = downloadOrigin(item.url) || downloadOrigin(item.finalUrl);
+    const inMemory = opaqueDownload(item.url) || opaqueDownload(item.finalUrl);
+    // Only an action still inside the window can explain this download. Causes of tabs that
+    // have since handed off to a person are pruned by their absence from `agents`.
+    const acted = new Map();
+    for (const tab of tabs) {
+      const entry = agents.get(tab.id);
+      if (!entry) continue;
+      const recent = this.#liveCauses(entry);
+      if (recent.length) acted.set(entry, { tab, recent });
+    }
+    const claimed = [];
+    for (const [entry, { tab, recent }] of acted) {
+      // The request must still name the page that acted: its current document, or the link or
+      // page the action targeted. Without that, a delayed or unrelated download is not ours.
+      const namesPage = Boolean(referrerKey) && (referrerKey === downloadKey(tab.url) ||
+        recent.some(cause => referrerKey === cause.url || referrerKey === cause.href));
+      if (!namesPage) continue;
+      // An agent click cannot explain a file from another site; a file the page built in memory
+      // has no comparable origin, so the action itself is the evidence.
+      if (!inMemory && target !== entry.origin) continue;
+      claimed.push(entry);
+    }
+    if (claimed.length === 1) return this.#blockDownload(claimed[0], item, 'cause');
+    if (claimed.length > 1) {
+      // Two agent tabs acted and both requests name one of them; the source is unprovable, so
+      // the person keeps the file and each session gets an audit line.
+      for (const entry of claimed) this.#auditDownload(entry, item, 'ambiguous_tab');
+      return;
+    }
+    // Nothing is proved: pass the file, and leave an audit trail when the request still names an
+    // agent session's origin, so the blind spot stays visible. A person may share that origin.
+    const origin = downloadOrigin(item.referrer) || target;
+    if (!origin) return;
+    const plausible = [...agents.values()].filter(entry => entry.origin === origin);
+    if (!plausible.length) return;
+    const shared = tabs.some(tab => !agents.has(tab.id) && downloadOrigin(tab.url) === origin);
+    for (const entry of plausible)
+      this.#auditDownload(entry, item, shared ? 'ambiguous_tab' : 'unmatched_path');
+  }
+  // Causes older than the window are dropped here rather than on a timer: the next action or
+  // download prunes what expired, so no clock keeps a service worker alive.
+  #liveCauses(entry) {
+    const cutoff = Date.now() - this.#downloadCauseMs;
+    const causes = entry.downloadCauses ||= [];
+    while (causes.length && causes[0].at < cutoff) causes.shift();
+    return causes;
+  }
+  // One line per click-like action: which tab acted, when, the link it targeted (same origin
+  // only), and the page it was on. This is the evidence a later download is judged against.
+  #recordDownloadCause(entry, { href = null, url = null } = {}) {
+    const causes = this.#liveCauses(entry);
+    const key = downloadKey(href);
+    const link = key && downloadOrigin(key) === entry.origin ? key : null;
+    const cause = { at: Date.now(), url: downloadKey(url), href: link };
+    causes.push(cause);
+    if (causes.length > downloadCauseLimit) causes.splice(0, causes.length - downloadCauseLimit);
+    return cause;
+  }
+  // A click that failed started no request, so its cause must not stand for the next two seconds.
+  #dropDownloadCause(entry, cause) {
+    const causes = entry.downloadCauses;
+    if (!causes?.length) return;
+    const index = causes.lastIndexOf(cause);
+    if (index >= 0) causes.splice(index, 1);
+  }
+  #auditDownload(entry, item, reason) {
+    this.#notify(entry, { download: { action:'unattributed', origin:entry.origin,
+      url:String(item.url || '').slice(0, 2_000), reason } });
+  }
+  async #blockDownload(entry, item, reason) {
+    await this.#discardDownload(this.#chrome.downloads, item.id);
+    const url = String(item.url || '').slice(0, 2_000);
+    this.#notify(entry, { download: {
+      action:'blocked', origin:downloadOrigin(url) || entry.origin, url, reason
+    } });
+    // A page-started download is a control boundary, not a failed action: hand the tab back so
+    // the person decides and later agent commands get HUMAN_CONTROL instead of continuing.
+    await this.#setMode(entry, 'human');
   }
   async #discardDownload(downloads, id) {
     if (!downloads) return;
@@ -615,6 +758,12 @@ export class ManagedTabs {
     );
     return entry.page;
   }
+  // The active page's URL, read from the tab itself so an in-page (pushState) navigation is
+  // included. A missing tab just leaves the cause without a page name.
+  async #tabUrl(entry) {
+    const tab = await this.#browser(entry).tabs.get(entry.tab).catch(() => null);
+    return tab?.url || null;
+  }
   // A session pins its rhythm to one seed, so a run can be replayed event for event. Each
   // stream derives its own generator from the session seed: pointer and keyboard draws stay
   // independent, and a different stream cannot shift the other's sequence.
@@ -749,6 +898,8 @@ export class ManagedTabs {
     ));
     const entry = { id, tab: tab.id, origin: target.origin, mode: 'agent', groupKey, keepLive, dialog:null,
       rhythmSeed: Number.isInteger(args.seed) ? args.seed : (typeof args.seed === 'string' && args.seed ? args.seed : randomSeed()),
+      // Click-like actions this tab took, newest last: the causal evidence for a download.
+      downloadCauses:[],
       console:[], errors:[], settings:{} };
     try {
       await this.#serial(`group:${window.id}`, async () => {
@@ -1242,8 +1393,17 @@ export class ManagedTabs {
     if (action === 'find') return this.#withInput(entry, () => { this.#dispatch(id); return this.#find(entry, identity, args); });
     if (action === 'press') {
       await this.#page(entry);
-      const result = await this.#withInput(entry, () => { this.#dispatch(id); return this.#inputs(entry).press(args.key, { natural: isHighRisk(entry.origin) }); });
-      return args.settle === false ? result : { ...result, ...(await this.#settle(entry, identity.document, args)) };
+      // Enter can submit a form or follow a focused link, which may start a download; record the
+      // action before the key so a later onCreated knows which tab acted.
+      const cause = pressesEnter(args.key)
+        ? this.#recordDownloadCause(entry, { url: await this.#tabUrl(entry) }) : null;
+      try {
+        const result = await this.#withInput(entry, () => { this.#dispatch(id); return this.#inputs(entry).press(args.key, { natural: isHighRisk(entry.origin) }); });
+        return args.settle === false ? result : { ...result, ...(await this.#settle(entry, identity.document, args)) };
+      } catch (error) {
+        if (cause) this.#dropDownloadCause(entry, cause);
+        throw error;
+      }
     }
     if (action === 'keyboard') {
       await this.#page(entry);
@@ -1258,7 +1418,10 @@ export class ManagedTabs {
     const page = await this.#page(entry);
     if (action === 'login') { this.#dispatch(id); return page.login(identity); }
     if (action === 'login_state') { this.#dispatch(id); return page.loginState(identity, args); }
-    if (action === 'snapshot') { this.#dispatch(id); return this.#withoutControls(entry, identity, () => page.snapshot(identity, true, args)); }
+    if (action === 'snapshot') {
+      this.#dispatch(id);
+      return this.#withoutControls(entry, identity, () => page.snapshot(identity, true, args));
+    }
     if (action === 'frame_main' && typeof page.frame === 'function') { this.#dispatch(id); return page.frame(identity, { main:true }); }
     if (action === 'frame' && typeof page.frame === 'function') { this.#dispatch(id); return page.frame(identity, args); }
     if (action === 'click' && args.new_tab) {
@@ -1300,9 +1463,23 @@ export class ManagedTabs {
     }
     if (!elementActions.has(action)) throw new TabError(codes.UNKNOWN_ACTION, 'Unknown tab action');
     const settle = args.settle !== false && settleActions.has(action);
-    const result = action === 'click'
-      ? await this.#withInput(entry, () => { this.#dispatch(id); return this.#withoutControls(entry, identity, () => page.act(identity, action, args, { settle })); })
-      : await this.#withInput(entry, () => { this.#dispatch(id); return page.act(identity, action, args, { settle }); });
-    return settle ? { ...result, ...(await this.#settle(entry, identity.document, args)) } : result;
+    // A click can start a download from a link or from script. Record the action and the page it
+    // happened on before dispatching it; the link, when there is one, sharpens the match. A click
+    // that fails leaves no cause behind.
+    let cause = null;
+    if (downloadsCausedBy.has(action)) {
+      const href = await page.get(identity, { kind:'attr', ref:args.ref, attribute:'href' })
+        .then(found => found?.value).catch(() => null);
+      cause = this.#recordDownloadCause(entry, { href, url: await this.#tabUrl(entry) });
+    }
+    try {
+      const result = action === 'click'
+        ? await this.#withInput(entry, () => { this.#dispatch(id); return this.#withoutControls(entry, identity, () => page.act(identity, action, args, { settle })); })
+        : await this.#withInput(entry, () => { this.#dispatch(id); return page.act(identity, action, args, { settle }); });
+      return settle ? { ...result, ...(await this.#settle(entry, identity.document, args)) } : result;
+    } catch (error) {
+      if (cause) this.#dropDownloadCause(entry, cause);
+      throw error;
+    }
   }
 }

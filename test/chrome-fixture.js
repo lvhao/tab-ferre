@@ -40,7 +40,13 @@ export function chromeFixture({ origin = extensionOrigin, downloads = true } = {
       state:spec.state ?? 'in_progress', bytesReceived:spec.bytesReceived ?? 0,
       totalBytes:spec.totalBytes ?? 1024, mime:spec.mime ?? 'application/octet-stream',
       danger:spec.danger ?? 'safe', paused:spec.paused ?? false, exists:spec.exists ?? true,
-      tabId:spec.tabId ?? -1, ...(spec.error ? { error:spec.error } : {})
+      ...(spec.error ? { error:spec.error } : {}),
+      // Real click-triggered downloads have no tabId (DownloadItem never exposed one), so the
+      // fixture omits it unless a test deliberately injects it to exercise the legacy path.
+      ...(spec.tabId !== undefined ? { tabId:spec.tabId } : {}),
+      ...(spec.referrer !== undefined ? { referrer:spec.referrer } : {}),
+      ...(spec.finalUrl !== undefined ? { finalUrl:spec.finalUrl } : {}),
+      ...(spec.incognito !== undefined ? { incognito:spec.incognito } : {})
     };
     if (spec.byExtensionId !== undefined) item.byExtensionId = spec.byExtensionId;
     downloadItems.set(id, item);
@@ -114,6 +120,9 @@ export function chromeFixture({ origin = extensionOrigin, downloads = true } = {
     permissions: { contains: async () => true, onRemoved: event() },
     tabs: { onRemoved: event(), onUpdated: event(),
       get: async id => { if (!tabs.has(id)) throw new Error('Missing tab'); return tabs.get(id); },
+      query: async query => [...tabs.values()].filter(tab =>
+        (query?.url === undefined || tab.url === query.url) &&
+        (query?.active === undefined || Boolean(tab.active) === query.active)).map(tab => ({ ...tab })),
       create: async options => {
         const tab = { ...options, id: ++next, groupId: -1, status: 'complete', history:[options.url], historyIndex:0 };
         tabs.set(tab.id, tab); return tab;

@@ -1075,6 +1075,14 @@ export function createWorkspace({
         // record their own reason in closeSession.
         if (session.mode === 'closed' && !session.closedReason) session.closedReason = 'external';
         archive.log(session, 'control', event.mode);
+        // URL fields on the event are page-controlled, so they are redacted before they reach
+        // the on-disk log; inspect exposes the log to the agent.
+        if (event.download?.action === 'blocked' || event.download?.action === 'unattributed') {
+          archive.log(session, `download_${event.download.action}`, String(event.download.reason || 'ok'), {
+            origin: redactUrl(String(event.download.origin || '').slice(0, 2_000)),
+            url: redactUrl(String(event.download.url || '').slice(0, 2_000))
+          });
+        }
         archive.prune();
       }
     },
