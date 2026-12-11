@@ -79,7 +79,27 @@ export function normalizeSteps(steps) {
 }
 
 const normalizeText = value => String(value ?? '').replace(/\s+/g, ' ').trim();
-const escapePattern = part => part.replace(/[.+?^${}()|[\]\\]/g, '\\$&');
+
+// `*` is a wildcard, but expanding it into a regex (`.*`) made the pattern backtrack
+// exponentially: a name of 240 characters against 40 stars blocked the host for about a
+// minute, because the engine explored every way to split the text across adjacent `.*`.
+// Walking the star-free chunks left to right never backtracks. `toLowerCase` (not the
+// locale-tailored variant) stays closest to the `i` flag it replaces.
+function wildcardMatch(value, pattern) {
+  const haystack = value.toLowerCase();
+  const chunks = pattern.toLowerCase().split('*');
+  if (chunks.length === 1) return haystack.includes(chunks[0]);
+  let at = haystack.indexOf(chunks[0]);
+  if (at < 0) return false;
+  at += chunks[0].length;
+  for (let index = 1; index < chunks.length - 1; index++) {
+    if (!chunks[index]) continue;
+    const found = haystack.indexOf(chunks[index], at);
+    if (found < 0) return false;
+    at = found + chunks[index].length;
+  }
+  return haystack.indexOf(chunks[chunks.length - 1], at) >= 0;
+}
 
 // Mirrors `find`: exact is case-sensitive, a loose match is a case-insensitive substring.
 // `*` stays a wildcard so one loop can cover "职位 1" ... "职位 10" without ten calls.
@@ -88,7 +108,7 @@ function matchesLocator(node, { role, name, exact }) {
   if (name !== undefined) {
     const actual = normalizeText(node.name), expected = normalizeText(name);
     if (exact) return actual === expected;
-    return new RegExp(expected.split('*').map(escapePattern).join('.*'), 'i').test(actual);
+    return wildcardMatch(actual, expected);
   }
   return true;
 }

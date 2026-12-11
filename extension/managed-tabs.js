@@ -20,6 +20,24 @@ async function editTabs(work, attempts = 20) {
   }
 }
 const text = value => String(value ?? '').replace(/\s+/g, ' ').trim().slice(0, 2_000);
+// `*` is a wildcard, but building `.*` per star let a value full of stars backtrack
+// exponentially and wedge the extension. Walking the star-free chunks from both ends never
+// backtracks and keeps the anchoring the pattern had; folding is left to the caller, as before.
+const matchesPattern = (value, pattern) => {
+  const chunks = pattern.split('*');
+  if (chunks.length === 1) return value === chunks[0];
+  const head = chunks[0], tail = chunks[chunks.length - 1];
+  if (!value.startsWith(head) || !value.endsWith(tail)) return false;
+  const end = value.length - tail.length;
+  let at = head.length;
+  for (let index = 1; index < chunks.length - 1; index++) {
+    if (!chunks[index]) continue;
+    const found = value.indexOf(chunks[index], at);
+    if (found < 0) return false;
+    at = found + chunks[index].length;
+  }
+  return at <= end;
+};
 const localized = (chrome, key, fallback, substitutions = []) => {
   try { return chrome.i18n?.getMessage(key, substitutions) || fallback; } catch { return fallback; }
 };
@@ -979,8 +997,7 @@ export class ManagedTabs {
     const deadline = Date.now() + timeout;
     const pattern = value => {
       if (typeof args.value !== 'string' || !args.value) return true;
-      const escaped = args.value.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replaceAll('*', '.*');
-      return new RegExp(`^${escaped}$`).test(String(value));
+      return matchesPattern(String(value), args.value);
     };
     let lastError;
     while (Date.now() <= deadline) {

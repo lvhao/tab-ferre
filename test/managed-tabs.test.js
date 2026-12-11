@@ -718,6 +718,20 @@ test('wait observes element states, changing text, URL and readiness through the
   assert.equal((await tabs.execute('first','wait',{ condition:'load',timeout:1000 })).ok, true);
 });
 
+test('wait URL wildcards match in linear time and stay anchored', async context => {
+  const { tabs } = await fixture(context);
+  assert.equal((await tabs.execute('first','wait',{ condition:'url',value:'*fixture*' })).ok, true);
+  // Anchored like the pattern it replaces: a substring alone is not a match.
+  await assert.rejects(tabs.execute('first','wait',{ condition:'url',value:'fixture',timeout:100 }),
+    error => error.code === 'WAIT_TIMEOUT');
+  // A value of many stars used to become one `.*` per star and blocked the extension for
+  // about a minute inside the regex engine before it could time out.
+  const started = Date.now();
+  await assert.rejects(tabs.execute('first','wait',{ condition:'url',value:`${'*'.repeat(40)}z`,timeout:100 }),
+    error => error.code === 'WAIT_TIMEOUT');
+  assert.ok(Date.now() - started < 2_000, `wildcard wait took ${Date.now() - started}ms`);
+});
+
 test('focused and ref-based typing share IME segments and shifted punctuation', async context => {
   const { tabs,host } = await fixture(context);
   const ref = field(await tabs.execute('first','snapshot'));

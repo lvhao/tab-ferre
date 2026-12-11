@@ -102,6 +102,37 @@ const buttonList = () => ({
   truncated: true
 });
 
+test('for_each wildcard names match without regex backtracking', async () => {
+  // A name of many stars used to become one `.*` per star, so 40 stars against a 240-character
+  // name blocked the host for about a minute while the regex engine tried every way to split
+  // the text across adjacent wildcards.
+  const nodes = [{ ref: 'r1', role: 'button', name: 'a'.repeat(240) }];
+  const call = async (action) => action === 'snapshot' ? { nodes } : { ok: true };
+  const started = Date.now();
+  const result = await runSteps(call, 'session-1', [{
+    action: 'for_each',
+    args: { role: 'button', name: `${'*'.repeat(40)}z`, limit: 2, steps: [{ action: 'read' }] }
+  }]);
+  const loop = result.results[0].result;
+  assert.equal(loop.matched, 0);
+  assert.ok(Date.now() - started < 1_000, `wildcard match took ${Date.now() - started}ms`);
+});
+
+test('for_each wildcard names still match the way a glob does', async () => {
+  const call = async (action) => action === 'snapshot' ? buttonList() : { ok: true };
+  const names = async name => {
+    const result = await runSteps(call, 'session-1', [{
+      action: 'for_each',
+      args: { role: 'button', name, limit: 2, steps: [{ action: 'read' }] }
+    }]);
+    return result.results[0].result.items.map(entry => entry.item.name);
+  };
+  assert.deepEqual(await names('职位 *'), ['职位 1', '职位 2']);
+  assert.deepEqual(await names('*位*'), ['职位 1', '职位 2']);
+  assert.deepEqual(await names('职位'), ['职位 1', '职位 2']);
+  assert.deepEqual(await names('职位 * *'), []);
+});
+
 test('for_each snapshots once, matches, skips and injects item refs', async () => {
   const calls = [];
   const call = async (action, session, args) => {
