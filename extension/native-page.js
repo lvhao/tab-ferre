@@ -2158,15 +2158,17 @@ export class NativePage {
       ? [...this.#frames.values()]
       : [this.#frames.get(this.#topFrame)];
     const started = Date.now(), rows = [];
+    // The whole call is bounded to 100 rows, not each frame: a caller asking for 10 rows from
+    // every frame used to receive 10 per frame. A frame beyond the cap is still queried with
+    // limit 0 so truncation is reported only when it actually has matches.
+    const wanted = Math.min(Number(request.limit) || 100, 100);
     let truncated = false;
     for (const frame of frames) {
       if (!frame?.context) continue;
-      // The whole call is bounded to 100 rows, not each frame. A frame beyond the cap is still
-      // queried with limit 0 so truncation is reported only when it actually has matches.
-      const remaining = 100 - rows.length;
+      const limit = Math.max(0, wanted - rows.length);
       const result = await this.#callGlobal(pageExtract, [{
         ...request,
-        limit: Math.min(Number(request.limit) || 100, remaining),
+        limit,
         startIndex: rows.length
       }], frame.context);
       if (result && result.invalidSelector !== undefined)

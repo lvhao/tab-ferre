@@ -50,6 +50,27 @@ test('extract reads 50 cards with five fields in one call', async context => {
   assert.ok(!f.cdp.calls.some(call => /^Page\.navigate|^Network\./.test(call.method)));
 });
 
+test('extract bounds the whole call by limit instead of one limit per frame', async context => {
+  const f = fixture(context, Array.from({ length:20 }, (_, index) => card(index + 1)).join(''));
+  const frameEl = f.win.document.createElement('iframe');
+  f.win.document.body.append(frameEl);
+  const child = new JSDOM(`<title>Child</title><main>${Array.from({ length:20 }, (_, index) => card(index + 101)).join('')}</main>`, {
+    url:'https://fixture.test/child', runScripts:'outside-only'
+  });
+  context.after(() => child.window.close());
+  f.cdp.addFrame({
+    id:'frame-2', parentId:'frame-1', url:'https://fixture.test/child',
+    document:child.window.document, owner:frameEl
+  });
+  const result = JSON.parse(JSON.stringify(await f.page.extract(f.identity(), {
+    root:'section.card', limit:5, frames:'all', fields
+  })));
+  assert.equal(result.rows.length, 5, 'limit applies to the whole call, not each frame');
+  assert.deepEqual(result.rows.map(row => row.index), [0, 1, 2, 3, 4]);
+  assert.deepEqual(result.rows.map(row => row.title), ['Note 1', 'Note 2', 'Note 3', 'Note 4', 'Note 5']);
+  assert.equal(result.truncated, true);
+});
+
 test('a missing field is null, missing lists it, and only required fields invalidate a row', async context => {
   const f = fixture(context, `<section class="card"><a class="title" href="/a">A</a><span class="likes">9</span></section>
     <section class="card"><a class="title" href="/b">B</a><span class="author">Bee</span></section>`);
