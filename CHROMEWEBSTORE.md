@@ -45,6 +45,7 @@ TabFerre has no built-in AI model. Requested page content and screenshots are re
 | `tabs` | Create, navigate, inspect and close the agent's managed tabs; observe tab closure and document changes. |
 | `alarms` | Retry the local companion connection when it is temporarily unavailable. |
 | `nativeMessaging` | Exchange agent requests and browser observations with the locally installed companion. |
+| `downloads` | Save files the agent explicitly downloads, and cancel downloads it did not start in an agent-controlled tab. |
 | `http://*/*` | Allow user-directed browsing and interactions on arbitrary HTTP websites in managed tabs. |
 | `https://*/*` | Allow user-directed browsing and interactions on arbitrary HTTPS websites in managed tabs. Website scope cannot be known at installation time. |
 

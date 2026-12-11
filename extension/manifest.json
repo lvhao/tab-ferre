@@ -5,7 +5,7 @@
   "version": "0.3.0",
   "default_locale": "en",
   "minimum_chrome_version": "120",
-  "permissions": ["debugger", "scripting", "storage", "tabGroups", "tabs", "alarms", "nativeMessaging"],
+  "permissions": ["debugger", "scripting", "storage", "tabGroups", "tabs", "alarms", "nativeMessaging", "downloads"],
   "host_permissions": ["http://*/*", "https://*/*"],
   "background": { "service_worker": "worker.js", "type": "module" },
   "icons": { "16": "icon-16.png", "32": "icon-32.png", "48": "icon-48.png", "128": "icon-128.png" },
