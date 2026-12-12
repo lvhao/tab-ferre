@@ -139,7 +139,9 @@ export function createSafety({ stateDir = home, now = () => Date.now(), sleep = 
   }
 
   function assertNotStopped(owner, action) {
-    if (!stops.has(owner) || ['handoff', 'close'].includes(action)) return;
+    // A handed-off tab can still be taken back with its restore token; closing and handing
+    // off also stay available so the agent can finish cleanly.
+    if (!stops.has(owner) || ['handoff', 'handoff_restore', 'close'].includes(action)) return;
     throw stoppedFailure();
   }
 
@@ -275,9 +277,12 @@ export function createSafety({ stateDir = home, now = () => Date.now(), sleep = 
     return publicProfile(chosen);
   }
 
-  // A CHALLENGE stops the whole workflow: no further automation for this owner, the 24h
-  // cooldown is written for every high-risk host, and the caller closes the other tabs.
-  function challenge({ owner, session, origin, reason = 'challenge' } = {}) {
+  // Challenge handling is tiered. Only a tier-3 hard block stops the whole workflow and
+  // writes the persistent 24h cooldown; a tier-2 handoff pauses just the challenged session
+  // (the host keeps it in human mode), so it must not poison the owner or the cooldown. The
+  // default stays the hard block for callers that do not pass a tier.
+  function challenge({ owner, session, origin, reason = 'challenge', tier = 3 } = {}) {
+    if (Number(tier) < 3) return { stopped: false, cooldownUntil: null, persisted: false, paused: true };
     const at = now();
     stops.set(owner, { at, host: hostOf(origin), session: session || '', reason });
     cooldownUntil = Math.max(cooldownUntil, at + cooldownMs);

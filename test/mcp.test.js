@@ -53,7 +53,7 @@ const args = {
   dialog: { session: id, action: 'status' },
   console: { session: id }, errors: { session: id },
   set: { session: id, setting: 'offline', value: 'true' },
-  handoff: { session: id }, close: { session: id },
+  handoff: { session: id }, handoff_restore: { session: id, restoreToken: 'token' }, close: { session: id },
   skills: {}, run_skill: { session: id, skill: 'tab-ferre@1.0.0' },
   auth: { operation: 'status' }
 };
@@ -61,8 +61,9 @@ const args = {
 test('AC-4.1 the tool list meets the full and core byte budgets', () => {
   const full = JSON.stringify(toolList('full')).length;
   const core = JSON.stringify(toolList('core')).length;
-  // T5 adds two login tools (~750 bytes); keep the ceiling close so list growth stays visible.
-  assert.ok(full <= 22000, `full tool list is ${full} bytes (limit 22000)`);
+  // T5 adds two login tools (~750 bytes) and T6 one restore tool (~230); keep the ceiling
+  // close so list growth stays visible.
+  assert.ok(full <= 22500, `full tool list is ${full} bytes (limit 22500)`);
   assert.ok(core <= 17500, `core tool list is ${core} bytes (limit 17500)`);
 });
 
@@ -80,7 +81,7 @@ test('AC-4.3 help lists tools, returns full details and never contacts the host'
   const listing = await callTool(active, invoke, 'tab_ferre_help');
   const listed = JSON.parse(listing.content[0].text).tools;
   assert.equal(listed.length, allTools.length);
-  assert.equal(allTools.length, 57);
+  assert.equal(allTools.length, 58);
   assert.ok(listed.some(item => item.name === 'tab_ferre_help'));
   assert.deepEqual(listed.map(item => item.name), allTools.map(item => item.name));
   assert.ok(listed.every(item => typeof item.summary === 'string' && !('inputSchema' in item)));
@@ -170,10 +171,32 @@ test('the core profile keeps help and is a strict subset of full', () => {
   const full = toolList('full');
   assert.equal(core[0].name, 'tab_ferre_help');
   assert.equal(full[0].name, 'tab_ferre_help');
-  assert.equal(core.length, 43);
+  assert.equal(core.length, 44);
   assert.ok(core.some(item => item.name === 'tab_ferre_run'));
   assert.ok(core.some(item => item.name === 'tab_ferre_workflow'));
   assert.ok(!core.some(item => item.name === 'tab_ferre_pdf'));
   assert.ok(core.every(item => full.some(other => other.name === item.name)));
-  assert.deepEqual(Object.keys(inputs).length, 42);
+  assert.deepEqual(Object.keys(inputs).length, 43);
+});
+
+test('CHALLENGE and HANDOFF_STALE details cross the MCP boundary redacted, never dropped', async () => {
+  const failing = details => async () => {
+    throw Object.assign(new Error('Challenge page detected'), { code: 'CHALLENGE', status: 409, details });
+  };
+  const body = JSON.parse((await callTool(active, failing({
+    tier: 2, kinds: ['captcha'], origin: 'https://www.xiaohongshu.com/explore',
+    detectedAt: '2026-12-11T00:00:00.000Z', restoreToken: 'body.signature', accessToken: 'tok'
+  }), 'tab_ferre_snapshot', { session: id })).content[0].text);
+  assert.equal(body.code, 'CHALLENGE');
+  assert.deepEqual(body.details, {
+    tier: 2, kinds: ['captcha'], origin: 'https://www.xiaohongshu.com/explore',
+    detectedAt: '2026-12-11T00:00:00.000Z', restoreToken: 'redacted', accessToken: 'redacted'
+  });
+  const stale = JSON.parse((await callTool(active, async () => {
+    throw Object.assign(new Error('Restore token is no longer valid'), {
+      code: 'HANDOFF_STALE', status: 409, details: { reason: 'expired', tabId: 7 }
+    });
+  }, 'tab_ferre_handoff_restore', { session: id, restoreToken: 'body.signature' })).content[0].text);
+  assert.equal(stale.code, 'HANDOFF_STALE');
+  assert.deepEqual(stale.details, { reason: 'expired', tabId: 7 });
 });

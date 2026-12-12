@@ -140,7 +140,7 @@ export const allTools = [
 ];
 // Core keeps the everyday navigation, observation, form and round tools. Niche surfaces
 // (pointer primitives, iframe frames, keep-live, emulation, dialogs, diagnostics, PDF) stay in `full`.
-const coreNames = new Set(['help','open','round_end','list','inspect','run','snapshot','read','get','is','wait','find','click','dblclick','fill','secret_fill','login','login_result','type','press','hover','focus','check','uncheck','select','scroll','scrollintoview','navigate','back','forward','reload','screenshot','handoff','close','skills','run_skill','auth']
+const coreNames = new Set(['help','open','round_end','list','inspect','run','snapshot','read','get','is','wait','find','click','dblclick','fill','secret_fill','login','login_result','type','press','hover','focus','check','uncheck','select','scroll','scrollintoview','navigate','back','forward','reload','screenshot','handoff','handoff_restore','close','skills','run_skill','auth']
   .map(name => `tab_ferre_${name}`));
 coreNames.add('tab_ferre_extract');
 // Multi-tab work stays one tool call, so the batch primitives belong to the core surface.
@@ -153,7 +153,7 @@ export function toolList(profile = 'full') {
   }));
 }
 
-export const instructions = `TabFerre manages background tabs in rounds. A round is one user request. On the first tab of each request, call tab_ferre_open with name = a short task description of the user's overall intent and new_round=true; further opens join the same round. Name the round by the task, never by a site host, account name, session id, test string or bare token. When the request is fully handled, call tab_ferre_round_end once before the final response; never end a round between subtasks. For a short sequence of actions use tab_ferre_run; for list work use its for_each step (role/name + per-item steps) with skip/limit instead of one turn per item. Observe with snapshot/read/get instead of screenshot after each action; on heavy pages pass selector and frames=top. On high-risk sites keep humanized input, add a short wait between list items, and hand off for sign-in or CAPTCHA. Call tab_ferre_help when a tool's options are unclear.`;
+export const instructions = `TabFerre manages background tabs in rounds. A round is one user request. On the first tab of each request, call tab_ferre_open with name = a short task description of the user's overall intent and new_round=true; further opens join the same round. Name the round by the task, never by a site host, account name, session id, test string or bare token. When the request is fully handled, call tab_ferre_round_end once before the final response; never end a round between subtasks. For a short sequence of actions use tab_ferre_run; for list work use its for_each step (role/name + per-item steps) with skip/limit instead of one turn per item. Observe with snapshot/read/get instead of screenshot after each action; on heavy pages pass selector and frames=top. On high-risk sites keep humanized input, add a short wait between list items, and hand off for sign-in or CAPTCHA. Challenge details.tier: 1 rate limit, 2 handoff, 3 stop. Call tab_ferre_help when a tool's options are unclear.`;
 
 function helpResult(requested, active) {
   if (requested === undefined) {

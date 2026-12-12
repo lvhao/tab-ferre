@@ -522,7 +522,8 @@ test('P2: phase concurrency reports the largest ramp wave, not the lane pool', a
 test('P2: a challenge during an open_batch read keeps challenge, cooldownUntil and swept counts', async context => {
   const f = fixture(context, {
     bridgeOptions: { onOpen: args => /note\/2/.test(args.url)
-      ? Object.assign(new Error('Challenge page detected'), { code: 'CHALLENGE', status: 409 }) : null }
+      ? Object.assign(new Error('Challenge page detected'),
+        { code: 'CHALLENGE', status: 409, details: { tier: 3, kinds: ['account_locked'] } }) : null }
   });
   const digest = await run(f, { steps: [
     { type: 'open', url: url('/explore'), as: 'feed' },
@@ -619,7 +620,8 @@ test('a budget exhausted before a step returns partial with a reason and closes 
 test('a challenge in a batch sets stop-all, returns partial and writes a cooldown', async context => {
   const f = fixture(context, {
     bridgeOptions: { onOpen: args => /note\/2/.test(args.url)
-      ? Object.assign(new Error('Challenge page detected'), { code: 'CHALLENGE', status: 409 }) : null }
+      ? Object.assign(new Error('Challenge page detected'),
+        { code: 'CHALLENGE', status: 409, details: { tier: 3, kinds: ['account_locked'] } }) : null }
   });
   const digest = await run(f, { steps: [
     { type: 'open', url: url('/explore'), as: 'feed' },

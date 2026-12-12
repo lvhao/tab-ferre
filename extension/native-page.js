@@ -1,5 +1,5 @@
 import { codeFor, codes, TabError } from './errors.js';
-import { isHighRisk } from './policy.js';
+import { classifyChallenge, isHighRisk } from './policy.js';
 import { NativeInput } from './input.js';
 import { createRhythm } from './humanize.js';
 
@@ -732,16 +732,25 @@ async function dragBetween(target, origin) {
   return { ok: dropped, ...(!dropped && { cancelled: true }) };
 }
 
-// Serialized into the page, so it must stay self-contained. The signals are deliberately
-// narrow: a page that merely mentions verification should not trip the guard.
-function pageChallenge(includeText) {
+// Serialized into the page, so it must stay self-contained. It only observes: `policy.js`
+// classifies the returned signals, and nothing here decides a tier or reads field values.
+// Text is scanned only when the caller asks for it: a snapshot must keep working on pages
+// that merely talk about verification, while a read can also recognise wording-only checks.
+function challengeSignals(includeText) {
+  // Serialized on its own, so the selector and the status read stay inside this function.
+  const widgetSelector = 'iframe[src*="captcha" i],[id*="nc_1_wrapper" i],[class*="geetest" i],' +
+    '[class*="captcha" i],[class*="slider-verify" i],[class*="verify-slider" i]';
   const reasons = [];
-  if (/\/(?:captcha|challenge|antispider|_sec_check|punish|security[-_]?verify|verify[-_]?slider)(?:[/?#]|$)/i.test(location.href))
-    reasons.push('url');
-  if (/^(?:安全验证|人机验证|访问验证|Just a moment|Attention Required|Verify you are human)/i.test(String(document.title || '').trim()))
-    reasons.push('title');
+  // reCAPTCHA v3 injects a permanent visible badge on normal pages and v2 loads its anchor
+  // iframe inside the same badge container. Neither is a challenge the person must solve, so
+  // a node inside a `grecaptcha*` container never counts as one. The v2 checkbox widget uses
+  // `g-recaptcha` (no "grecaptcha") and stays detected.
+  const passiveChallengeNode = node => {
+    try { return Boolean(node.closest?.('[class*="grecaptcha" i],[id*="grecaptcha" i]')); }
+    catch { return false; }
+  };
   const visibleChallengeNode = node => {
-    if (!node || !node.isConnected) return false;
+    if (!node || !node.isConnected || passiveChallengeNode(node)) return false;
     for (let parent = node; parent; parent = parent.parentElement || parent.getRootNode().host) {
       if (parent.hidden || parent.inert || parent.getAttribute?.('aria-hidden') === 'true') return false;
       const style = getComputedStyle(parent);
@@ -751,19 +760,49 @@ function pageChallenge(includeText) {
     const rect = node.getBoundingClientRect();
     return rect.width > 0 && rect.height > 0;
   };
-  const visibleChallenge = selector => {
+  const visible = selector => {
     try { return Array.from(document.querySelectorAll(selector)).some(visibleChallengeNode); } catch { return false; }
   };
-  if (visibleChallenge(
-    'iframe[src*="captcha" i],[id*="nc_1_wrapper" i],[class*="geetest" i],' +
-    '[class*="captcha" i],[class*="slider-verify" i],[class*="verify-slider" i]'
-  )) reasons.push('element');
+  if (/\/(?:captcha|challenge|antispider|_sec_check|punish|security[-_]?verify|verify[-_]?slider)(?:[/?#]|$)/i.test(location.href))
+    reasons.push('url');
+  if (/^(?:安全验证|人机验证|访问验证|Just a moment|Attention Required|Verify you are human)/i.test(String(document.title || '').trim()))
+    reasons.push('title');
+  if (visible(widgetSelector)) reasons.push('element');
+  let text = '';
   if (includeText) {
-    const text = String((document.body && document.body.innerText) || '').slice(0, 4000);
-    if (/(?:请完成安全验证|请按住滑块|拖动滑块完成|人机验证|访问过于频繁|请求过于频繁|unusual traffic|Verify you are human|Press and hold)/i.test(text))
-      reasons.push('text');
+    text = String((document.body && document.body.innerText) || '').slice(0, 4000);
+    // Body text is not a challenge signal on its own: a help page can explain CAPTCHA or
+    // verification codes. `policy.js` only lets this wording count when a visible interactive
+    // widget is present, so no `text` reason is recorded here (it would bypass that gate and
+    // turn an unrecognized page into a tier-2 handoff).
   }
-  return reasons;
+  // Only visible widgets contribute tokens; a hidden captcha div must not classify a page.
+  const elements = [];
+  try {
+    for (const node of Array.from(document.querySelectorAll(widgetSelector)).slice(0, 20))
+      if (visibleChallengeNode(node)) elements.push([node.tagName, node.id, node.className].filter(Boolean).join(' ').toLowerCase());
+  } catch {}
+  let url = location.href;
+  try {
+    const parsed = new URL(url);
+    parsed.username = '';
+    parsed.password = '';
+    url = parsed.href;
+  } catch {}
+  const dom = {
+    slider: visible('iframe[src*="slider" i],[id*="nc_1_wrapper" i],[class*="geetest" i],' +
+      '[class*="slider-verify" i],[class*="verify-slider" i]'),
+    captcha: visible('iframe[src*="captcha" i],img[src*="captcha" i],[class*="captcha" i],[id*="captcha" i]'),
+    otp: visible('input[autocomplete="one-time-code" i]')
+  };
+  let status = 0;
+  try {
+    const entry = performance.getEntriesByType && performance.getEntriesByType('navigation')[0];
+    status = Number(entry && entry.responseStatus) || 0;
+  } catch {}
+  return {
+    reasons, url, title: String(document.title || '').slice(0, 1024), text, elements, dom, status
+  };
 }
 
 function pageInfo(limit) {
@@ -804,13 +843,12 @@ function pageInfo(limit) {
     parsed.password = '';
     url = parsed.href;
   } catch {}
-  const challenge = [];
-  if (/\/(?:captcha|challenge|antispider|_sec_check|punish|security[-_]?verify|verify[-_]?slider)(?:[/?#]|$)/i.test(location.href))
-    challenge.push('url');
-  if (/^(?:安全验证|人机验证|访问验证|Just a moment|Attention Required|Verify you are human)/i.test(String(document.title || '').trim()))
-    challenge.push('title');
-  const visibleChallengeNode = node => {
-    if (!node || !node.isConnected) return false;
+  const passiveChallengeNode = node => {
+    try { return Boolean(node.closest?.('[class*="grecaptcha" i],[id*="grecaptcha" i]')); }
+    catch { return false; }
+  };
+  const visible = node => {
+    if (!node || !node.isConnected || passiveChallengeNode(node)) return false;
     for (let parent = node; parent; parent = parent.parentElement || parent.getRootNode().host) {
       if (parent.hidden || parent.inert || parent.getAttribute?.('aria-hidden') === 'true') return false;
       const style = getComputedStyle(parent);
@@ -820,18 +858,32 @@ function pageInfo(limit) {
     const rect = node.getBoundingClientRect();
     return rect.width > 0 && rect.height > 0;
   };
-  const visibleChallenge = selector => {
-    try { return Array.from(document.querySelectorAll(selector)).some(visibleChallengeNode); } catch { return false; }
+  const anyVisible = selector => {
+    try { return Array.from(document.querySelectorAll(selector)).some(visible); } catch { return false; }
   };
-  if (visibleChallenge(
-    'iframe[src*="captcha" i],[id*="nc_1_wrapper" i],[class*="geetest" i],' +
-    '[class*="captcha" i],[class*="slider-verify" i],[class*="verify-slider" i]'
-  )) challenge.push('element');
-  if (/(?:请完成安全验证|请按住滑块|拖动滑块完成|人机验证|访问过于频繁|请求过于频繁|unusual traffic|Verify you are human|Press and hold)/i.test(joined.slice(0, 4000)))
-    challenge.push('text');
+  const selector = 'iframe[src*="captcha" i],[id*="nc_1_wrapper" i],[class*="geetest" i],' +
+    '[class*="captcha" i],[class*="slider-verify" i],[class*="verify-slider" i]';
+  // Same tokens as challengeSignals(): tag, id and classes, visible nodes only.
+  const elements = [];
+  try {
+    for (const node of Array.from(document.querySelectorAll(selector)).slice(0, 20))
+      if (visible(node)) elements.push([node.tagName, node.id, node.className].filter(Boolean).join(' ').toLowerCase());
+  } catch {}
+  const dom = {
+    slider: anyVisible('iframe[src*="slider" i],[id*="nc_1_wrapper" i],[class*="geetest" i],' +
+      '[class*="slider-verify" i],[class*="verify-slider" i]'),
+    captcha: anyVisible('iframe[src*="captcha" i],img[src*="captcha" i],[class*="captcha" i],[id*="captcha" i]'),
+    otp: anyVisible('input[autocomplete="one-time-code" i]')
+  };
+  let status = 0;
+  try {
+    const entry = performance.getEntriesByType && performance.getEntriesByType('navigation')[0];
+    status = Number(entry && entry.responseStatus) || 0;
+  } catch {}
   return {
     title: String(document.title || '').slice(0, 1024), url, text: joined.slice(0, maximum),
-    truncated: joined.length > maximum, readyState: document.readyState, challenge
+    truncated: joined.length > maximum, readyState: document.readyState,
+    elements, dom, status
   };
 }
 
@@ -843,18 +895,47 @@ function pageStatus() {
     parsed.password = '';
     url = parsed.href;
   } catch {}
-  const challenge = [];
-  if (/\/(?:captcha|challenge|antispider|_sec_check|punish|security[-_]?verify|verify[-_]?slider)(?:[/?#]|$)/i.test(url))
-    challenge.push('url');
-  if (/^(?:安全验证|人机验证|访问验证|Just a moment|Attention Required|Verify you are human)/i.test(String(document.title || '').trim()))
-    challenge.push('title');
+  const passiveChallengeNode = node => {
+    try { return Boolean(node.closest?.('[class*="grecaptcha" i],[id*="grecaptcha" i]')); }
+    catch { return false; }
+  };
+  const visible = node => {
+    if (!node || !node.isConnected || passiveChallengeNode(node)) return false;
+    for (let parent = node; parent; parent = parent.parentElement || parent.getRootNode().host) {
+      if (parent.hidden || parent.inert || parent.getAttribute?.('aria-hidden') === 'true') return false;
+      const style = getComputedStyle(parent);
+      if (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse' ||
+          (style.opacity !== '' && Number(style.opacity) === 0)) return false;
+    }
+    const rect = node.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0;
+  };
+  const anyVisible = selector => {
+    try { return Array.from(document.querySelectorAll(selector)).some(visible); } catch { return false; }
+  };
+  const selector = 'iframe[src*="captcha" i],[id*="nc_1_wrapper" i],[class*="geetest" i],' +
+    '[class*="captcha" i],[class*="slider-verify" i],[class*="verify-slider" i]';
+  // Same tokens as challengeSignals(): tag, id and classes, visible nodes only.
+  const elements = [];
   try {
-    if (document.querySelector(
-      'iframe[src*="captcha" i],[id*="nc_1_wrapper" i],[class*="geetest" i],' +
-      '[class*="captcha" i],[class*="slider-verify" i],[class*="verify-slider" i]'
-    )) challenge.push('element');
+    for (const node of Array.from(document.querySelectorAll(selector)).slice(0, 20))
+      if (visible(node)) elements.push([node.tagName, node.id, node.className].filter(Boolean).join(' ').toLowerCase());
   } catch {}
-  return { readyState: document.readyState, title: String(document.title || '').slice(0, 1024), url, challenge };
+  const dom = {
+    slider: anyVisible('iframe[src*="slider" i],[id*="nc_1_wrapper" i],[class*="geetest" i],' +
+      '[class*="slider-verify" i],[class*="verify-slider" i]'),
+    captcha: anyVisible('iframe[src*="captcha" i],img[src*="captcha" i],[class*="captcha" i],[id*="captcha" i]'),
+    otp: anyVisible('input[autocomplete="one-time-code" i]')
+  };
+  let status = 0;
+  try {
+    const entry = performance.getEntriesByType && performance.getEntriesByType('navigation')[0];
+    status = Number(entry && entry.responseStatus) || 0;
+  } catch {}
+  return {
+    readyState: document.readyState, title: String(document.title || '').slice(0, 1024),
+    url, elements, dom, status
+  };
 }
 
 // Serialized into the page. Reports only shapes and booleans: no field values, no page text.
@@ -903,8 +984,12 @@ function loginProbe() {
 function loginChallengeInfo() {
   const kinds = [];
   let tier = 0;
+  const passiveChallengeNode = node => {
+    try { return Boolean(node.closest?.('[class*="grecaptcha" i],[id*="grecaptcha" i]')); }
+    catch { return false; }
+  };
   const visibleChallengeNode = node => {
-    if (!node || !node.isConnected) return false;
+    if (!node || !node.isConnected || passiveChallengeNode(node)) return false;
     for (let parent = node; parent; parent = parent.parentElement || parent.getRootNode().host) {
       if (parent.hidden || parent.inert || parent.getAttribute?.('aria-hidden') === 'true') return false;
       const style = getComputedStyle(parent);
@@ -955,7 +1040,16 @@ function loginChallengeInfo() {
     kinds.push('account_locked');
     tier = 3;
   }
-  if (!tier && (/(?:请完成安全验证|请按住滑块|拖动滑块完成|人机验证|unusual traffic|Verify you are human|Press and hold)/i.test(text) ||
+  // Body wording only counts together with an interactive check (visible widget or code
+  // input); an article that explains "verify you are human" must not turn a login page into
+  // a challenge. Title and URL stay active page context on their own.
+  const interaction = visibleChallenge('iframe[src*="captcha" i],img[src*="captcha" i],' +
+    '[class*="captcha" i],[id*="captcha" i]') ||
+    visibleChallenge('[class*="slider" i],[id*="nc_1_wrapper" i],[class*="geetest" i],' +
+      '[class*="slider-verify" i],[class*="verify-slider" i]') ||
+    visibleChallenge('input[autocomplete="one-time-code" i],input[type="tel" i]');
+  if (!tier && ((interaction &&
+      /(?:请完成安全验证|请按住滑块|拖动滑块完成|人机验证|unusual traffic|Verify you are human|Press and hold)/i.test(text)) ||
       /^(?:安全验证|人机验证|访问验证|Just a moment|Attention Required|Verify you are human)/i.test(String(document.title || '').trim()) ||
       /\/(?:captcha|challenge|antispider|_sec_check|punish|security[-_]?verify|verify[-_]?slider)(?:[/?#]|$)/i.test(location.href))) {
     kinds.push('challenge');
@@ -1286,6 +1380,7 @@ export class NativePage {
   #pointer;
   #viewport;
   #inputs;
+  #stuck = null;
   constructor(send, verify, origin, { inputMs = 2_500, input, rhythm = null } = {}) {
     this.#send = send;
     this.#verify = verify;
@@ -1679,15 +1774,60 @@ export class NativePage {
       return { attached: false };
     }
   }
-  #guardChallenge(reasons) {
-    if (!Array.isArray(reasons) || reasons.length === 0) return;
-    throw new TabError(codes.CHALLENGE,
-      `Challenge page detected (${reasons.join(', ')}); stopping the agent for human takeover`);
+  // The page helpers only collect signals; the tier table lives in policy.js so the host and
+  // the extension never disagree. Nothing from the page text reaches the error: details carry
+  // the tier, the matched kinds and where/when it was seen, so a caller can branch without
+  // receiving page content.
+  #challengeVerdict(signals, { unrecognized = false } = {}) {
+    if (!signals) return null;
+    const base = {
+      ...signals,
+      unrecognized: unrecognized || (Array.isArray(signals.reasons) && signals.reasons.length > 0)
+    };
+    const verdict = classifyChallenge(base);
+    if (!(verdict.tier > 0)) {
+      this.#stuck = null;
+      return null;
+    }
+    const repeats = this.#challengeRepeats(signals);
+    const final = repeats >= 3 && verdict.tier < 2 ? classifyChallenge({ ...base, repeats }) : verdict;
+    return final.tier > 0 ? final : null;
+  }
+  // A page that keeps showing the same unnamed obstacle at the same URL is not a page the
+  // agent can get past by retrying: after three identical challenge observations the tier-1
+  // rate limit escalates to a tier-2 handoff. Clean pages never count, so repeated snapshots
+  // of a working page cannot trip this.
+  #challengeRepeats(signals) {
+    const signature = [signals.url, signals.title, (signals.elements || []).join('|')].join('\0');
+    const previous = this.#stuck;
+    if (previous && previous.signature === signature) previous.count += 1;
+    else this.#stuck = { signature, count: 1 };
+    return this.#stuck.count;
+  }
+  async #pageChallengeVerdict(includeText) {
+    const signals = await this.#callGlobal(challengeSignals, [includeText]);
+    return this.#challengeVerdict(signals);
+  }
+  #challengeOrigin() {
+    try { return new URL(this.#topUrl || this.#origin).origin; } catch { return this.#origin; }
+  }
+  #guardChallenge(verdict) {
+    if (!verdict || !(verdict.tier > 0)) return;
+    const kinds = verdict.kinds.length ? verdict.kinds : ['challenge'];
+    const error = new TabError(codes.CHALLENGE,
+      `Challenge page detected (${kinds.join(', ')}); stopping the agent for human takeover`);
+    error.details = {
+      tier: verdict.tier, kinds, origin: this.#challengeOrigin(),
+      detectedAt: new Date().toISOString()
+    };
+    throw error;
   }
   async snapshot(identity, publish = true, options) {
     const normalized = normalizeSnapshotArgs(publish, options);
     await this.#prepare(identity);
-    this.#guardChallenge(await this.#callGlobal(pageChallenge, [false]));
+    // A snapshot stays cheap and does not scan body text: only URL, title and visible widgets
+    // classify here. `read` adds wording-only checks.
+    this.#guardChallenge(await this.#pageChallengeVerdict(false));
     const { publish: shouldPublish, options: snapshotOptions } = normalized;
     const maxDepth = snapshotOptions.depth === undefined ? Infinity :
       bounded(snapshotOptions.depth, Infinity, 0, 64);
@@ -1960,8 +2100,8 @@ export class NativePage {
     const frame = this.#frames.get(this.#selectedFrame);
     const value = await this.#callGlobal(pageInfo, [maximum], frame?.context);
     await this.#verify(identity);
-    const { challenge, ...info } = value;
-    this.#guardChallenge(challenge);
+    this.#guardChallenge(this.#challengeVerdict(value));
+    const { elements, dom, status, ...info } = value;
     return info;
   }
   async read(identity, options = {}) {
@@ -1971,7 +2111,7 @@ export class NativePage {
   // world; callers only supply CSS selectors and a bounded field table.
   async extract(identity, request = {}) {
     await this.#prepare(identity);
-    this.#guardChallenge(await this.#callGlobal(pageChallenge, [false]));
+    this.#guardChallenge(await this.#pageChallengeVerdict(false));
     const frames = request.frames === 'all'
       ? [...this.#frames.values()]
       : [this.#frames.get(this.#topFrame)];
@@ -2026,8 +2166,8 @@ export class NativePage {
     const frame = this.#frames.get(this.#selectedFrame);
     const value = await this.#callGlobal(pageStatus, [], frame?.context);
     await this.#verify(identity);
-    const { challenge, ...info } = value;
-    this.#guardChallenge(challenge);
+    this.#guardChallenge(this.#challengeVerdict(value));
+    const { elements, dom, status, ...info } = value;
     return info;
   }
   async inspect(identity, request, kind, options = {}) {
@@ -2297,14 +2437,19 @@ export class NativePage {
     let submission;
     if (args.submit === true) submission = await this.#submit(entry);
     const submitted = submission?.submitted === true;
-    const reasons = await this.#callGlobal(pageChallenge, [false]).catch(() => []);
+    // The fill still succeeds; the challenge verdict is informational and never throws here.
+    const signals = await this.#callGlobal(challengeSignals, [false]).catch(() => null);
+    const verdict = signals && classifyChallenge({
+      ...signals,
+      unrecognized: (signals.reasons || []).length > 0
+    });
     return {
       filled: true, submitted,
       ...(submission && { submit: submitted
         ? { ok: true, ...(submission.method && { method: submission.method }) }
         : { ok: false, code: submission.code || codes.SUBMIT_UNCONFIRMED,
             ...(submission.reason && { reason: submission.reason }) } }),
-      ...(Array.isArray(reasons) && reasons.length ? { challenge: reasons } : {})
+      ...(verdict?.tier > 0 && { challenge: { tier: verdict.tier, kinds: verdict.kinds } })
     };
   }
   // `submitted:true` has to mean the page submitted. The DOM path runs the browser's own

@@ -180,6 +180,7 @@ export const inputs = {
     ['pass' + 'word']: optional({ type: 'string', maxLength: 4096 })
   },
   handoff: {},
+  handoff_restore: { restoreToken: string },
   close: {}
 };
 
@@ -230,6 +231,7 @@ export const descriptions = {
   errors: 'Read or clear bounded uncaught page errors.',
   set: 'Apply safe viewport, device, geolocation, offline, media, header or HTTP credential emulation.',
   handoff: 'Yield to the human without focusing Chrome. Only the user can return control.',
+  handoff_restore: 'Resume a handed-off tab with handoff\'s restoreToken. HANDOFF_STALE: expired, tab closed, origin changed, other session, or blocked.',
   close: 'Close this agent-controlled tab and retain its bounded recording.'
 };
 
@@ -275,6 +277,7 @@ export const details = {
   errors: 'Read or clear bounded uncaught page errors.',
   set: 'Apply safe viewport, device, geolocation, offline, media, header or HTTP credential emulation.',
   handoff: 'Yield to the human without focusing Chrome. Only the user can return control.',
+  handoff_restore: 'Take back a handed-off tab. The token is single-use, bound to this session, tab, origin and snapshot, expires after 600 seconds and does not survive a daemon restart; snapshot again after restoring. Failures are HANDOFF_STALE with details.reason = expired, tab_closed, origin_changed, session_mismatch or blocked (tier-3 challenge cooldown). A tier-2 challenge restore resumes agent control immediately once the challenge is gone.',
   close: 'Close this agent-controlled tab and retain its bounded recording.'
 };
 const skillExcluded = new Set(['tap', 'drag', 'mouse', 'screenshot', 'pdf', 'set', 'secret_fill', 'close']);

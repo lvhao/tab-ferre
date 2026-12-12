@@ -466,7 +466,17 @@ test('fixed actions support type, double click, hover, focus, check, multi-selec
 test('challenge pages stop the agent with CHALLENGE instead of returning data', async context => {
   const widget = fixture(context, '<div class="captcha-panel">verify</div><button>Read</button>');
   await assert.rejects(widget.page.snapshot(widget.identity()), error => error.code === 'CHALLENGE');
-  await assert.rejects(widget.page.read(widget.identity()), error => error.code === 'CHALLENGE');
+  await assert.rejects(widget.page.read(widget.identity()), error => {
+    assert.equal(error.code, 'CHALLENGE');
+    assert.equal(error.details.tier, 2);
+    assert.ok(error.details.kinds.includes('captcha'));
+    assert.match(error.details.origin, /^https?:\/\//);
+    assert.match(error.details.detectedAt, /^\d{4}-\d\d-\d\dT/);
+    // Details describe the obstacle, never the page content.
+    assert.equal(error.details.text, undefined);
+    assert.equal(error.details.title, undefined);
+    return true;
+  });
 
   const titled = fixture(context);
   titled.win.document.title = '安全验证';
@@ -476,6 +486,81 @@ test('challenge pages stop the agent with CHALLENGE instead of returning data', 
   await assert.rejects(wording.page.read(wording.identity()), error => error.code === 'CHALLENGE');
   // Snapshot does not scan body text, so a page without URL, title or widget signals still works.
   assert.ok((await wording.page.snapshot(wording.identity())).nodes.length > 0);
+});
+
+test('hidden challenge widgets do not stop the agent', async context => {
+  const hidden = fixture(context, [
+    '<div class="captcha-panel" style="display:none">verify</div>',
+    '<div class="g-recaptcha" hidden></div>',
+    '<div id="nc_1_wrapper" style="visibility:hidden"></div>',
+    '<button>Read</button>'
+  ].join(''));
+  assert.ok((await hidden.page.snapshot(hidden.identity())).nodes.length > 0);
+  assert.equal((await hidden.page.read(hidden.identity())).url.includes('fixture'), true);
+  assert.ok((await hidden.page.status(hidden.identity())).readyState);
+});
+
+test('visible reCAPTCHA badges and captcha help text are not challenges', async context => {
+  const badge = fixture(context, [
+    '<div class="grecaptcha-badge" style="width:256px;height:60px">',
+    '<iframe title="reCAPTCHA" src="https://www.google.com/recaptcha/api2/anchor?ar=1"></iframe>',
+    'protected by reCAPTCHA</div>',
+    '<p>This guide explains how sites ask you to verify you are human and send a verification code.</p>',
+    '<button>Read</button>'
+  ].join(''));
+  assert.ok((await badge.page.snapshot(badge.identity())).nodes.length > 0);
+  assert.equal((await badge.page.read(badge.identity())).title, 'Fixture');
+  assert.ok((await badge.page.status(badge.identity())).readyState);
+
+  // A hidden v3 badge is equally passive.
+  const hidden = fixture(context,
+    '<div class="grecaptcha-badge" style="display:none">protected by reCAPTCHA</div>');
+  assert.ok((await hidden.page.snapshot(hidden.identity())).nodes.length > 0);
+
+  // A badge plus an actual rate-limit notice is tier 1, never the badge alone.
+  const limited = fixture(context,
+    '<div class="grecaptcha-badge" style="width:256px;height:60px">protected by reCAPTCHA</div>' +
+    '<p>操作过于频繁，请稍后再试</p>');
+  await assert.rejects(limited.page.read(limited.identity()), error => {
+    assert.equal(error.code, 'CHALLENGE');
+    assert.equal(error.details.tier, 1);
+    assert.ok(error.details.kinds.includes('rate_limit'));
+    return true;
+  });
+});
+
+test('a challenge iframe outside a badge container is still detected', async context => {
+  const f = fixture(context, [
+    '<div class="grecaptcha-badge">protected by reCAPTCHA</div>',
+    '<iframe src="https://www.google.com/recaptcha/api2/bframe?k=x" title="recaptcha challenge" ' +
+      'style="width:400px;height:580px"></iframe>'
+  ].join(''));
+  await assert.rejects(f.page.read(f.identity()), error => {
+    assert.equal(error.code, 'CHALLENGE');
+    assert.equal(error.details.tier, 2);
+    assert.ok(error.details.kinds.includes('captcha'));
+    return true;
+  });
+});
+
+test('the third identical rate-limit page escalates to a handoff', async context => {
+  const f = fixture(context, '<p>操作过于频繁，请稍后再试</p>');
+  for (let attempt = 0; attempt < 2; attempt++)
+    await assert.rejects(f.page.read(f.identity()), error => {
+      assert.equal(error.code, 'CHALLENGE');
+      assert.equal(error.details.tier, 1);
+      assert.ok(error.details.kinds.includes('rate_limit'));
+      return true;
+    });
+  await assert.rejects(f.page.read(f.identity()), error => {
+    assert.equal(error.details.tier, 2);
+    assert.ok(error.details.kinds.includes('rate_limit'));
+    return true;
+  });
+  // A clean page resets the counter, so a working page never escalates.
+  const clean = fixture(context);
+  for (let attempt = 0; attempt < 4; attempt++)
+    assert.ok((await clean.page.snapshot(clean.identity())).nodes.length >= 0);
 });
 
 test('a plain click prefers native pointer input and falls back to the DOM click', async context => {

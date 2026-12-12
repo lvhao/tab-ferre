@@ -93,3 +93,104 @@ export function isHighRisk(origin) {
   const host = hostOf(origin);
   return Boolean(host) && highRiskHosts.some(item => host === item || host.endsWith(`.${item}`));
 }
+
+// Tiered challenge classification (§2.4 of the auth design). Pure and dependency-free: the
+// page helpers only collect visible signals, and both the extension and the tests classify
+// them here so one table decides what stops automation and how far.
+//
+// Signals are best-effort strings already narrowed by the caller: `url`, `title`, visible
+// `text` (first 4000 characters), `elements` tokens from challenge nodes that are actually
+// visible, the HTTP `status` when one was observed, `dom` booleans for nodes whose shape
+// matters more than their words, and `repeats` for the host's same-URL-no-change streak.
+// `unrecognized` marks "something tripped the detector but no kind matched"; the decision is
+// to treat it as tier 2, never to let an unknown bot-check through.
+
+const tier3Rules = [
+  { kind: 'account_locked',
+    pattern: /(?:账号已锁定|账户已锁定|账号被锁定|账户已被冻结|account\s+(?:has\s+been\s+)?(?:locked|suspended|restricted)|your account is locked)/i },
+  { kind: 'ip_blocked',
+    pattern: /(?:ip\s*(?:地址)?\s*(?:已被)?(?:封禁|限制)|您的\s*ip|当前\s*ip|ip\s+(?:address\s+)?(?:has been\s+)?(?:blocked|banned)|access (?:is )?(?:blocked|denied) (?:from|for) your (?:network|ip)|网络环境异常|检测到异常网络)/i },
+  { kind: 'legal_block',
+    pattern: /(?:法律|法规|合规)(?:要求|原因|限制)|legal (?:reasons|requirements)|due to legal|not available in your (?:country|region)|geo-?blocked|unavailable for legal reasons/i }
+];
+
+const tier2Rules = [
+  { kind: 'slider', dom: 'slider',
+    pattern: /(?:请按住滑块|拖动滑块完成|按住滑块|滑动验证|press\s*(?:and|&)\s*hold|slide\s+to\s+verify)/i },
+  // reCAPTCHA v3 badges and captcha FAQ copy are passive decoration, not a check the agent
+  // must hand over. The wording below only counts together with a visible widget (or in the
+  // active URL/title); a bare `captcha`/`recaptcha` word in body text is never enough.
+  { kind: 'captcha', dom: 'captcha', interactive: true,
+    pattern: /(?:人机验证|安全验证|图形验证码|verify you are human|unusual traffic|not a robot)/i },
+  { kind: 'otp', interactive: true,
+    pattern: /(?:one[-_ ]?time[-_ ]?code|短信验证码|邮箱验证码|语音验证码|verification code|verification pin|one[-_ ]?time (?:code|password)|\botp\b|动态码|校验码)/i },
+  { kind: '2fa',
+    pattern: /(?:two[-_ ]?factor|2fa|mfa|authenticator|two[-_ ]?step|两步验证|双重验证|二次验证|身份验证器)/i },
+  { kind: 'phone_verify',
+    pattern: /(?:手机(?:号)?(?:码)?验证|短信验证|phone (?:number )?verif|verify your (?:phone|mobile)|mobile verif)/i }
+];
+
+const tier1Rules = [
+  { kind: 'rate_limit', status: 429,
+    pattern: /(?:操作过于频繁|请求过于频繁|访问过于频繁|访问太频繁|请稍后再试|too many requests|rate[-_ ]?limit|slow down|request limit|429)/i }
+];
+
+const statusKinds = status => status === 429 ? ['rate_limit'] : status === 451 ? ['legal_block'] : [];
+
+// A `dom` rule matches a visible widget; a status rule matches the observed HTTP status; a
+// plain pattern matches the active page context (URL/title). An `interactive` rule also needs
+// a visible widget before body text can count, so a help page that merely explains CAPTCHA or
+// verification codes stays clean.
+const matchRules = (rules, haystack, dom, interactive) => rules.filter(rule =>
+  (rule.status && rule.status === Number(haystack.status)) ||
+  (rule.dom && dom[rule.dom] === true) ||
+  (rule.pattern.test(haystack.context) ||
+    (rule.pattern.test(haystack.text) && (!rule.interactive || interactive)))
+).map(rule => rule.kind);
+
+export function classifyChallenge(signals = {}) {
+  const url = String(signals.url ?? '');
+  const title = String(signals.title ?? '').trim();
+  const text = String(signals.text ?? '').slice(0, 4000);
+  const elements = Array.isArray(signals.elements)
+    ? signals.elements.map(item => String(item)).join(' ').toLowerCase()
+    : '';
+  const status = Number(signals.status) || 0;
+  const dom = signals.dom && typeof signals.dom === 'object' ? signals.dom : {};
+  const haystack = {
+    context: [url, title].join('\n'),
+    text: [url, title, text, elements].join('\n'), status
+  };
+  // Visible interactive widgets: the only evidence that lets passive captcha/OTP wording count.
+  const interactive = Boolean(dom.slider || dom.captcha || dom.otp || elements);
+  const kinds = [];
+  const add = list => { for (const kind of list) if (!kinds.includes(kind)) kinds.push(kind); };
+
+  add(matchRules(tier3Rules, haystack, dom, interactive));
+  add(matchRules(tier2Rules, haystack, dom, interactive));
+  add(matchRules(tier1Rules, haystack, dom, interactive));
+  add(statusKinds(status));
+
+  let tier = kinds.length === 0 ? 0
+    : kinds.some(kind => tier3Rules.some(rule => rule.kind === kind)) ? 3
+      : kinds.some(kind => tier2Rules.some(rule => rule.kind === kind)) ? 2 : 1;
+  // An unknown challenge is never allowed through: it is handled like a tier 2 handoff.
+  if (!tier && signals.unrecognized === true) {
+    kinds.push('challenge');
+    tier = 2;
+  }
+  // Three consecutive observations of the same challenge page mean retrying will not get the
+  // agent past it: escalate a tier-1 rate limit to a handoff. The caller only counts
+  // challenge verdicts, so a working page can never reach this branch.
+  if (tier < 2 && Number(signals.repeats) >= 3) {
+    if (!tier) kinds.push('repeated');
+    tier = 2;
+  }
+  const strong = Boolean(dom.slider || dom.captcha || status === 429 || status === 451 ||
+    tier3Rules.some(rule => rule.pattern.test(haystack.text)));
+  // A clean page is a confident "no"; an unnamed challenge is a low-confidence tier 2.
+  const confidence = tier === 0 ? 'high'
+    : kinds.includes('challenge') || kinds.includes('repeated') ? 'low'
+      : strong ? 'high' : 'medium';
+  return { tier, kinds, confidence };
+}

@@ -674,7 +674,8 @@ test('open_many reports a challenge through onChallenge so a workflow can abort 
 test('open_many cleanup with an exhausted deadline skips tabs already closed or handed off', async () => {
   const { workspace, archive, bridge, now } = fixture({}, {
     onOpen: args => args.url.endsWith('/1')
-      ? Object.assign(new Error('Challenge page detected'), { code: 'CHALLENGE', status: 409 }) : null
+      ? Object.assign(new Error('Challenge page detected'),
+        { code: 'CHALLENGE', status: 409, details: { tier: 3, kinds: ['account_locked'] } }) : null
   });
   // The challenge handoff and sibling sweep get a real budget; by the time close_opened runs,
   // the run's shared cleanup clock is spent.
@@ -813,7 +814,7 @@ test('AC-10: read_many halt (guard/fail_fast) is redacted and keeps its reason/c
 test('AC-10: read_many challenge halt exposes code/error/hasSecret/details at the top level', async () => {
   const { workspace, now } = fixture({}, {
     onRead: () => Object.assign(failure(`challenge at ${leak.readUrl}`, 'CHALLENGE'), {
-      details: { token: 'TOK_DETAILS', cooldownUntil: '2026-12-05T00:00:00Z' }
+      details: { tier: 3, kinds: ['account_locked'], token: 'TOK_DETAILS', cooldownUntil: '2026-12-05T00:00:00Z' }
     })
   });
   const ids = await seed(workspace, 2, now);

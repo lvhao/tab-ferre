@@ -284,8 +284,10 @@ export class ManagedTabs {
         // it, or the host cannot tell a safe retry from a possible double action.
         if (typeof error?.dispatched === 'boolean') failure.dispatched = error.dispatched;
         // A challenge page is a risk-control stop: yield the tab before returning, so the
-        // person can act even if the agent never calls handoff.
-        if (failure.code === codes.CHALLENGE) await this.#handoffChallenge(id, failure);
+        // person can act even if the agent never calls handoff. A rate limit (tier 1) is not
+        // a takeover: it stays with the agent under the host's retry cooldown.
+        if (failure.code === codes.CHALLENGE && failure.details?.tier !== 1)
+          await this.#handoffChallenge(id, failure);
         throw failure;
       }
     });
@@ -298,7 +300,9 @@ export class ManagedTabs {
     const handoff = new Command(this.#chrome, this.#timeouts.handoff, 'handoff');
     this.#commands.set(id, handoff);
     try {
-      await handoff.run(() => this.#setMode(entry, 'human', { strict:true }));
+      const handed = await handoff.run(() => this.#setMode(entry, 'human', { strict:true }));
+      // The host mints the restore token against this tab id, so report it with the failure.
+      error.details = { ...(error.details || {}), tabId: entry.tab, mode: handed?.mode || 'human' };
       error.message = `${error.message}; the tab has been handed off to the human`;
     } catch {
       error.message = `${error.message}; automatic handoff could not be confirmed; stop and request human takeover`;
@@ -1325,7 +1329,31 @@ export class ManagedTabs {
     if (!entry) throw new TabError(codes.NO_SUCH_TAB, 'No such managed tab');
     if (['download_status','download_cancel','download_release'].includes(action))
       return this.#downloadControl(entry, action, args);
-    if (action === 'handoff') { this.#dispatch(id); return this.#setMode(entry, 'human'); }
+    if (action === 'handoff') {
+      this.#dispatch(id);
+      const result = await this.#setMode(entry, 'human');
+      // The host binds the restore token to the live tab id, so it must be in the result.
+      return { ...result, tabId: entry.tab };
+    }
+    // Taking control back is the human-initiated counterpart of handoff: it re-checks the live
+    // tab and its origin before installing the agent binding again. Refs do not survive it.
+    if (action === 'resume') {
+      if (entry.mode !== 'human')
+        throw new TabError(codes.HUMAN_CONTROL, 'Session is not under human control');
+      this.#dispatch(id);
+      const chrome = this.#browser(entry);
+      const tab = await chrome.tabs.get(entry.tab).catch(() => null);
+      if (!tab) throw new TabError(codes.NO_SUCH_TAB, 'No such managed tab');
+      let current = null;
+      try { current = tab.url ? new URL(tab.url).origin : null; } catch {}
+      const expected = typeof args.expectOrigin === 'string' && args.expectOrigin
+        ? args.expectOrigin : entry.origin;
+      if (current !== entry.origin || current !== expected)
+        throw new TabError(codes.ORIGIN_MISMATCH, 'Tab left its session origin; human intervention required');
+      await this.#scope(entry);
+      const result = await this.#setMode(entry, 'agent', { strict:true });
+      return { ...result, tabId: entry.tab };
+    }
     if (action === 'ungroup') {
       // Ending a round removes its Chrome group without closing pages the human has taken over.
       const chrome = this.#browser(entry);

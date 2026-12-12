@@ -68,7 +68,7 @@ function fakeBridge() {
 }
 const challengeError = () => Object.assign(
   new Error('Challenge page detected; the tab has been handed off to the human'),
-  { code: 'CHALLENGE', status: 409 }
+  { code: 'CHALLENGE', status: 409, details: { tier: 3, kinds: ['account_locked'] } }
 );
 function fixture(context, env = {}) {
   const archive = memoryArchive(), bridge = fakeBridge();
@@ -97,7 +97,7 @@ test('a CHALLENGE stops the workflow, hands off, closes siblings and writes cool
   const sibling = await workspace.open(owner, { url: 'https://www.xiaohongshu.com/explore/2' }, now());
   bridge.fail(challenged.id, 'snapshot', Object.assign(
     new Error('Challenge page detected; the tab has been handed off to the human'),
-    { code: 'CHALLENGE', status: 409 }
+    { code: 'CHALLENGE', status: 409, details: { tier: 3, kinds: ['account_locked'] } }
   ));
 
   let failure;
@@ -234,7 +234,7 @@ test('the cooldown blocks high-risk navigation from another connection', async c
   }, now());
   bridge.fail(tab.id, 'snapshot', Object.assign(
     new Error('Challenge page detected; the tab has been handed off to the human'),
-    { code: 'CHALLENGE', status: 409 }
+    { code: 'CHALLENGE', status: 409, details: { tier: 3, kinds: ['account_locked'] } }
   ));
   await assert.rejects(workspace.perform({ owner }, tab.id, 'snapshot', {}), error => error.code === 'CHALLENGE');
 

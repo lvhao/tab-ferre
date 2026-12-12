@@ -4,6 +4,7 @@ import { basename } from 'node:path';
 import { isHighRisk } from '../extension/policy.js';
 import { automaticRetryLimit, inputs, newRoundSpec, validate, validateAction, webUrl } from './actions.js';
 import { codes, fail, undispatched, withAttempt } from './errors.js';
+import { createHandoffTokens } from './handoff-token.js';
 import {
   closeManyProperties, manyDefaultChars, manyDefaultPauseMs, manyLoadingRetries, manyLoadingRetryMs,
   manyMaxConcurrency, manyMaxTabs, manyMaxTotalChars, mapLimit, openManyProperties, rampWaves,
@@ -173,6 +174,71 @@ export function createWorkspace({
   // 30s TTL, while the host keeps the binding so a token can never outlive the grant it came
   // from or be reused after a failed call. Entries are removed in a finally block.
   const fillTokens = new Map(), fillTokenTtlMs = 30_000;
+  // Restore tokens are minted at handoff and redeemed once by handoff_restore. The signing key
+  // is process-random, so a restart invalidates every outstanding token; the map keeps the
+  // single-use binding to the tab and snapshot that was handed over.
+  const handoffTokens = createHandoffTokens({ now });
+  const restoreTokens = new Map();
+  const rateLimitCooldownMs = 15 * 60 * 1000;
+  const iso = value => (value ? new Date(value).toISOString() : null);
+  function issueRestore(session, tabId) {
+    if (session.restoreBlocked || !Number.isInteger(tabId)) return null;
+    const issued = handoffTokens.mint({
+      sessionId: session.id, tabId, origin: session.origin,
+      snapshotId: session.ax?.snapshotId || null
+    });
+    restoreTokens.set(session.id, {
+      token: issued.token, verify: handoffTokens.verify, tabId, expiresAt: issued.expiresAt,
+      snapshotId: issued.payload.snapshotId
+    });
+    return { restoreToken: issued.token, restoreExpiresAt: issued.expiresAt };
+  }
+  // The token only travels on results: error details pass through redactDeep, which blanks any
+  // token-shaped field. A caller that already handed the tab off re-reads it here.
+  function existingRestore(session) {
+    const entry = restoreTokens.get(session.id);
+    if (!entry || entry.expiresAt <= now()) return null;
+    return { restoreToken: entry.token, restoreExpiresAt: entry.expiresAt };
+  }
+  const dropRestore = id => restoreTokens.delete(id);
+  // A stale token says only why it is unusable; the tab id, snapshot and signature never leave
+  // the host, so a caller cannot learn whether a guessed token was close.
+  function staleHandoff(reason) {
+    const error = fail('Restore token is no longer valid; the person must hand the tab back from the page dock',
+      409, codes.HANDOFF_STALE);
+    error.details = { reason };
+    return error;
+  }
+  async function restoreHandoff(session, args) {
+    // A tier-3 hard block never mints a token, and any token that predates it stays dead: the
+    // session is not recoverable while the block/cooldown holds. Report it explicitly instead
+    // of letting the token check fall back to a generic `session_mismatch`.
+    if (session.restoreBlocked || safety.stopped(session.owner)) throw staleHandoff('blocked');
+    if (session.mode !== 'human') throw staleHandoff('session_mismatch');
+    const issued = restoreTokens.get(session.id);
+    if (!issued) throw staleHandoff('session_mismatch');
+    const checked = issued.verify(args.restoreToken);
+    if (!checked.ok) throw staleHandoff(checked.reason);
+    const payload = checked.payload;
+    if (payload.sessionId !== session.id || payload.tabId !== issued.tabId)
+      throw staleHandoff('session_mismatch');
+    if (payload.origin !== session.origin) throw staleHandoff('origin_changed');
+    try {
+      await bridge.call(session.id, 'resume', { expectOrigin: payload.origin });
+    } catch (error) {
+      const reason = error?.code === codes.NO_SUCH_TAB ? 'tab_closed'
+        : error?.code === codes.ORIGIN_MISMATCH ? 'origin_changed'
+          : error?.code === codes.HANDOFF_STALE ? error.details?.reason || 'session_mismatch'
+            : 'session_mismatch';
+      throw staleHandoff(reason);
+    }
+    dropRestore(session.id);
+    session.mode = 'agent';
+    return {
+      mode: 'agent', tabId: payload.tabId, requiresSnapshot: true,
+      ...(payload.snapshotId ? { snapshotId: payload.snapshotId } : {})
+    };
+  }
   const audit = auth?.auditPath ? auditLog({ path: auth.auditPath, now }) : null;
   const recordAudit = entry => {
     // A vault permission problem must not turn a completed fill into a failed one; the audit
@@ -384,10 +450,11 @@ export function createWorkspace({
     })().catch(() => {}).finally(() => { drainingChallenges = null; });
     return drainingChallenges;
   }
-  // A CHALLENGE is a whole-workflow stop, not a single-tab failure: no further automation
-  // for this owner, the challenged tab stays with the human, the workflow round's other
-  // agent tabs close, and a 24h cooldown is persisted. The error keeps its CHALLENGE code and
-  // gains partial/cooldown fields so a later workflow can return them in its digest.
+  // A tier-3 CHALLENGE is a whole-workflow stop, not a single-tab failure: no further
+  // automation for this owner, the challenged tab stays with the human, the workflow round's
+  // other agent tabs close, and a 24h cooldown is persisted. A tier-2 challenge is a session
+  // pause only: the tab is handed off, the owner keeps running, no cooldown is written and no
+  // sibling tab is closed, so `handoff_restore` can take the session back and continue.
   // Sibling closes share a bounded deadline: the extension may serialize them behind an
   // in-flight open, and a challenge must not wait that out before reporting.
   // The caller's cleanup clock must start at the challenge, before the sibling sweep, or a
@@ -404,7 +471,11 @@ export function createWorkspace({
   async function stopAfterChallenge(session, error, { cleanupRemaining = null } = {}) {
     if (error.safetyHandled) return;
     error.safetyHandled = true;
-    const info = safety.challenge({ owner: session.owner, session: session.id, origin: session.origin });
+    const tier = Number(error.details?.tier ?? 2);
+    const hardStop = tier >= 3;
+    const info = hardStop
+      ? safety.challenge({ owner: session.owner, session: session.id, origin: session.origin, tier })
+      : null;
     const localDeadline = Date.now() + challengeCleanupMs;
     const remainingMs = () => cleanupRemaining ? cleanupRemaining() : Math.max(0, localDeadline - Date.now());
     try {
@@ -425,6 +496,13 @@ export function createWorkspace({
           if (handed?.mode) {
             session.mode = handed.mode;
             archive.log(session, 'challenge-handoff', handed.mode);
+            // A tier-2 handoff is reversible for ten minutes; a tier-3 block never mints a
+            // token, so the agent cannot come back to a locked or legally blocked host. The
+            // token stays out of the details (redaction blanks it); the caller asks `handoff`.
+            if (handed.mode === 'human' && Number(error.details?.tier ?? 2) === 2
+              && issueRestore(session, handed.tabId)) {
+              error.details = { ...(error.details || {}), restoreAvailable: true };
+            }
           }
         }
       }
@@ -432,7 +510,8 @@ export function createWorkspace({
       archive.log(session, 'challenge-handoff', 'failed');
     }
     let closed = 0;
-    for (const item of archive.all()) {
+    // A tier-2 pause leaves sibling tabs alone; only a tier-3 hard block sweeps the round.
+    for (const item of hardStop ? archive.all() : []) {
       if (item.id === session.id || item.roundId !== session.roundId) continue;
       if (!['agent', 'opening'].includes(item.mode)) continue;
       if (busy.has(item.id)) {
@@ -452,20 +531,32 @@ export function createWorkspace({
       else if (['agent', 'opening'].includes(item.mode)) challengeCloses.add(item.id);
     }
     error.partial = true;
-    error.stopped = true;
-    error.cooldownUntil = info.cooldownUntil;
-    error.closedTabs = closed;
+    if (hardStop) {
+      error.stopped = true;
+      error.cooldownUntil = info.cooldownUntil;
+      error.closedTabs = closed;
+      error.details = {
+        ...(error.details || {}),
+        reason: 'challenge',
+        cooldownUntil: info.cooldownUntil,
+        remainingMs: Math.max(0, Date.parse(info.cooldownUntil) - now()),
+        stopped: true,
+        queuedTabs: challengeCloses.size,
+        closedTabs: closed
+      };
+      if (!error.message.includes('safety stop-all'))
+        error.message = `${error.message}; safety stop-all active, cooldown until ${info.cooldownUntil}`;
+      return;
+    }
+    // Tier 2: the session is paused by handing it to the person. Nothing owner-wide stops and
+    // no cooldown is written, so a successful `handoff_restore` can continue immediately.
+    error.stopped = false;
     error.details = {
       ...(error.details || {}),
-      reason: 'challenge',
-      cooldownUntil: info.cooldownUntil,
-      remainingMs: Math.max(0, Date.parse(info.cooldownUntil) - now()),
-      stopped: true,
-      queuedTabs: challengeCloses.size,
-      closedTabs: closed
+      reason: 'challenge', paused: true, tier: 2
     };
-    if (!error.message.includes('safety stop-all'))
-      error.message = `${error.message}; safety stop-all active, cooldown until ${info.cooldownUntil}`;
+    if (!error.message.includes('session paused'))
+      error.message = `${error.message}; the session is paused for human takeover`;
   }
   // The first tab of a round and a same-origin child share one creation path: quota, the
   // session record, the bridge call and failure bookkeeping stay in one place.
@@ -766,7 +857,12 @@ export function createWorkspace({
         op: 'secret_fill', origin: session.origin, grantId: args.grantId,
         usernameHash: hashUsername(grant.grant.username), result: 'ok'
       });
-      const reasons = Array.isArray(result?.challenge) ? result.challenge.map(String).slice(0, 8) : [];
+      // The extension reports {tier,kinds}; an older one reports a reasons array (always tier 2).
+      const reported = result?.challenge;
+      const challenge = Array.isArray(reported)
+        ? { tier: reported.length ? 2 : 0, kinds: reported.map(String).slice(0, 8) }
+        : { tier: Number(reported?.tier) || 0,
+            kinds: Array.isArray(reported?.kinds) ? reported.kinds.map(String).slice(0, 8) : [] };
       const submit = result?.submit && typeof result.submit === 'object'
         ? { ok: result.submit.ok === true,
             ...(typeof result.submit.method === 'string' && { method: result.submit.method }),
@@ -779,7 +875,7 @@ export function createWorkspace({
         ref: args.ref,
         origin: session.origin,
         ...(submit && { submit }),
-        challenge: { tier: reasons.length ? 2 : 0, kinds: reasons }
+        challenge
       };
     } catch (error) {
       recordAudit({
@@ -938,8 +1034,17 @@ export function createWorkspace({
         throw fail('Session is closed; open a new tab', 404, codes.NO_SUCH_TAB);
       if (session.mode === 'opening')
         throw fail('Session is still opening; inspect it before retrying', 409, codes.DOCUMENT_LOADING);
-      if (session.mode !== 'agent') {
-        if (action === 'handoff' && session.mode === 'human') return { mode: 'human' };
+      // A session that hit its rate limit twice stays parked until the window ends. This is a
+      // short cooldown, not the 24h safety stop: the round keeps running and close stays open.
+      if (session.rateLimit?.lockedUntil > now() && !['close', 'handoff'].includes(action)) {
+        const limit = session.rateLimit.lockedUntil;
+        const error = fail(`Rate-limit cooldown until ${iso(limit)}; wait before retrying`, 429, codes.RATE_LIMITED);
+        error.details = { tier: 1, cooldownUntil: iso(limit), remainingMs: Math.max(0, limit - now()), retriesLeft: 0 };
+        throw error;
+      }
+      if (session.mode !== 'agent' && action !== 'handoff_restore') {
+        if (action === 'handoff' && session.mode === 'human')
+          return { mode: 'human', ...(existingRestore(session) || {}) };
         throw fail('The user has control; wait for them to click “交还 Agent” in the page dock, then take a fresh snapshot',
           409, codes.HUMAN_CONTROL);
       }
@@ -961,7 +1066,9 @@ export function createWorkspace({
         }
         const sent = action === 'download'
           ? await downloadSession(session, args, options)
-          : action === 'secret_fill'
+          : action === 'handoff_restore'
+            ? { value: await restoreHandoff(session, args), attempt: 1 }
+            : action === 'secret_fill'
             ? { value: await secretFill(session, args, options), attempt: 1 }
             : action === 'login_result'
               ? { value: await loginResult(session, args, options), attempt: 1 }
@@ -985,7 +1092,14 @@ export function createWorkspace({
           });
           result.newTab = summary(child);
         }
-        if (['handoff', 'close'].includes(action) && result?.mode) session.mode = result.mode;
+        if (['handoff', 'close', 'handoff_restore'].includes(action) && result?.mode) session.mode = result.mode;
+        // A handoff result carries the restore capability back to the caller; the map keeps
+        // only what redemption needs, and the token itself is never written to the archive.
+        if (action === 'handoff' && session.mode === 'human') {
+          const restore = issueRestore(session, result?.tabId);
+          result = restore ? { ...result, ...restore } : result;
+        }
+        if (action === 'close') dropRestore(session.id);
         if (action === 'close' && session.mode === 'closed') removeEmptyDownloadDir(session.id);
         if (action === 'snapshot') {
           const snapshotId = randomUUID();
@@ -1045,8 +1159,31 @@ export function createWorkspace({
             result: 'failed', reason: error?.code || codes.ACTION_FAILED
           });
         if (error.code === codes.CHALLENGE) {
-          notifyChallenge(error, options.onChallenge);
-          await stopAfterChallenge(session, error, { cleanupRemaining: options.cleanupRemaining });
+          const tier = Number(error.details?.tier ?? 2);
+          if (tier <= 1) {
+            // A rate limit is not a takeover: the tab stays with the agent, the round keeps
+            // running and nothing is handed over. One retry per window is allowed; a second
+            // trigger locks this session until the window ends.
+            const at = now();
+            const limit = session.rateLimit || (session.rateLimit = { hits: 0, windowUntil: 0, lockedUntil: 0 });
+            if (limit.windowUntil <= at) { limit.hits = 0; limit.windowUntil = at + rateLimitCooldownMs; }
+            limit.hits += 1;
+            const retriesLeft = Math.max(0, 1 - (limit.hits - 1));
+            if (!retriesLeft) limit.lockedUntil = limit.windowUntil;
+            error.details = {
+              ...(error.details || {}), tier: 1,
+              cooldownUntil: iso(limit.windowUntil), remainingMs: Math.max(0, limit.windowUntil - at), retriesLeft
+            };
+            error.message = retriesLeft
+              ? `${error.message}; one retry is allowed in this session before the cooldown locks it`
+              : `${error.message}; rate-limit cooldown until ${iso(limit.windowUntil)}`;
+          } else {
+            // Tier 3 keeps the tab with the person, but the agent never returns: no token is
+            // minted and only this tier writes the persisted 24h safety cooldown.
+            if (tier >= 3) session.restoreBlocked = true;
+            notifyChallenge(error, options.onChallenge);
+            await stopAfterChallenge(session, error, { cleanupRemaining: options.cleanupRemaining });
+          }
         }
         throw error;
       } finally {

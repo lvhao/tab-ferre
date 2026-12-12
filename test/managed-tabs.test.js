@@ -331,7 +331,7 @@ test('human control takes effect at the action boundary and resuming invalidates
   assert.deepEqual(await tabs.inventory(),[{ id:'first',mode:'agent' }]);
   held.release();
   await filling;
-  assert.deepEqual(await taking,{ mode:'human' });
+  assert.deepEqual(await taking,{ mode:'human',tabId:browserTab.id });
   assert.equal(browserTab.dom.window.document.querySelector('input').value,'Before handoff');
   assert.equal(host.attached.size,0);
   assert.deepEqual(host.focus,[]);
@@ -1378,6 +1378,37 @@ test('download: download links and file inputs still require human control', asy
   await assert.rejects(tabs.execute('first','click',{ ref:fileRef }), error => {
     assert.equal(error.code, 'HUMAN_CONTROL');
     assert.match(error.message, /File inputs/);
+    return true;
+  });
+});
+
+test('resume takes a handed-off tab back only on its origin and while human-controlled', async context => {
+  const { tabs,host,browserTab } = await fixture(context);
+  await assert.rejects(tabs.execute('first','resume',{}), error => {
+    assert.equal(error.code,'HUMAN_CONTROL');
+    return true;
+  });
+  const handed = await tabs.execute('first','handoff');
+  assert.equal(handed.mode,'human');
+  assert.equal(handed.tabId,browserTab.id);
+  const resumed = await tabs.execute('first','resume',{ expectOrigin:'https://fixture.test' });
+  assert.equal(resumed.mode,'agent');
+  assert.equal(resumed.tabId,browserTab.id);
+  // Nothing about the restored tab is attached twice: a snapshot still works and refs are new.
+  const snapshot = await tabs.execute('first','snapshot');
+  assert.ok(snapshot.nodes.length > 0);
+  await tabs.execute('first','handoff');
+  // A person who navigates elsewhere keeps the tab: the origin check must fail before rebinding.
+  browserTab.url = 'https://other.test/page';
+  await assert.rejects(tabs.execute('first','resume',{ expectOrigin:'https://fixture.test' }), error => {
+    assert.equal(error.code,'ORIGIN_MISMATCH');
+    return true;
+  });
+  // The host's origin check cannot save a tab that is gone: the live-tab lookup fails first.
+  browserTab.url = 'https://fixture.test/back';
+  host.tabs.delete(browserTab.id);
+  await assert.rejects(tabs.execute('first','resume',{ expectOrigin:'https://fixture.test' }), error => {
+    assert.equal(error.code,'NO_SUCH_TAB');
     return true;
   });
 });
