@@ -46,7 +46,7 @@ A lightweight MCP plugin that ferries agent commands to concurrent browser tabs.
   tab-ferre console|errors SESSION [--clear]
   tab-ferre set SESSION viewport|device|geo|offline|media|headers|credentials ARGS...
   tab-ferre handoff SESSION | handoff-restore SESSION TOKEN | close [SESSION] | round-end
-  tab-ferre safety status | safety clear --confirm
+  tab-ferre safety status
   tab-ferre run SESSION FILE|- [--snapshot]
   tab-ferre read-many SESSION... [--concurrency N] [--max-chars N] [--no-text] [--fail-fast]
   tab-ferre close-many SESSION... [--concurrency N] [--no-keep-human]
@@ -285,12 +285,10 @@ async function main() {
   if (command === 'close' && args.length === 0) return call('release');
   if (command === 'round-end') return call('round_end');
   if (command === 'safety') {
-    const { positional, values } = options(args, ['confirm']);
-    if (positional.length !== 1 || !['status', 'clear'].includes(positional[0]))
-      throw new Error('Expected safety status|clear');
-    if (positional[0] === 'clear' && !values.confirm)
-      throw new Error('safety clear requires --confirm');
-    return call('safety', null, { action: positional[0], ...(values.confirm ? { confirm: true } : {}) });
+    const { positional } = options(args, []);
+    if (positional.length !== 1 || positional[0] !== 'status')
+      throw new Error('Expected safety status');
+    return call('safety', null, { action: 'status' });
   }
   if (command === 'skill' && args[0] === 'list') return (await import('../src/skills.js')).listSkills();
   if (command === 'skill' && args[0] === 'run' && args.length === 3)

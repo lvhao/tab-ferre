@@ -672,7 +672,7 @@ export function createWorkflow({
       budget: { maxTabs: 10, maxNavigations, stepTimeoutMs: maxStepTimeoutMs },
       counts: { opened: 0, read: 0, closed: 0, extracted: 0, failed: 0, steps: 0 },
       peakTabs: 0, navigations: 0, detailNavigations: 0, navigationsPerMinute: 0,
-      challenge: false, cooldownUntil: null, partial: false,
+      challenge: false, partial: false,
       artifact: null, reason: null
     };
     const steps = [];
@@ -856,7 +856,7 @@ export function createWorkflow({
       await safety.guardNavigation(ownerId, {
         origin: definition.origin || definition.steps[0]?.url || 'https://fixture.test',
         profile: definition.profile, allowFast: definition.allowFast,
-        count: 0, cooldownAll: true, signal: controller.signal
+        count: 0, signal: controller.signal
       });
       check();
     };
@@ -870,7 +870,7 @@ export function createWorkflow({
     const job = (async () => {
     try {
       // A fresh owner never inherits an earlier stop, so select the workflow's profile once
-      // and let guardBatch guardNavigation use it (cooldown, stop-all and the tab budget).
+      // and let guardBatch guardNavigation use it (stop-all and the tab budget).
       safety.selectProfile(ownerId, { profile: definition.profile, allowFast: definition.allowFast });
       safety.guardBatch({
         owner: ownerId, origin: definition.steps[0]?.url,
@@ -996,7 +996,7 @@ export function createWorkflow({
             const requestedBatchSize = step.batchSize ?? maxBatch;
             // The profile budget binds a batch just as hard as the round and host caps:
             // open_many rejects a batch larger than the profile total before its own allowance
-            // logic can run. guardBatch with tabs:0 keeps the stop-all/cooldown checks and
+            // logic can run. guardBatch with tabs:0 keeps the stop-all checks and
             // returns the same maxTabs open_many will apply.
             const profileTabs = () => {
               if (typeof safety.guardBatch !== 'function') return maxBatch;
@@ -1123,8 +1123,6 @@ export function createWorkflow({
                     step: index + 1, type: step.type, phase: 'read',
                     ...artifactError({ message: read.error || stopCode, code: read.code || stopCode })
                   });
-                  if (stopCode === codes.COOLDOWN)
-                    digest.cooldownUntil = safety.status(ownerId).cooldownUntil || digest.cooldownUntil;
                   if (stopCode !== 'CHALLENGE') abort(stopCode);
                 }
                 for (const item of read.results) {
@@ -1162,7 +1160,6 @@ export function createWorkflow({
                 if (read?.challenge || (read?.results || []).some(item => item.code === codes.CHALLENGE)) {
                   digest.challenge = true;
                   abort('CHALLENGE');
-                  digest.cooldownUntil = safety.status(ownerId).cooldownUntil;
                 } else if (externalCancel) {
                   // An external cancel during the last read still makes the run partial.
                   rememberReason('CANCELLED');
@@ -1174,7 +1171,6 @@ export function createWorkflow({
               if (opened.code === 'CHALLENGE' || openFailures.some(item => item.code === codes.CHALLENGE)) {
                 digest.challenge = true;
                 abort('CHALLENGE');
-                digest.cooldownUntil = safety.status(ownerId).cooldownUntil;
               } else if (!opened.ok || opened.partial || openFailures.length) {
                 const code = opened.code || 'PARTIAL';
                 digest.errors.push({
@@ -1185,13 +1181,11 @@ export function createWorkflow({
                 });
                 batchFailures.push(...failureDetails(openFailures));
                 // A single open failure is reported but does not stop later batches. Stops,
-                // quota, cooldown and cancellation do.
-                const stopCodes = new Set([codes.QUOTA_EXCEEDED, codes.COOLDOWN, codes.STOPPED, 'BUDGET_EXCEEDED', 'CANCELLED']);
+                // quota and cancellation do.
+                const stopCodes = new Set([codes.QUOTA_EXCEEDED, codes.STOPPED, 'BUDGET_EXCEEDED', 'CANCELLED']);
                 if (externalCancel || stopCodes.has(code)) {
                   batchCode = code;
                   rememberReason(externalCancel ? 'CANCELLED' : code);
-                  if (code === codes.COOLDOWN)
-                    digest.cooldownUntil = safety.status(ownerId).cooldownUntil || digest.cooldownUntil;
                 }
               }
             }
@@ -1232,15 +1226,12 @@ export function createWorkflow({
             if (read.challenge) {
               digest.challenge = true;
               abort('CHALLENGE');
-              digest.cooldownUntil = safety.status(ownerId).cooldownUntil;
             }
             const readFailures = read.results.filter(item => !item.ok && !item.skipped);
             const readStopped = read.stopped || read.code || read.challenge || externalCancel;
             const stopCode = externalCancel ? 'CANCELLED' : (read.code || (read.challenge ? 'CHALLENGE' : 'STOPPED'));
             if (readStopped) {
               rememberReason(stopCode);
-              if (stopCode === codes.COOLDOWN)
-                digest.cooldownUntil = safety.status(ownerId).cooldownUntil || digest.cooldownUntil;
               if (stopCode !== 'CHALLENGE') abort(stopCode);
             }
             if (readStopped || readFailures.length) {
@@ -1326,14 +1317,7 @@ export function createWorkflow({
           if (challengeStop) {
             digest.challenge = true;
             abort('CHALLENGE');
-            digest.cooldownUntil = error.cooldownUntil || error.details?.cooldownUntil ||
-              safety.status(ownerId).cooldownUntil || digest.cooldownUntil;
           }
-          // A cooldown can start mid-run (another owner's challenge); keep its timestamp even
-          // when the guard rejects a step before any tab opens.
-          if (error.code === codes.COOLDOWN)
-            digest.cooldownUntil = error.details?.cooldownUntil ||
-              safety.status(ownerId).cooldownUntil || digest.cooldownUntil;
           // The workspace challenge handler closes the round's sibling tabs before returning;
           // those closes belong to this run's counts, or opened-closed drifts by their number.
           digest.counts.closed += Number.isInteger(error.closedTabs) ? error.closedTabs : 0;
@@ -1369,9 +1353,9 @@ export function createWorkflow({
     } catch (error) {
       fatal = error;
       rememberReason(error.workflowReason || error.code || 'FAILED');
-      if (error.code === codes.COOLDOWN || error.code === codes.STOPPED) {
-        digest.cooldownUntil = error.details?.cooldownUntil || digest.cooldownUntil;
-      } else digest.errors.push({ step: 0, ...artifactError(error) });
+      if (error.code === codes.STOPPED) {
+        digest.errors.push({ step: 0, ...artifactError(error) });
+      }
     } finally {
       // Always clean up this workflow's own round. Challenge tabs were handed off by the
       // workspace and are left for the human; all other agent tabs are closed here.

@@ -207,9 +207,8 @@ test('a tier-2 challenge hands off, exposes the restore token on handoff and res
   // The token never rides on details: that channel is redacted by key name.
   assert.equal(failure.details.restoreToken, undefined);
   assert.equal((await workspace.inspect({ owner }, session.id)).mode, 'human');
-  // A tier-2 challenge pauses this session only: no stop-all, no cooldown.
+  // A tier-2 challenge pauses this session only: no stop-all.
   assert.equal(safety.stopped(owner), false);
-  assert.equal(safety.status(owner).cooldownActive, false);
 
   const handed = await workspace.perform({ owner }, session.id, 'handoff', {});
   assert.equal(handed.mode, 'human');
@@ -250,7 +249,6 @@ test('a tier-2 challenge pauses only the challenged session and closes no siblin
   assert.equal((await workspace.inspect({ owner }, second.id)).mode, 'agent');
   assert.equal(bridge.calls.filter(call => call.action === 'close').length, 0);
   assert.equal(safety.stopped(owner), false);
-  assert.equal(safety.status(owner).cooldownActive, false);
 
   const handed = await workspace.perform({ owner }, first.id, 'handoff', {});
   await workspace.perform({ owner }, first.id, 'handoff_restore', { restoreToken: handed.restoreToken });
@@ -306,7 +304,6 @@ test('a tier-3 block hands off without a token and the session cannot be restore
   assert.equal(failure.details.restoreAvailable, undefined);
   assert.equal((await workspace.inspect({ owner }, session.id)).mode, 'human');
   assert.equal(safety.stopped(owner), true);
-  assert.equal(safety.status(owner).cooldownActive, true);
 
   const handed = await workspace.perform({ owner }, session.id, 'handoff', {});
   assert.equal(handed.restoreToken, undefined);
@@ -334,9 +331,8 @@ test('a legacy CHALLENGE without details is still a 409 handoff', async context 
   assert.equal(failure.details.reason, 'challenge');
   assert.equal((await workspace.inspect({ owner }, session.id)).mode, 'human');
   assert.ok(bridge.calls.some(call => call.action === 'handoff'));
-  // An old peer that sends no tier is treated as reversible: no stop-all or cooldown.
+  // An old peer that sends no tier is treated as reversible: no stop-all.
   assert.equal(safety.stopped(owner), false);
-  assert.equal(safety.status(owner).cooldownActive, false);
   const handed = await workspace.perform({ owner }, session.id, 'handoff', {});
   await workspace.perform({ owner }, session.id, 'handoff_restore', { restoreToken: handed.restoreToken });
   assert.deepEqual((await workspace.perform({ owner }, session.id, 'snapshot', {})).nodes, []);

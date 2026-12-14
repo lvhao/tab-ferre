@@ -104,7 +104,7 @@ Every open is paced by the safety governor. The default is `safe`:
 - Never select `balanced` or `fast` on your own. State the profile and the expected tab count to the user; `fast` needs explicit approval.
 - The active-tab column is the batch/workflow budget. A plain single `open` is paced but only capped by the hard 10-tab round limit; do not use single opens to get around a batch quota.
 - `open-many` has no profile parameter and runs at `safe`. Put a wider batch in a `workflow`.
-- `safety status` (MCP `tab_ferre_safety`) shows the current profile, cooldown, stop-all and the last-minute navigation count. Never clear a cooldown automatically; only the user can run `tab-ferre safety clear --confirm`.
+- `safety status` (MCP `tab_ferre_safety`) shows the current profile, stop-all and the last-minute navigation count. Stop-all is not persisted: it ends with the workflow or when the round is closed.
 - Do not fan out parallel tool calls to get around pacing or the 10-tab cap. The 120/minute window is host-wide, tab caps are per batch/round, and a challenge stops the whole owner, not just one tab.
 
 ## Screenshots and list work
@@ -138,7 +138,7 @@ Avoid screenshots on login, captcha, payment and personal pages: the image is pa
 - On high-risk sites keep humanized input on; never pass `humanize=false` there.
 - Do not reverse-engineer or call internal site APIs, capture network traffic/HAR, or run arbitrary JavaScript/CDP. TabFerre exposes fixed actions only.
 - If a captcha or human-verification challenge appears, stop; TabFerre starts automatic handoff. Do not retry, do not switch profiles, and do not try to solve it.
-- A challenge writes a 24-hour cooldown. Only the user can clear it with `tab-ferre safety clear --confirm`; never clear it automatically.
+- A challenge stops the owner for the rest of the workflow/round. Nothing is persisted; do not retry the challenged site in the same round.
 - The user can take over a tab at any time. While a tab is under human control, do not act on it.
 - When the user asks to see the page, use `screenshot` or hand off instead of focusing Chrome.
 
@@ -149,8 +149,7 @@ Avoid screenshots on login, captcha, payment and personal pages: the image is pa
 | `DOCUMENT_LOADING` | Wait and snapshot again. |
 | `STALE_REF`, `DOCUMENT_CHANGED` | Take a new snapshot. |
 | `HUMAN_CONTROL` | The user owns this tab; stop acting on it. |
-| `CHALLENGE` | Stop and wait for the user. Automatic handoff is attempted; an unconfirmed handoff still needs human help. A 24-hour cooldown follows; do not retry or change profile. |
-| `COOLDOWN` | A challenge cooldown is active. Every batch and high-risk open is refused until `details.cooldownUntil`; ordinary sites may still work for other owners. End the round and tell the user the timestamp; only they can clear it. |
+| `CHALLENGE` | Stop and wait for the user. Automatic handoff is attempted; an unconfirmed handoff still needs human help. The owner stays stopped for the rest of the round; do not retry or change profile. |
 | `RATE_LIMITED` | This profile's pacing is exhausted. Wait for the retry hint or use a smaller batch; do not parallelize to bypass it. |
 | `STOPPED` | Stop-all is active for this workflow after a challenge. Close or hand off its tabs, end the round, and do not continue; stop-all ends with the round. |
 | `BUDGET_EXCEEDED` | The workflow ran out of `budgetMs`. The digest is partial and cleanup ran; narrow the scope or raise the budget (maximum 120000). |

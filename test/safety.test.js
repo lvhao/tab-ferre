@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  cooldownMs, createSafety, defaultProfile, hardMaxNavigationsPerMinute, hardMaxTabs, profiles
+  createSafety, defaultProfile, hardMaxNavigationsPerMinute, hardMaxTabs, profiles
 } from '../src/safety.js';
 import { createRpc } from '../src/rpc.js';
 import { toolList } from '../src/mcp.js';
@@ -19,7 +19,7 @@ const other = 'b'.repeat(32);
 function fixture() {
   const stateDir = mkdtempSync(join(tmpdir(), 'tab-ferre-safety-'));
   let current = 1_000_000;
-  const safety = createSafety({ stateDir, now: () => current });
+  const safety = createSafety({ now: () => current });
   return {
     stateDir,
     safety,
@@ -62,7 +62,7 @@ test('concurrent waiters cannot overdraw the bucket', async () => {
   let current = 1_000_000;
   // Every requested wait advances the virtual clock, so concurrent waiters interleave the
   // same way real timers would while the test stays deterministic and fast.
-  const safety = createSafety({ stateDir, now: () => current, sleep: async () => { current += 5_000; } });
+  const safety = createSafety({ now: () => current, sleep: async () => { current += 5_000; } });
   try {
     const origin = 'https://example.org';
     for (let index = 0; index < profiles.safe.totalTabs; index++)
@@ -95,7 +95,7 @@ test('a waiting navigation aborts when a challenge stops the workflow', async ()
   let current = 1_000_000;
   let safety;
   safety = createSafety({
-    stateDir, now: () => current,
+    now: () => current,
     sleep: async () => { current += 5_000; safety.stop(owner, { reason: 'challenge' }); }
   });
   try {
@@ -202,89 +202,33 @@ test('high-risk sites refuse humanize:false while other sites keep the fast path
   assert.doesNotThrow(() => safety.assertHumanized('https://example.org', false));
 });
 
-test('a challenge writes a 24h cooldown, stops the workflow, and only confirm clears it', async () => {
-  const { safety, stateDir, now, advance } = fixture();
+test('a challenge stops the owner until the round resumes, with nothing persisted', async () => {
+  const { safety } = fixture();
   const info = safety.challenge({ owner, session: 'session-1', origin: 'https://www.xiaohongshu.com' });
-  const until = Date.parse(info.cooldownUntil);
-  assert.equal(info.stopped, true);
-  assert.equal(until, now() + cooldownMs);
-  assert.equal(info.persisted, true);
+  assert.deepEqual(info, { stopped: true });
 
   const status = safety.status(owner);
-  assert.equal(status.cooldownActive, true);
   assert.equal(status.stopped, true);
-  assert.equal(status.cooldownUntil, new Date(until).toISOString());
-  assert.equal(status.cooldownReason, 'challenge');
-  assert.equal(status.cooldownRemainingMs, cooldownMs);
   assert.equal(status.navigationsLastMinute, 0);
+  assert.equal('cooldownActive' in status, false);
 
-  // High-risk navigation hits the cooldown first; any other navigation is stopped for this
-  // workflow; another owner may still work on ordinary sites.
+  // The challenged owner is stopped on every origin; another owner is untouched, including
+  // on the site where the challenge happened.
   await assert.rejects(
     safety.guardNavigation(owner, { origin: 'https://www.xiaohongshu.com' }),
-    error => {
-      assert.equal(error.code, 'COOLDOWN');
-      assert.match(error.message, /safety clear --confirm/);
-      assert.equal(error.details.reason, 'challenge');
-      assert.equal(error.details.cooldownUntil, info.cooldownUntil);
-      assert.ok(error.details.remainingMs > 0 && error.details.remainingMs <= cooldownMs);
-      return true;
-    }
+    error => error.code === 'STOPPED'
   );
   await assert.rejects(
     safety.guardNavigation(owner, { origin: 'https://example.org' }),
     error => error.code === 'STOPPED'
   );
   await safety.guardNavigation(other, { origin: 'https://example.org' });
+  await safety.guardNavigation(other, { origin: 'https://www.xiaohongshu.com' });
 
-  const record = JSON.parse(readFileSync(join(stateDir, 'safety.json'), 'utf8'));
-  assert.equal(record.version, 1);
-  assert.equal(record.cooldownUntil, until);
-  assert.equal(record.host, 'www.xiaohongshu.com');
-
-  // A restarted host reads the same cooldown from disk.
-  const restarted = createSafety({ stateDir, now });
-  assert.equal(restarted.status(other).cooldownActive, true);
-  await assert.rejects(
-    restarted.guardNavigation(other, { origin: 'https://www.xiaohongshu.com' }),
-    error => error.code === 'COOLDOWN'
-  );
-
-  // Clearing is a human decision: it needs confirm:true and never resets pacing.
-  assert.throws(() => restarted.clear({}), error => error.code === 'INVALID_REQUEST');
-  assert.throws(() => restarted.clear({ confirm: false }), error => error.code === 'INVALID_REQUEST');
-  const cleared = restarted.clear({ confirm: true });
-  assert.equal(cleared.cooldownActive, false);
-  assert.equal(cleared.cooldownUntil, null);
-  // The stop belongs to the workflow, not the cooldown: clearing on any host does not
-  // resume the challenged owner.
-  assert.equal(safety.stopped(owner), true);
-  safety.resume(owner);
-  await restarted.guardNavigation(other, { origin: 'https://www.xiaohongshu.com' });
-  assert.equal(JSON.parse(readFileSync(join(stateDir, 'safety.json'), 'utf8')).cooldownUntil, null);
-
-  // The cooldown expires on its own after 24h.
-  restarted.challenge({ owner: other, session: 'session-2', origin: 'https://www.xiaohongshu.com' });
-  advance(cooldownMs + 1);
-  assert.equal(restarted.status(other).cooldownActive, false);
-  assert.equal(restarted.status(other).stopped, true);
-  restarted.resume(other);
-  await restarted.guardNavigation(other, { origin: 'https://www.xiaohongshu.com' });
-});
-
-test('clear removes only the cooldown; stop-all stays until the workflow resumes', async () => {
-  const { safety } = fixture();
-  safety.challenge({ owner, session: 'session-1', origin: 'https://www.xiaohongshu.com' });
-  assert.equal(safety.stopped(owner), true);
-  const cleared = safety.clear({ confirm: true });
-  assert.equal(cleared.cooldownActive, false);
-  assert.equal(cleared.cooldownReason, null);
-  assert.equal(safety.stopped(owner), true);
-  await assert.rejects(safety.guardNavigation(owner, { origin: 'https://example.org' }),
-    error => error.code === 'STOPPED');
+  // Ending the round lifts the stop; the next request starts clean.
   safety.resume(owner);
   assert.equal(safety.stopped(owner), false);
-  await safety.guardNavigation(owner, { origin: 'https://example.org' });
+  await safety.guardNavigation(owner, { origin: 'https://www.xiaohongshu.com' });
 });
 
 test('stop-all can be driven directly by a workflow and resumed with the round', async () => {
@@ -306,31 +250,22 @@ test('the safety tool is exposed to MCP clients in the full profile', () => {
   assert.ok(full.includes('tab_ferre_safety'));
   assert.ok(!toolList('core').map(tool => tool.name).includes('tab_ferre_safety'));
   const safetyTool = toolList('full').find(tool => tool.name === 'tab_ferre_safety');
-  assert.deepEqual(safetyTool.inputSchema.properties.action.enum, ['status', 'clear']);
+  assert.deepEqual(Object.keys(safetyTool.inputSchema.properties), []);
   assert.equal(safetyTool.inputSchema.required.length, 0);
 });
 
-test('the rpc layer maps safety status and clear onto the workspace', async () => {
+test('the rpc layer maps safety status onto the workspace', async () => {
   const rpc = createRpc({
-    workspace: {
-      safetyStatus: actor => ({ statusFor: actor.owner }),
-      safetyClear: (actor, args) => ({ cleared: args.confirm, owner: actor.owner })
-    }
+    workspace: { safetyStatus: actor => ({ statusFor: actor.owner }) }
   });
   assert.deepEqual(await rpc({ action: 'safety', args: {}, owner: 'owner-1' }), { statusFor: 'owner-1' });
-  assert.deepEqual(
-    await rpc({ action: 'safety', args: { action: 'clear', confirm: true }, owner: 'owner-1' }),
-    { cleared: true, owner: 'owner-1' }
-  );
 });
 
-test('the CLI refuses to clear a cooldown without --confirm', () => {
-  assert.throws(
-    () => execFileSync(process.execPath, [cli, 'safety', 'clear'], { encoding: 'utf8', stdio: 'pipe' }),
-    error => /safety clear requires --confirm/.test(String(error.stderr))
-  );
-  assert.throws(
-    () => execFileSync(process.execPath, [cli, 'safety', 'reset'], { encoding: 'utf8', stdio: 'pipe' }),
-    error => /Expected safety status\|clear/.test(String(error.stderr))
-  );
+test('the CLI accepts only safety status and no longer offers clear', () => {
+  for (const args of [['safety', 'clear'], ['safety', 'reset']]) {
+    assert.throws(
+      () => execFileSync(process.execPath, [cli, ...args], { encoding: 'utf8', stdio: 'pipe' }),
+      error => /Expected safety status/.test(String(error.stderr))
+    );
+  }
 });

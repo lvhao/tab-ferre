@@ -132,11 +132,10 @@ test('maintenance reserves an idle host, blocks commands and checks reservation 
   }
 });
 
-test('a safety cooldown reaches CLI clients with structured details', async () => {
+test('a stale safety.json no longer blocks or reports a cooldown', async () => {
   mkdirSync(home, { recursive: true, mode: 0o700 });
-  const until = Date.now() + 60 * 60 * 1000;
   writeFileSync(join(home, 'safety.json'), JSON.stringify({
-    version: 1, cooldownUntil: until, host: 'www.xiaohongshu.com', reason: 'challenge',
+    version: 1, cooldownUntil: Date.now() + 60 * 60 * 1000, host: 'www.xiaohongshu.com', reason: 'challenge',
     at: new Date().toISOString()
   }));
   const socketPath = socketPathFor('safety');
@@ -147,13 +146,11 @@ test('a safety cooldown reaches CLI clients with structured details', async () =
     stdin.write(encodeFrame({ type: 'hello', version: '0.1.0', protocol: 2, sessions: [] }));
     await wait(20);
     const reply = await request(socketPath, {
-      action: 'open', owner, args: { url: 'https://www.xiaohongshu.com/explore', name: '冷却' }
+      action: 'safety', owner, args: { action: 'status' }
     });
-    assert.equal(reply.code, 'COOLDOWN');
-    assert.equal(reply.status, 429);
-    assert.equal(reply.details.reason, 'challenge');
-    assert.equal(reply.details.cooldownUntil, new Date(until).toISOString());
-    assert.ok(reply.details.remainingMs > 0 && reply.details.remainingMs <= 60 * 60 * 1000);
+    assert.equal(reply.value.stopped, false);
+    assert.equal('cooldownUntil' in reply.value, false);
+    assert.equal('cooldownActive' in reply.value, false);
   } finally {
     host.stop();
     rmSync(home, { recursive: true, force: true });

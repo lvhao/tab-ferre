@@ -8,7 +8,7 @@ import { createSafety, hardMaxNavigationsPerMinute } from '../src/safety.js';
 import { lifecyclePolicy } from '../src/lifecycle.js';
 
 // C4 safety integration with the PR #8 batch primitives: open_many is paced and gated as a
-// batch, read_many only checks stop/cooldown (count 0), close_many is never gated, and the
+// batch, read_many only checks stop-all (count 0), close_many is never gated, and the
 // host-wide 120/minute window still binds parallel batches.
 
 function memoryArchive() {
@@ -76,7 +76,7 @@ function fixture(context, env = {}, hooks = {}) {
   // wait (and the refill it buys) without sleeping; `onSleep` lets a test change safety state
   // while a caller is waiting.
   const safety = createSafety({
-    stateDir, now: () => current,
+    now: () => current,
     sleep: async milliseconds => {
       current += milliseconds;
       hooks.onSleep?.(milliseconds);
@@ -194,10 +194,10 @@ test('a workflow guard that throws after the safety charge gets that token refun
   assert.equal(safety.status(owner).navigationsLastMinute, 0);
 });
 
-test('a cooldown that starts during a pacing wait stops the rest of open_many', async context => {
+test('a stop that starts during a pacing wait stops the rest of open_many', async context => {
   let safety;
   const state = fixture(context, {}, {
-    onSleep: () => safety.challenge({ owner: other, session: 'session-1', origin: 'https://fixture.test' })
+    onSleep: () => safety.challenge({ owner, session: 'session-1', origin: 'https://fixture.test' })
   });
   safety = state.safety;
   const { workspace, now } = state;
@@ -209,9 +209,10 @@ test('a cooldown that starts during a pacing wait stops the rest of open_many', 
     }, now()));
   for (const seed of seeds) await workspace.perform({ owner }, seed.id, 'close', {});
 
-  // fixture.test is not a high-risk host: the batch cooldown gate must reject it anyway.
-  const result = await workspace.openMany(owner, { urls: batchUrls('cooldown-wait', 2), batchPauseMs: 0 }, now());
-  assert.equal(result.code, 'COOLDOWN');
+  // The stop arrives while the batch waits for a pacing token; the next item sees it and the
+  // rest of the batch is skipped rather than opened.
+  const result = await workspace.openMany(owner, { urls: batchUrls('stop-wait', 2), batchPauseMs: 0 }, now());
+  assert.equal(result.code, 'STOPPED');
   assert.equal(result.stopped, true);
   assert.equal(result.opened, 0);
   assert.equal(result.skipped, 2);
@@ -240,23 +241,21 @@ test('a permissive workflow guard cannot bypass guardBatch', async context => {
     workspace.openMany(owner, { urls: batchUrls('bypass', 2), newRound: true }, 1_000_000, {
       guard: async () => { called += 1; }
     }),
-    error => error.code === 'COOLDOWN'
+    error => error.code === 'STOPPED'
   );
   assert.equal(called, 0);
 });
 
-test('an active cooldown rejects a whole open_many batch before any tab is reserved', async context => {
+test('another owner\'s challenge does not gate this owner\'s open_many', async context => {
   const { workspace, bridge, safety } = fixture(context);
   safety.challenge({ owner: other, session: 'session-1', origin: 'https://www.xiaohongshu.com' });
   const calls = bridge.calls.length;
-  await assert.rejects(
-    workspace.openMany(owner, { urls: batchUrls('cooldown', 3), newRound: true }, 1_000_000),
-    error => error.code === 'COOLDOWN' &&
-      error.details.reason === 'challenge' &&
-      error.details.remainingMs > 0
-  );
-  assert.equal(bridge.calls.length, calls);
+  const batch = await workspace.openMany(owner, { urls: batchUrls('other-stop', 3), newRound: true }, 1_000_000);
+  assert.equal(batch.ok, true);
+  assert.equal(batch.opened, 3);
+  assert.equal(bridge.calls.length > calls, true);
   assert.equal(safety.status(owner).stopped, false);
+  assert.equal(safety.status(other).stopped, true);
 });
 
 test('stop-all rejects open_many while close still works', async context => {
@@ -279,7 +278,7 @@ test('stop-all rejects open_many while close still works', async context => {
   assert.equal(safety.status(owner).navigationsLastMinute, 2);
 });
 
-test('read_many only gates on stop/cooldown and never charges a navigation token', async context => {
+test('read_many only gates on stop-all and never charges a navigation token', async context => {
   const { workspace, bridge, safety, now } = fixture(context);
   const tabs = [];
   for (let index = 0; index < 4; index++)
@@ -300,19 +299,23 @@ test('read_many only gates on stop/cooldown and never charges a navigation token
   );
 });
 
-test('read_many stops scheduling when a challenge has set the cooldown', async context => {
+test('read_many stops while stop-all is active and works again after the round resumes', async context => {
   const { workspace, safety, now } = fixture(context);
   const risky = await workspace.open(owner, {
-    url: 'https://www.xiaohongshu.com/explore', name: '冷却', new_round: true
+    url: 'https://www.xiaohongshu.com/explore', name: '停止', new_round: true
   }, now());
   safety.challenge({ owner, session: risky.id, origin: 'https://www.xiaohongshu.com' });
-  // Lift stop-all to isolate the persistent cooldown; the read gate still refuses the batch.
+  const blocked = await workspace.readMany({ owner }, { sessions: [risky.id] });
+  assert.equal(blocked.ok, false);
+  assert.equal(blocked.stopped, true);
+  assert.equal(blocked.code, 'STOPPED');
+  assert.equal(blocked.results[0].skipped, 'stopped');
+
+  // The stop belongs to the round: resuming is enough, no cooldown outlives it.
   safety.resume(owner);
   const read = await workspace.readMany({ owner }, { sessions: [risky.id] });
-  assert.equal(read.ok, false);
-  assert.equal(read.stopped, true);
-  assert.equal(read.code, 'COOLDOWN');
-  assert.equal(read.results[0].skipped, 'stopped');
+  assert.equal(read.ok, true);
+  assert.equal(read.results[0].ok, true);
 });
 
 test('a quota re-check after the guard refunds the navigation it charged', async context => {

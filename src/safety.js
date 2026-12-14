@@ -1,9 +1,5 @@
-import { mkdirSync } from 'node:fs';
-import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { home } from './config.js';
 import { codes, fail } from './errors.js';
-import { readJson, writeJson } from './files.js';
 import { hostOf, isHighRisk } from '../extension/policy.js';
 
 // Capability-layer safety (plan §3.5 / §6.2). Navigation counts are real page loads:
@@ -19,10 +15,7 @@ export const profiles = Object.freeze({
 export const defaultProfile = 'safe';
 export const hardMaxTabs = 10;
 export const hardMaxNavigationsPerMinute = 120;
-export const cooldownMs = 24 * 60 * 60 * 1000;
-export const stateFileName = 'safety.json';
 
-const iso = milliseconds => milliseconds ? new Date(milliseconds).toISOString() : null;
 const publicProfile = profile => ({
   detailTabs: profile.detailTabs,
   totalTabs: profile.totalTabs,
@@ -37,15 +30,10 @@ export function profileOf(name = defaultProfile, { allowFast = false } = {}) {
   return profile;
 }
 
-// Host-wide safety state. The cooldown is persisted in ~/.tab-ferre/safety.json and can only
-// be removed through `safety clear --confirm` (a human decision). Stop-all is in memory: it
-// belongs to the challenged workflow and ends with that round, while the cooldown outlives it.
-export function createSafety({ stateDir = home, now = () => Date.now(), sleep = delay } = {}) {
-  const statePath = join(stateDir, stateFileName);
-  const record = readJson(statePath, null);
-  let cooldownUntil = Number.isFinite(record?.cooldownUntil) ? record.cooldownUntil : 0;
-  let cooldownReason = cooldownUntil > now() ? (typeof record?.reason === 'string' ? record.reason : 'challenge') : '';
-  let lastPersistError = null;
+// Host-wide safety state. Stop-all is in memory: it belongs to the challenged workflow and
+// ends with that round. A challenge stops the owner until it resumes; nothing is persisted,
+// because the next request is a fresh decision and must not be blocked by a past challenge.
+export function createSafety({ now = () => Date.now(), sleep = delay } = {}) {
   const stops = new Map();
   const selected = new Map();
   const buckets = new Map();
@@ -55,36 +43,10 @@ export function createSafety({ stateDir = home, now = () => Date.now(), sleep = 
   let navigations = [];
   let navigationSeq = 0;
 
-  const cooldownActive = () => cooldownUntil > now();
   const prune = () => {
     const cutoff = now() - 60_000;
     if (navigations.length && navigations[0].at <= cutoff)
       navigations = navigations.filter(item => item.at > cutoff);
-  };
-  const persist = value => {
-    try {
-      mkdirSync(stateDir, { recursive: true, mode: 0o700 });
-      writeJson(statePath, { version: 1, ...value });
-      lastPersistError = null;
-      return true;
-    } catch (error) {
-      lastPersistError = error.message;
-      return false;
-    }
-  };
-  const cooldownFailure = () => {
-    const error = fail(
-      `Safety cooldown is active until ${iso(cooldownUntil)} after a challenge; a human must run tab-ferre safety clear --confirm`,
-      429, codes.COOLDOWN
-    );
-    // Structured fields survive the host socket so the agent can report the reason and the
-    // remaining time without parsing the message.
-    error.details = {
-      reason: cooldownReason || 'challenge',
-      cooldownUntil: iso(cooldownUntil),
-      remainingMs: Math.max(0, cooldownUntil - now())
-    };
-    return error;
   };
   const stoppedFailure = () => fail(
     'Safety stop-all is active after a challenge; close or hand off tabs, then end the round',
@@ -104,26 +66,20 @@ export function createSafety({ stateDir = home, now = () => Date.now(), sleep = 
       defaultProfile,
       hardMaxTabs,
       hardMaxNavigationsPerMinute,
-      cooldownUntil: iso(cooldownUntil),
-      cooldownActive: cooldownActive(),
-      cooldownReason: cooldownActive() ? cooldownReason || 'challenge' : null,
-      cooldownRemainingMs: cooldownActive() ? Math.max(0, cooldownUntil - now()) : 0,
       stopped: owner ? stops.has(owner) : false,
-      navigationsLastMinute: navigations.length,
-      ...(lastPersistError ? { persistError: lastPersistError } : {})
+      navigationsLastMinute: navigations.length
     };
   }
 
   // Pre-flight for a batch/workflow. Callers pass the total tabs they intend to hold; the
-  // tighter of the hard cap and the profile's total-tab budget wins. A stop-all or cooldown
-  // refuses the whole batch instead of opening half of it.
+  // tighter of the hard cap and the profile's total-tab budget wins. A stop-all refuses the
+  // whole batch instead of opening half of it.
   function guardBatch({ owner, origin, profile, tabs = 0, humanize, allowFast = false } = {}) {
     // A profile selected earlier through selectProfile already passed its approval check;
     // only an explicit profile argument on this call must carry allowFast itself.
     const chosen = profile === undefined
       ? profiles[selected.get(owner)] || profiles[defaultProfile]
       : profileOf(profile, { allowFast });
-    if (cooldownActive()) throw cooldownFailure();
     if (owner && stops.has(owner)) throw stoppedFailure();
     if (humanize === false && isHighRisk(origin)) throw humanizeFailure();
     const limit = Math.min(hardMaxTabs, chosen.totalTabs);
@@ -170,10 +126,8 @@ export function createSafety({ stateDir = home, now = () => Date.now(), sleep = 
   // Reserve one navigation from the owner's token bucket. Burst capacity is the profile's
   // total tab budget; the bucket refills at navigationsPerMinute. `waitMs` lets a batch wait
   // for the next token instead of failing; the interactive paths pass 0 and get RATE_LIMITED.
-  // `count: 0` is a gate only (read_many): stop/cooldown/humanize/tabs are checked but no
-  // token or window slot is consumed. `cooldownAll: true` applies the persisted cooldown to
-  // every origin, which open_many needs: plan §3.5 rejects all batches while it is active,
-  // not just high-risk ones. The 120/minute sliding window is host-wide so parallel owners
+  // `count: 0` is a gate only (read_many): stop-all/humanize/tabs are checked but no token
+  // or window slot is consumed. The 120/minute sliding window is host-wide so parallel owners
   // cannot multiply the rate.
   //
   // A successful charge returns a `chargeId`; refundNavigation(owner, chargeId) removes that
@@ -185,7 +139,7 @@ export function createSafety({ stateDir = home, now = () => Date.now(), sleep = 
   // 120/minute window.
   async function guardNavigation(owner, {
     origin, tabs = null, profile, humanize, allowFast = false, waitMs = 0, count = 1,
-    cooldownAll = false, signal = null
+    signal = null
   } = {}) {
     const aborted = () => signal?.aborted === true;
     const abortFailure = () => fail('Workflow wait cancelled or out of budget', 409, codes.STOPPED);
@@ -193,10 +147,6 @@ export function createSafety({ stateDir = home, now = () => Date.now(), sleep = 
     const chosen = profile === undefined
       ? profiles[selected.get(owner)] || profiles[defaultProfile]
       : profileOf(profile, { allowFast });
-    const cooldownGate = () => {
-      if (cooldownActive() && (cooldownAll || isHighRisk(origin))) throw cooldownFailure();
-    };
-    cooldownGate();
     if (stops.has(owner)) throw stoppedFailure();
     assertHumanized(origin, humanize);
     if (!Number.isInteger(count) || count < 0 || count > 1)
@@ -217,10 +167,9 @@ export function createSafety({ stateDir = home, now = () => Date.now(), sleep = 
     const deadline = now() + waitMs;
     let waitedMs = 0;
     for (;;) {
-      // Synchronous reservation section. A long wait must not outlive a stop-all or a
-      // cooldown that started while this caller was asleep.
+      // Synchronous reservation section. A long wait must not outlive a stop-all that
+      // started while this caller was asleep.
       if (aborted()) throw abortFailure();
-      cooldownGate();
       if (stops.has(owner)) throw stoppedFailure();
       prune();
       if (navigations.length >= hardMaxNavigationsPerMinute)
@@ -277,24 +226,16 @@ export function createSafety({ stateDir = home, now = () => Date.now(), sleep = 
     return publicProfile(chosen);
   }
 
-  // Challenge handling is tiered. Only a tier-3 hard block stops the whole workflow and
-  // writes the persistent 24h cooldown; a tier-2 handoff pauses just the challenged session
-  // (the host keeps it in human mode), so it must not poison the owner or the cooldown. The
-  // default stays the hard block for callers that do not pass a tier.
+  // Challenge handling is tiered. Only a tier-3 hard block stops the whole workflow; a tier-2
+  // handoff pauses just the challenged session (the host keeps it in human mode), so it must
+  // not poison the owner. The stop is in memory and ends with the round. The default stays the
+  // hard block for callers that do not pass a tier.
   function challenge({ owner, session, origin, reason = 'challenge', tier = 3 } = {}) {
-    if (Number(tier) < 3) return { stopped: false, cooldownUntil: null, persisted: false, paused: true };
-    const at = now();
-    stops.set(owner, { at, host: hostOf(origin), session: session || '', reason });
-    cooldownUntil = Math.max(cooldownUntil, at + cooldownMs);
-    cooldownReason = reason;
-    const persisted = persist({
-      cooldownUntil, host: hostOf(origin), session: session || '', reason, at: iso(at)
-    });
-    return { stopped: true, cooldownUntil: iso(cooldownUntil), persisted };
+    if (Number(tier) < 3) return { stopped: false, paused: true };
+    stops.set(owner, { at: now(), host: hostOf(origin), session: session || '', reason });
+    return { stopped: true };
   }
 
-  // The workflow API uses stop/resume for non-challenge stop-all cases; a challenge also
-  // writes the persistent cooldown.
   function stop(owner, { reason = 'stop-all', origin, session } = {}) {
     stops.set(owner, { at: now(), host: hostOf(origin), session: session || '', reason });
     return { stopped: true };
@@ -305,27 +246,11 @@ export function createSafety({ stateDir = home, now = () => Date.now(), sleep = 
     return { stopped: false };
   }
 
-  function clear({ confirm } = {}) {
-    if (confirm !== true)
-      throw fail('Clearing the safety cooldown requires --confirm (a human decision)', 400, codes.INVALID_REQUEST);
-    cooldownUntil = 0;
-    cooldownReason = '';
-    // Only the cooldown is cleared. Stop-all belongs to the challenged workflow and ends
-    // through endRound/release (or `resume`), never through the cooldown command. Pacing
-    // buckets and the navigation window are also left untouched: clearing a cooldown must
-    // not become a way to bypass the rate governor.
-    persist({ cooldownUntil: null, clearedAt: iso(now()) });
-    return status();
-  }
-
   return {
-    statePath,
     maxTabs: hardMaxTabs,
     maxNavigationsPerMinute: hardMaxNavigationsPerMinute,
-    cooldownMs,
     profileOf,
     profiles,
-    cooldownActive,
     status,
     guardBatch,
     guardNavigation,
@@ -336,7 +261,6 @@ export function createSafety({ stateDir = home, now = () => Date.now(), sleep = 
     challenge,
     stop,
     resume,
-    stopped: owner => stops.has(owner),
-    clear
+    stopped: owner => stops.has(owner)
   };
 }

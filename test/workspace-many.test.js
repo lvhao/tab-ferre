@@ -73,7 +73,7 @@ function fakeBridge({ onRead, onOpen, onClose, onUngroup } = {}) {
 
 // These tests cover the batch primitive's quota, ramp and guard seam, not C4 pacing. A
 // permissive safety stub keeps plain opens and open_many unthrottled here; the real
-// safety integration (profile pacing, cooldown, stop-all) is covered by
+// safety integration (profile pacing, stop-all) is covered by
 // test/workspace-safety.test.js and test/workspace-safety-many.test.js.
 function permissiveSafety() {
   return {
@@ -84,9 +84,7 @@ function permissiveSafety() {
     refundNavigation: () => ({ navigationsLastMinute: 0 }),
     assertNotStopped() {},
     assertHumanized() {},
-    challenge: () => ({
-      stopped: true, cooldownUntil: new Date(Date.now() + 86_400_000).toISOString(), persisted: true
-    }),
+    challenge: () => ({ stopped: true }),
     resume() {},
     stopped: () => false
   };
@@ -616,11 +614,11 @@ test('open_many stops through the workflow guard before opening', async () => {
   const result = await workspace.openMany(owner, {
     urls: ['https://fixture.test/0', 'https://fixture.test/1']
   }, now(), {
-    guard: () => { throw Object.assign(new Error('Cooldown active'), { code: 'COOLDOWN' }); }
+    guard: () => { throw Object.assign(new Error('Stop-all active'), { code: 'STOPPED' }); }
   });
   assert.equal(result.ok, false);
   assert.equal(result.stopped, true);
-  assert.equal(result.code, 'COOLDOWN');
+  assert.equal(result.code, 'STOPPED');
   assert.equal(result.opened, 0);
   assert.ok(result.sessions.every(item => item.skipped === 'stopped'));
   assert.equal(bridge.calls.filter(call => call.action === 'open').length, 0);
@@ -796,7 +794,7 @@ test('AC-10: read_many halt (guard/fail_fast) is redacted and keeps its reason/c
   const guarded = await workspace.readMany({ owner }, { sessions: ids }, {
     guard: () => {
       throw Object.assign(failure(`guard tripped at ${leak.readUrl}`, 'CHALLENGE'), {
-        details: { token: 'TOK_DETAILS', cooldownUntil: '2026-12-05T00:00:00Z' }
+        details: { token: 'TOK_DETAILS', retryAfterMs: 5000 }
       });
     }
   });
@@ -806,7 +804,7 @@ test('AC-10: read_many halt (guard/fail_fast) is redacted and keeps its reason/c
   assert.equal(guarded.hasSecret, true);
   assert.equal(guarded.details.token, 'redacted');
   // Non-credential detail fields survive data-mode redaction.
-  assert.equal(guarded.details.cooldownUntil, '2026-12-05T00:00:00Z');
+  assert.equal(guarded.details.retryAfterMs, 5000);
   assert.doesNotMatch(guarded.error, /TOK_READ_[AB]/);
   assertNoSeed(guarded, ['TOK_READ_A', 'TOK_READ_B', 'TOK_DETAILS', 'TOK_NESTED']);
 });
@@ -814,7 +812,7 @@ test('AC-10: read_many halt (guard/fail_fast) is redacted and keeps its reason/c
 test('AC-10: read_many challenge halt exposes code/error/hasSecret/details at the top level', async () => {
   const { workspace, now } = fixture({}, {
     onRead: () => Object.assign(failure(`challenge at ${leak.readUrl}`, 'CHALLENGE'), {
-      details: { tier: 3, kinds: ['account_locked'], token: 'TOK_DETAILS', cooldownUntil: '2026-12-05T00:00:00Z' }
+      details: { tier: 3, kinds: ['account_locked'], token: 'TOK_DETAILS', retryAfterMs: 5000 }
     })
   });
   const ids = await seed(workspace, 2, now);
@@ -899,18 +897,18 @@ test('AC-10: open_many exposes hasSecret/details on a guard halt', async () => {
     urls: ['https://fixture.test/0'], newRound: true
   }, now(), {
     guard: () => {
-      throw Object.assign(new Error(`cooldown at ${leak.openUrl}`), {
-        code: 'COOLDOWN', hasSecret: true,
-        details: { cooldownUntil: '2026-12-05T00:00:00Z', token: 'TOK_OPEN_DETAIL' }
+      throw Object.assign(new Error(`stop at ${leak.openUrl}`), {
+        code: 'STOPPED', hasSecret: true,
+        details: { retryAfterMs: 5000, token: 'TOK_OPEN_DETAIL' }
       });
     }
   });
   assert.equal(result.ok, false);
   assert.equal(result.stopped, true);
-  assert.equal(result.code, 'COOLDOWN');
+  assert.equal(result.code, 'STOPPED');
   assert.equal(result.hasSecret, true);
   assert.equal(result.details.token, 'redacted');
-  assert.equal(result.details.cooldownUntil, '2026-12-05T00:00:00Z');
+  assert.equal(result.details.retryAfterMs, 5000);
   assert.doesNotMatch(result.error, /TOK_OPEN/);
   assertNoSeed(result, ['TOK_OPEN', 'TOK_OPEN_DETAIL']);
 });

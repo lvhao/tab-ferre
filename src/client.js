@@ -54,7 +54,7 @@ export function client(owner) {
     const decode = createFrameDecoder(message => {
       if (message.error) {
         const error = fail(message.error, message.status || 500, message.code || codes.ACTION_FAILED);
-        // Structured safety fields (cooldown reason/remaining) ride along with the error.
+        // Structured safety fields ride along with the error.
         if (message.details !== undefined) error.details = message.details;
         // Retry bookkeeping crosses the socket so CLI and MCP callers can tell a safe retry
         // from a possible double action.

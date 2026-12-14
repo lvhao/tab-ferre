@@ -16,7 +16,7 @@ README 讲定位与快速开始；安装、修复、升级与卸载见 [INSTALL.
 | 定位与等待 | `find SESSION BY VALUE ACTION ...`、`wait SESSION time/text/url/load/ref VALUE`；`load networkidle` 等待网络静默 |
 | 批量执行 | `run SESSION FILE\|- [--snapshot]`：按顺序执行 JSON 步骤数组（最多 20 步，`[{"action":"fill","args":{...}}, ...]`），首个失败即停并返回已完成结果；`--snapshot` 在末尾追加一次快照；步骤支持 `for_each`，一次调用遍历一组列表项（见下节） |
 | 批量标签 | `read-many SESSION... [--concurrency N] [--max-chars N] [--no-text] [--fail-fast]`、`close-many SESSION... [--concurrency N] [--no-keep-human]`、`open-many URL... [--name NAME] [--new-round] [--referrer URL] [--keep-live] [--concurrency N] [--ramp 3,6,9] [--batch-pause-ms N] [--keep-opened]`：一次调用读取、关闭或打开最多 10 个会话/标签（见下方批量原语） |
-| 安全治理 | `safety status`、`safety clear --confirm`：查看速率档位、冷却、stop-all 和最近一分钟导航数；清除挑战冷却必须由人工确认 |
+| 安全治理 | `safety status`：查看速率档位、stop-all 和最近一分钟导航数 |
 | 工作流与运行记录 | `workflow FILE\|-`、`workflow-status RUN_ID [--cancel]`：执行一条有界声明式流水线（最多 32 步）并取回 digest，包括 `async: true` 启动的运行；`runs list`、`runs show RUN_ID`、`runs clear`：列出、查看或删除本地保留 7 天的运行 artifact（见下方 digest 表） |
 | 页面操作 | `click`、`tap`、`dblclick`、`fill`、`type`、`press`、`keyboard`、`hover`、`focus`、`check`、`uncheck`、`select`、`scroll`、`scrollintoview`、`drag`、`mouse`；`type` 默认按键串输入（英文逐键、中文整段上屏），`fill ... --humanize` 同样按键串输入，`--humanize=false` 回到最快的赋值方式；高危站点默认启用拟人输入；同源链接可用 `click ... --new-tab` 创建新的受管会话，子标签自动加入本轮分组、继承父标签的 `keep-live` 状态，并以父页面 URL 作为 referrer |
 | 动作收尾 | 可能触发跳转的动作（`click`、`tap`、`dblclick`、`fill`、`type`、`press`、`keyboard`、`check`、`uncheck`、`select`、`drag`、`navigate`、`back`、`forward`、`reload`）只在页面停止变动后返回：顶层文档为 `complete`、没有在途请求，且最近 500ms 内既无跳转也无网络活动。返回值带 `settled: true` 和当前 `document` 标记，紧随其后的 `snapshot --since` 描述的是动作落地后的页面，不再普遍返回 `sinceStale`。`--settle=false` 在输入发出后立即返回；`--settle-timeout MS`（100-20000，默认 8000）限制等待上限。到期限时页面仍未 `complete` 则返回 `SETTLE_TIMEOUT`；页面已完成但始终不静默则返回 `settled: false` 和当前文档，会话仍可继续使用。若顶层跳转已开始但到期限仍未提交，结果会额外带 `navigationPending: true`，不把旧文档当成动作落地后的页面。顶层跳转提交时会丢弃旧文档遗留的在途请求，因此一个慢页面不会永久阻塞后续动作的收尾。动作执行中完成的跳转按成功处理，不再报 `DOCUMENT_CHANGED` |
@@ -102,7 +102,7 @@ tab-ferre extract SESSION 'section.card' --fields '{
 - `name`（最多 24 字符）用任务本身描述本轮/分组，不要用域名、账号/项目名、会话编号、测试串或裸 token；空值或标识符形态的名字会回落为 `浏览 <host>`。`newRound` 会结束本次调用之前创建的轮次；`keepLive` 让标签以接近前台的速度运行，但不聚焦 Chrome。
 - `concurrency`（1-10）是并发通道数；`ramp` 指定前几波的批量；`batchPauseMs`（默认 1200）是波间等待。
 - 打开前会检查全部配额。轮次配额和浏览器全局配额是 all-or-nothing：整个 `urls` 放不进目标轮次或浏览器时，调用在打开任何标签前直接 `QUOTA_EXCEEDED`。`urls` 数量超过档位总标签预算时也整批拒绝。只有剩余档位预算和并发调用共享的 host 级批量预算会让请求缩水；放不下的 URL 以 `skipped: "quota"` 返回，同时 `ok: false`、`partial: true`，已经打开的标签保留给调用方。
-- 每次真实打开前都从安全治理器领取一个导航额度，需要时等待补充。发生停止（挑战、stop-all、冷却、打开失败）时，`cleanup: "close_opened"`（默认）关闭本次调用已打开的标签；`cleanup: "keep_opened"` 留给调用方。配额缩水不是 halt：它不会关闭已打开的标签，`cleanup` 也报告没有关闭。
+- 每次真实打开前都从安全治理器领取一个导航额度，需要时等待补充。发生停止（挑战、stop-all、打开失败）时，`cleanup: "close_opened"`（默认）关闭本次调用已打开的标签；`cleanup: "keep_opened"` 留给调用方。配额缩水不是 halt：它不会关闭已打开的标签，`cleanup` 也报告没有关闭。
 - 返回 `{ok, count, opened, createdTabs, failed, skipped, concurrency, elapsedMs, roundId, round, cleanup, sessions, stopped?, partial?, error?, code?, details?, hasSecret?, challenge?, closedByChallenge?}`；`cleanup` 为 `{policy, closed, failed, timedOut?, failures?}`，其中失败项为 redact 后的 `{session, error, code}`；每个会话为 `{index, id?, url, ok, skipped?, error?, code?, details?, hasSecret?, elapsedMs}`，URL 已 redact。
 
 `open_many` 没有单次调用的档位参数；它使用当前 owner 已选的档位，未选择时是 `safe`。需要更宽的批量时放进 `workflow`：`safe` 下同一时间最多 4 个活跃标签（含 feed），导航速率 6/分钟。
@@ -117,7 +117,7 @@ tab-ferre extract SESSION 'section.card' --fields '{
 | `balanced` | 7 | 30 | 显式选择该档位的 workflow |
 | `fast` | 10 | 84 | 仅在 `allowFast: true` 且人工明确批准时 |
 
-档位约束的是批量与 workflow 的标签预算。普通单次 `open` 不是批量：它受 pacing、冷却、stop-all 和 10 个标签的轮次硬上限约束，但不受档位总标签预算约束，因此 `safe` 下连续单开也可以达到 10 个标签。`safety status` 仍会返回每个档位的 `detailTabs`，但调度器实际执行的是总标签预算；详情标签数只是描述值，不是单独的硬上限。
+档位约束的是批量与 workflow 的标签预算。普通单次 `open` 不是批量：它受 pacing、stop-all 和 10 个标签的轮次硬上限约束，但不受档位总标签预算约束，因此 `safe` 下连续单开也可以达到 10 个标签。`safety status` 仍会返回每个档位的 `detailTabs`，但调度器实际执行的是总标签预算；详情标签数只是描述值，不是单独的硬上限。
 
 不可被环境变量或调用方突破的硬规则：
 
@@ -125,11 +125,10 @@ tab-ferre extract SESSION 'section.card' --fields '{
 - host 全局最多 120 次真实导航/分钟。Pacing 使用 token bucket：突发容量等于档位总标签预算，按档位速率补充。批量会等待下一个 token；交互式单次导航在档位 token 用尽时返回 `RATE_LIMITED`。把 host 全局窗口推过 120/分钟会以 `INVALID_REQUEST` 拒绝。
 - 计入导航的是 `open`、`navigate`、`reload`、`click new_tab` 和每个 `open_many` 标签。`read`、`snapshot`、`get`、`extract`、`scroll`、`close` 不消耗 pacing。
 - 高风险站点拒绝 `humanize: false`；批量输入仍走正常拟人路径。
-- `challengePolicy` 把可逆的人机验证与硬阻断分开。2 级 `CHALLENGE`（可见的挑战组件、挑战 iframe/复选框、滑块，或已进入挑战态的验证码/OTP 输入）只把被挑战标签交给人工并暂停该会话：不停止调度、不关闭其他标签、不写冷却，`handoff_restore` 后立即恢复。3 级 `CHALLENGE`（账号锁定或硬阻断）才停止调度，把被挑战标签交给人工，在有界清理窗口内关闭 workflow 的其他 Agent 标签，并写入持久化 24 小时冷却；冷却期间 `handoff_restore` 以 `HANDOFF_STALE` 和 `details.reason: "blocked"` 明确拒绝。1 级 `CHALLENGE`（限流）把标签留给 Agent，每 15 分钟窗口允许重试一次，之后锁定会话直到窗口结束。失败的动作本身不重试。被动信号不构成挑战：可见的 `grecaptcha-badge`/reCAPTCHA v3 徽标、注入的隐藏徽标，或仅出现「CAPTCHA」「验证码」「verification code」文字，都按 0 级处理（同页还有真实限流或失败提示时为 1 级）；挑战文字必须有交互证据才算，例如可见滑块、可见挑战 iframe/复选框，或进入挑战态的验证码/OTP 输入。
-- 冷却持久化在 `~/.tab-ferre/safety.json`。生效期间，所有 `open_many`/workflow 批量和高风险单次 `open` 返回 `COOLDOWN`，带 `details.cooldownUntil` 与 `details.remainingMs`；其他 owner 在普通站点仍可工作，被挑战 owner 的 stop-all 仍生效。
-- 只有人工能清除冷却：`tab-ferre safety clear --confirm`（MCP `tab_ferre_safety` 传 `action: "clear", confirm: true`）。清除只移除冷却；stop-all 属于 workflow/轮次，workflow 结束时会释放自己的专用 owner，交互轮次则在清理成功关闭时结束。挑战后不要自动清除冷却。
+- `challengePolicy` 把可逆的人机验证与硬阻断分开。2 级 `CHALLENGE`（可见的挑战组件、挑战 iframe/复选框、滑块，或已进入挑战态的验证码/OTP 输入）只把被挑战标签交给人工并暂停该会话：不停止调度、不关闭其他标签，`handoff_restore` 后立即恢复。3 级 `CHALLENGE`（账号锁定或硬阻断）才停止该 owner 的调度，把被挑战标签交给人工，并在有界清理窗口内关闭 workflow 的其他 Agent 标签；此后 `handoff_restore` 以 `HANDOFF_STALE` 和 `details.reason: "blocked"` 明确拒绝。1 级 `CHALLENGE`（限流）把标签留给 Agent，每 15 分钟窗口允许重试一次，之后锁定会话直到窗口结束。失败的动作本身不重试。被动信号不构成挑战：可见的 `grecaptcha-badge`/reCAPTCHA v3 徽标、注入的隐藏徽标，或仅出现「CAPTCHA」「验证码」「verification code」文字，都按 0 级处理（同页还有真实限流或失败提示时为 1 级）；挑战文字必须有交互证据才算，例如可见滑块、可见挑战 iframe/复选框，或进入挑战态的验证码/OTP 输入。
+- stop-all 只存在于内存，不落盘。它属于 workflow/轮次：workflow 结束时会释放自己的专用 owner，交互轮次则在清理成功关闭时结束。其他 owner 不受影响，包括同一站点。
 
-`safety status` 返回 `{ok, profile, profiles, defaultProfile, hardMaxTabs, hardMaxNavigationsPerMinute, cooldownUntil, cooldownActive, cooldownReason, cooldownRemainingMs, stopped, navigationsLastMinute}`。`profile` 是当前 owner 选中的档位（除非 workflow 选择，否则为 `safe`），`stopped` 是该 owner 的 stop-all 状态，`navigationsLastMinute` 是 host 全局 60 秒窗口计数。
+`safety status` 返回 `{ok, profile, profiles, defaultProfile, hardMaxTabs, hardMaxNavigationsPerMinute, stopped, navigationsLastMinute}`。`profile` 是当前 owner 选中的档位（除非 workflow 选择，否则为 `safe`），`stopped` 是该 owner 的 stop-all 状态，`navigationsLastMinute` 是 host 全局 60 秒窗口计数。
 
 ## Workflow DSL
 
@@ -170,7 +169,7 @@ tab-ferre extract SESSION 'section.card' --fields '{
 | 运行预算 | 1-120 秒，默认 90 |
 | 活跃标签 | 档位总量，硬上限 10 |
 
-停止会结束运行、返回 partial digest 并清理 workflow 轮次：`CHALLENGE`（2 级交接会结束本次运行，但不触发 stop-all、不关其他标签、不写冷却；3 级才额外停止全部工作并写入 24 小时冷却）、`BUDGET_EXCEEDED`、`STEP_TIMEOUT`、`QUOTA_EXCEEDED`、`STOPPED` 或 `CANCELLED`。批次内单条读取失败只记入 `errors`/`failed`，不停止后续批次；停止、取消、挑战、冷却或配额耗尽才会停止调度。
+停止会结束运行、返回 partial digest 并清理 workflow 轮次：`CHALLENGE`（2 级交接会结束本次运行，但不触发 stop-all、不关其他标签；3 级才额外停止全部工作）、`BUDGET_EXCEEDED`、`STEP_TIMEOUT`、`QUOTA_EXCEEDED`、`STOPPED` 或 `CANCELLED`。批次内单条读取失败只记入 `errors`/`failed`，不停止后续批次；停止、取消、挑战或配额耗尽才会停止调度。
 
 `async: true` 立即返回 `{ok, runId, state: "running", status: "running", budgetMs}`。用 `workflow-status RUN_ID`（MCP `tab_ferre_workflow_status`）取 digest：运行中返回 `{ok, state: "running", runId, startedAt}`（`startedAt` 为 epoch 毫秒），结束后返回完整 digest 表面。`workflow-status RUN_ID --cancel`（MCP `cancel: true`）中止运行，digest 随后报告 `reason: "CANCELLED"`、`partial: true`。宿主 tool timeout 小于预算时优先用 async；同步 workflow 默认最长可跑 90 秒。
 
@@ -178,7 +177,7 @@ tab-ferre extract SESSION 'section.card' --fields '{
 
 普通浏览和自动操作均不调用窗口聚焦，也不会把标签切到前台。标签交给人工时，本轮分组会变成橙色，标题变为 `✋ 需要人工 · <轮次>`，分组自动展开，扩展图标出现 `✋` 角标；最后一个标签交还后恢复原分组状态。需要接管时切到该标签，再点页面边缘的「人工接管」（原本已展开的分组保持展开）。页面内没有接管入口（例如正在跳转或当前页面无法注入）时，先等页面完成加载或导航回原来源。接管发生在每个标签的操作边界：已执行的动作不会撤销，排队的动作在执行前检查控制权。接管期间不允许 Agent 操作；其他标签不暂停。
 
-页面自动跳到其他来源时，TabFerre 会断开该页的调试连接，操作返回 `ORIGIN_MISMATCH`，并提示原来源与当前来源。这类跳转不会被当作人工接管；回到原来源后重新获取快照即可继续，旧引用不可复用。若页面停留在新来源，需要为目标地址新开会话；登录、验证码等仍需交给人工。显式 `handoff` 或用户主动接管后，必须由用户点击「交还 Agent」才能继续；重复 `handoff` 可安全调用，并返回同一份恢复凭据。handoff 的结果带 `restoreToken` 与 `restoreExpiresAt`：HMAC 签名、600 秒有效，绑定会话、标签、来源和快照，只存在宿主内存里，宿主重启即失效。`tab_ferre_handoff_restore {session, restoreToken}` 只能取回一次，且要求会话仍处于人工控制、标签仍在会话来源上。成功后会话回到 Agent 模式，`snapshotId` 不变，但旧引用属于上一控制期，必须重新快照后再操作。恢复失败返回 `HANDOFF_STALE`（409），`details.reason` 只会是 `expired`、`tab_closed`、`origin_changed`、`session_mismatch` 或 `blocked`；`blocked` 表示会话处于 3 级硬阻断或其冷却中，需要人工处理该页面。2 级挑战可逆：挑战消失后恢复即可立即回到 Agent 控制。已关闭和仍在打开的会话分别返回 `NO_SUCH_TAB` 和 `DOCUMENT_LOADING`。
+页面自动跳到其他来源时，TabFerre 会断开该页的调试连接，操作返回 `ORIGIN_MISMATCH`，并提示原来源与当前来源。这类跳转不会被当作人工接管；回到原来源后重新获取快照即可继续，旧引用不可复用。若页面停留在新来源，需要为目标地址新开会话；登录、验证码等仍需交给人工。显式 `handoff` 或用户主动接管后，必须由用户点击「交还 Agent」才能继续；重复 `handoff` 可安全调用，并返回同一份恢复凭据。handoff 的结果带 `restoreToken` 与 `restoreExpiresAt`：HMAC 签名、600 秒有效，绑定会话、标签、来源和快照，只存在宿主内存里，宿主重启即失效。`tab_ferre_handoff_restore {session, restoreToken}` 只能取回一次，且要求会话仍处于人工控制、标签仍在会话来源上。成功后会话回到 Agent 模式，`snapshotId` 不变，但旧引用属于上一控制期，必须重新快照后再操作。恢复失败返回 `HANDOFF_STALE`（409），`details.reason` 只会是 `expired`、`tab_closed`、`origin_changed`、`session_mismatch` 或 `blocked`；`blocked` 表示会话处于 3 级硬阻断，需要人工处理该页面。2 级挑战可逆：挑战消失后恢复即可立即回到 Agent 控制。已关闭和仍在打开的会话分别返回 `NO_SUCH_TAB` 和 `DOCUMENT_LOADING`。
 
 页面边缘使用紧凑的浮动入口：蓝色表示 Agent 控制，琥珀色表示人工接管。入口会优先避开文字和按钮，悬停或键盘聚焦时展开状态说明；也可拖动右侧手柄移动位置，聚焦手柄后用方向键微调、Home 恢复自动避让。切换到人工接管时，页面边缘亮起琥珀色光晕并扫过一次光带，入口自动展开说明卡片约 6 秒；操作完成后点击「交还 Agent」。页面快照、点击检查和手动截图前会短暂隐藏入口、状态说明及页面边框，完成后恢复，失败时也会恢复。
 
@@ -350,7 +349,7 @@ claude mcp add --scope user --transport stdio tab-ferre -- "/绝对路径/node" 
 
 `tab_ferre_run` 用一次调用执行最多 20 个顺序动作（`steps: [{"action":"fill","args":{...}}, ...]`），首个失败即停并返回已完成结果，适合 fill → click → wait 这类短序列；部分失败以 `{"ok":false,"completed":N,"failed":{...}}` 返回，而不是 `isError`，便于读取已完成的部分；`screenshot` 和 `pdf` 仍用单独工具。`tab_ferre_extract`、`tab_ferre_read_many`、`tab_ferre_close_many`、`tab_ferre_open_many`、`tab_ferre_workflow`、`tab_ferre_workflow_status` 属于 `core` 档；`tab_ferre_safety` 只在 `full` 档。`tab_ferre_snapshot` 返回的 `snapshotId` 可在下一次调用时作为 `since` 传入，只返回 `added`、`removed`、`changed` 节点；`since` 失效（文档变化或不是最近一次快照）时返回完整快照并带 `sinceStale: true`。默认 MCP 暴露全部工具；设置 `TAB_FERRE_MCP_PROFILE=core` 可以只暴露日常导航、观察、交互和轮次工具，减少客户端上下文占用。工具摘要保持简短，列表中的 schema 省略长度、数量与范围约束；`tab_ferre_help` 不联网即可列出工具，或返回单个工具的完整说明与完整校验 schema，设置 `TAB_FERRE_MCP_FULL_SCHEMA=1` 可让工具列表恢复全部约束。
 
-工具失败时返回 `isError`，内容为 `{"error":"...","code":"..."}`；涉及重试时同一对象还会带 `dispatched`（布尔）、`attempt`（失败的尝试序号，重试后为 `2`），重试成功时带 `retried: true`，调用方据此区分安全自动重试和可能重复执行的动作。`code` 是稳定标识（例如 `DOCUMENT_LOADING`、`SETTLE_TIMEOUT`、`HUMAN_CONTROL`、`CHALLENGE`、`TAB_BUSY`、`QUOTA_EXCEEDED`、`OUTCOME_UNKNOWN`、`RESULT_TOO_LARGE`、`FILE_TOO_LARGE`、`DOWNLOAD_TIMEOUT`、`PATH_DENIED`、`FILE_NOT_FOUND`、`DOWNLOAD_FAILED`、`HANDOFF_STALE`），可据此决定重新快照、重试或交给人工，不要依赖错误文案。`CHALLENGE` 表示页面进入了验证码或人机验证，并带 `details {tier, kinds, origin, detectedAt}`：`tier` 为 1 是限流（标签留给 Agent，15 分钟冷却、允许重试一次，之后返回 `RATE_LIMITED`），为 2 时暂停 Agent 操作并交接（可签发恢复凭据时带 `details.restoreAvailable: true`），不停止其他会话、不写冷却；为 3 时额外停止全部工作并锁定 24 小时且不可恢复。若无法确认调试连接已释放或页面控制权已切换，错误会明确报告交接未确认，而不是宣称成功。Agent 应停止操作、等待人工处理，不要重试。`HANDOFF_STALE` 表示恢复凭据已过期、签名属于其他会话或标签、绑定到其他来源、已被使用，或标签已不存在；只报告 `details.reason`。`RESULT_TOO_LARGE` 表示截图或 PDF 超过桥接上限，改用视口截图、JPEG 或更低质量。`tab_ferre_inspect` 可传 `sections`（`logs`、`ax`、`console`、`errors`）只取需要的字段。`console`/`errors` 在首次请求时才开启诊断，之前的消息不会补发。CLI 的文本错误格式为 `tab-ferre: [CODE] ...`；安装、更新命令传入 `--json` 时，失败输出为包含 `ok: false`、`state`、`code`、`error` 的 JSON。
+工具失败时返回 `isError`，内容为 `{"error":"...","code":"..."}`；涉及重试时同一对象还会带 `dispatched`（布尔）、`attempt`（失败的尝试序号，重试后为 `2`），重试成功时带 `retried: true`，调用方据此区分安全自动重试和可能重复执行的动作。`code` 是稳定标识（例如 `DOCUMENT_LOADING`、`SETTLE_TIMEOUT`、`HUMAN_CONTROL`、`CHALLENGE`、`TAB_BUSY`、`QUOTA_EXCEEDED`、`OUTCOME_UNKNOWN`、`RESULT_TOO_LARGE`、`FILE_TOO_LARGE`、`DOWNLOAD_TIMEOUT`、`PATH_DENIED`、`FILE_NOT_FOUND`、`DOWNLOAD_FAILED`、`HANDOFF_STALE`），可据此决定重新快照、重试或交给人工，不要依赖错误文案。`CHALLENGE` 表示页面进入了验证码或人机验证，并带 `details {tier, kinds, origin, detectedAt}`：`tier` 为 1 是限流（标签留给 Agent，15 分钟冷却、允许重试一次，之后返回 `RATE_LIMITED`），为 2 时暂停 Agent 操作并交接（可签发恢复凭据时带 `details.restoreAvailable: true`），不停止其他会话；为 3 时额外停止全部工作，且该轮次结束前不可恢复。若无法确认调试连接已释放或页面控制权已切换，错误会明确报告交接未确认，而不是宣称成功。Agent 应停止操作、等待人工处理，不要重试。`HANDOFF_STALE` 表示恢复凭据已过期、签名属于其他会话或标签、绑定到其他来源、已被使用，或标签已不存在；只报告 `details.reason`。`RESULT_TOO_LARGE` 表示截图或 PDF 超过桥接上限，改用视口截图、JPEG 或更低质量。`tab_ferre_inspect` 可传 `sections`（`logs`、`ax`、`console`、`errors`）只取需要的字段。`console`/`errors` 在首次请求时才开启诊断，之前的消息不会补发。CLI 的文本错误格式为 `tab-ferre: [CODE] ...`；安装、更新命令传入 `--json` 时，失败输出为包含 `ok: false`、`state`、`code`、`error` 的 JSON。
 
 ## 工作流 digest 与运行 artifact
 
@@ -361,7 +360,7 @@ claude mcp add --scope user --transport stdio tab-ferre -- "/绝对路径/node" 
 | `runId` | string | 随机 UUID，不含站点、账号或 token |
 | `ok` | boolean | 仅当没有错误、停止或部分结果时为 `true` |
 | `partial` | boolean | 至少一个步骤、错误或清理留下未完成的工作 |
-| `reason` | string \| null | 首个停止原因：`CHALLENGE`、`COOLDOWN`、`BUDGET_EXCEEDED`、`STEP_TIMEOUT`、`QUOTA_EXCEEDED`、`CANCELLED`、`STOPPED` 或错误码 |
+| `reason` | string \| null | 首个停止原因：`CHALLENGE`、`BUDGET_EXCEEDED`、`STEP_TIMEOUT`、`QUOTA_EXCEEDED`、`CANCELLED`、`STOPPED` 或错误码 |
 | `reasons` | string[] | 运行停止前记录到的停止原因；通常只有一个 |
 | `elapsedMs` / `budgetMs` | number | 实际耗时 / 请求预算 |
 | `peakTabs` | number | 运行期间记录到的最大活跃标签数（≤10） |
@@ -369,7 +368,6 @@ claude mcp add --scope user --transport stdio tab-ferre -- "/绝对路径/node" 
 | `detailNavigations` | number | 只统计详情页导航（`open_batch` 成功打开的标签） |
 | `navigationsPerMinute` | number | `navigations` 按 `elapsedMs` 折算的每分钟次数 |
 | `challenge` | boolean | 检测到挑战；2 级已交接，3 级还停止了全部工作 |
-| `cooldownUntil` | string \| null | 24 小时冷却生效期间的 ISO 时间戳 |
 | `counts` | object | `opened`、`read`、`closed`、`extracted`、`failed`、`steps`，均为 number；`closed` 含挑战兄弟清理与最终轮次清理关闭的标签 |
 | `phases` | array | 每个实际执行的步骤一个对象（见下） |
 | `errors` | array | digest 中最多三条 step/phase 错误 `{step,type,phase?,error,code,hasSecret?,failures?}`；若 artifact 写入失败，会再追加一条 `phase: 'artifact'` 错误，因此 digest 最多可有四条。artifact 保留完整列表。digest 没有 `details` 字段，`failures[]` 每项为 `{session,error,code,hasSecret?}` |
@@ -559,7 +557,7 @@ steps:
 
 领域词汇见 [CONTEXT.md](../CONTEXT.md)。`src/workspace.js` 统一拥有轮次、会话、配额、租约、控制权转移和回收；`src/host.js` 同时承载 Chrome native messaging 适配器和 CLI/MCP 使用的本机 socket，`src/native-bridge.js` 把扩展消息接到 Workspace，`src/framing.js` 负责两种通道共用的帧格式，`src/client.js` 是 socket 客户端。
 
-能力层与这些模块并列：`src/many.js` 负责批量上限、ramp 和 `mapLimit`；`src/redact.js` 负责所有出口共用的凭据规则；`src/safety.js` 负责档位、pacing token bucket、host 全局 120/分钟窗口、stop-all 和持久化 24 小时冷却；`src/workflow.js` 负责声明式 DSL、运行 digest 和 `runs/` artifact 存储；`src/workspace.js` 在原有单会话路径之上提供 `readMany`/`closeMany`/`openMany`。`scripts/bench.js` 是本地 R1/G fixture 基准（`npm run bench`）：它让生产 workflow、safety、workspace 模块跑在内存 bridge 上，不触网、不启动 Chrome；计时反映调度、pacing、批处理和 digest 成本（页面延迟为模拟值），不代表真实站点耗时。
+能力层与这些模块并列：`src/many.js` 负责批量上限、ramp 和 `mapLimit`；`src/redact.js` 负责所有出口共用的凭据规则；`src/safety.js` 负责档位、pacing token bucket、host 全局 120/分钟窗口、stop-all；`src/workflow.js` 负责声明式 DSL、运行 digest 和 `runs/` artifact 存储；`src/workspace.js` 在原有单会话路径之上提供 `readMany`/`closeMany`/`openMany`。`scripts/bench.js` 是本地 R1/G fixture 基准（`npm run bench`）：它让生产 workflow、safety、workspace 模块跑在内存 bridge 上，不触网、不启动 Chrome；计时反映调度、pacing、批处理和 digest 成本（页面延迟为模拟值），不代表真实站点耗时。
 
 安装与更新由 `src/setup.js`、`src/update.js` 编排，`src/runtime.js` 负责暂存、切换和恢复运行时，`src/install-state.js` 负责安装锁。JSON 读取和私有文件的原子写入统一在 `src/files.js`；稳定启动器 `src/native-launcher.cjs` 保持独立，以便在运行时无法加载时恢复旧版。协议号有两个来源，由测试保持相等：host 端 `src/config.js` 从 `package.json` 的 `tabFerre.protocol` 读取，扩展端 `extension/protocol.js` 是唯一字面量。`src/client.js` 只在 `maintenance` 上接受 `{protocol}` 覆盖，供安装器在跨协议升级时停掉 0.2.0 host。
 

@@ -519,7 +519,7 @@ test('P2: phase concurrency reports the largest ramp wave, not the lane pool', a
   assert.equal(digest.phases.find(phase => phase.type === 'open_batch').concurrency, 3);
 });
 
-test('P2: a challenge during an open_batch read keeps challenge, cooldownUntil and swept counts', async context => {
+test('P2: a challenge during an open_batch read keeps challenge and swept counts', async context => {
   const f = fixture(context, {
     bridgeOptions: { onOpen: args => /note\/2/.test(args.url)
       ? Object.assign(new Error('Challenge page detected'),
@@ -535,8 +535,7 @@ test('P2: a challenge during an open_batch read keeps challenge, cooldownUntil a
   assert.equal(digest.partial, true);
   assert.equal(digest.reason, 'CHALLENGE');
   assert.equal(digest.challenge, true);
-  assert.ok(digest.cooldownUntil);
-  assert.match(digest.cooldownUntil, /^\d{4}-\d{2}-\d{2}T/);
+  assert.equal('cooldownUntil' in digest, false);
   assert.equal(digest.counts.opened, 2);
   // Both swept tabs are counted even though close_opened saw them as skipped.
   assert.equal(digest.counts.closed, 2);
@@ -617,7 +616,7 @@ test('a budget exhausted before a step returns partial with a reason and closes 
   assert.equal(f.archive.all().filter(item => item.mode !== 'closed').length, 0);
 });
 
-test('a challenge in a batch sets stop-all, returns partial and writes a cooldown', async context => {
+test('a challenge in a batch sets stop-all and returns partial without persisting anything', async context => {
   const f = fixture(context, {
     bridgeOptions: { onOpen: args => /note\/2/.test(args.url)
       ? Object.assign(new Error('Challenge page detected'),
@@ -632,26 +631,25 @@ test('a challenge in a batch sets stop-all, returns partial and writes a cooldow
   assert.equal(digest.challenge, true);
   assert.equal(digest.reason, 'CHALLENGE');
   assert.deepEqual(digest.reasons, ['CHALLENGE']);
-  assert.ok(digest.cooldownUntil);
-  assert.equal(f.safety.status().cooldownActive, true);
+  assert.equal('cooldownUntil' in digest, false);
   // The challenged tab is intentionally handed off to the human, not closed.
   assert.equal(f.archive.all().filter(item => item.mode !== 'closed').length, 1);
   assert.equal(f.archive.all().find(item => item.mode !== 'closed').mode, 'human');
-  // The persisted cooldown rejects every later workflow, not just high-risk hosts.
-  const rejected = await run(f, { steps: [{ type: 'pause', ms: 1 }] });
-  assert.equal(rejected.ok, false);
-  assert.equal(rejected.reason, 'COOLDOWN');
+  // The stop ends with the run: the next workflow starts clean, with nothing persisted to
+  // block it.
+  const next = await run(f, { steps: [{ type: 'pause', ms: 1 }] });
+  assert.equal(next.ok, true);
 });
 
-test('an active cooldown rejects the whole workflow before any tab opens', async context => {
+test('an active stop-all rejects the whole workflow before any tab opens', async context => {
   const f = fixture(context);
   f.safety.challenge({ owner, session: 'seed-session', origin: 'https://www.xiaohongshu.com' });
   const before = f.bridge.calls.length;
   const digest = await run(f, { steps: feedSteps('section.card') });
   assert.equal(digest.ok, false);
-  assert.equal(digest.reason, 'COOLDOWN');
-  assert.ok(digest.reasons.includes('COOLDOWN'));
-  assert.ok(digest.cooldownUntil);
+  assert.equal(digest.reason, 'STOPPED');
+  assert.ok(digest.reasons.includes('STOPPED'));
+  assert.equal('cooldownUntil' in digest, false);
   assert.equal(f.bridge.calls.length, before);
 });
 
@@ -1169,7 +1167,7 @@ test('P0-1: a failed read inside open_batch is partial and reported with its ses
   assert.ok(status.errors.some(item => item.phase === 'read' && item.failures?.length === 1));
 });
 
-test('P0-1: a cooldown during open_batch reads stops later reads and reports COOLDOWN', async context => {
+test('P0-1: a stop during open_batch reads stops later reads and reports STOPPED', async context => {
   let reads = 0;
   let f;
   f = fixture(context, {
@@ -1186,12 +1184,12 @@ test('P0-1: a cooldown during open_batch reads stops later reads and reports COO
   ] });
   assert.equal(digest.ok, false);
   assert.equal(digest.partial, true);
-  assert.equal(digest.reason, 'COOLDOWN');
-  assert.deepEqual(digest.reasons, ['COOLDOWN']);
-  assert.ok(digest.cooldownUntil);
+  assert.equal(digest.reason, 'STOPPED');
+  assert.deepEqual(digest.reasons, ['STOPPED']);
+  assert.equal('cooldownUntil' in digest, false);
   assert.equal(digest.counts.read, 1);
   assert.equal(f.bridge.calls.filter(call => call.action === 'read').length, 1);
-  assert.ok(digest.errors.some(item => item.phase === 'read' && item.code === 'COOLDOWN'));
+  assert.ok(digest.errors.some(item => item.phase === 'read' && item.code === 'STOPPED'));
 });
 
 test('P0-2: challenge cleanup is bounded when close queues behind a slow open', async context => {
@@ -1345,7 +1343,7 @@ test('P1: an open failure stops the rest of its batch but later batches still ru
   assert.equal(digest.counts.opened, 2);
 });
 
-test('P2: read_batch reports cooldownUntil when a read is stopped by cooldown', async context => {
+test('P2: read_batch reports STOPPED when a read is stopped mid-batch', async context => {
   let reads = 0;
   let f;
   f = fixture(context, {
@@ -1363,10 +1361,10 @@ test('P2: read_batch reports cooldownUntil when a read is stopped by cooldown', 
   ] });
   assert.equal(digest.ok, false);
   assert.equal(digest.partial, true);
-  assert.equal(digest.reason, 'COOLDOWN');
-  assert.ok(digest.cooldownUntil);
+  assert.equal(digest.reason, 'STOPPED');
+  assert.equal('cooldownUntil' in digest, false);
   assert.equal(digest.counts.read, 1);
-  assert.ok(digest.errors.some(item => item.type === 'read_batch' && item.code === 'COOLDOWN'));
+  assert.ok(digest.errors.some(item => item.type === 'read_batch' && item.code === 'STOPPED'));
 });
 
 test('P2: open_batch counts tabs closed by its own failure cleanup', async context => {
@@ -1491,7 +1489,7 @@ test('P2: a cleaned-up open_batch group is not read after close_opened', async c
   assert.ok(!JSON.stringify(digest.errors).includes('NO_SUCH_TAB'));
 });
 
-test('P2: open_batch records cooldownUntil when a later wave is blocked by cooldown', async context => {
+test('P2: open_batch reports STOPPED when a later wave is blocked', async context => {
   let f;
   let triggered = false;
   f = fixture(context, {
@@ -1510,9 +1508,9 @@ test('P2: open_batch records cooldownUntil when a later wave is blocked by coold
     { type: 'open_batch', urls: [url('/note/1'), url('/note/2')], batchSize: 2, concurrency: 1, referrer: url('/explore') }
   ] });
   assert.equal(digest.ok, false);
-  assert.equal(digest.reason, 'COOLDOWN');
-  assert.ok(digest.cooldownUntil);
-  assert.ok(digest.errors.some(item => item.type === 'open_batch' && item.code === 'COOLDOWN'));
+  assert.equal(digest.reason, 'STOPPED');
+  assert.equal('cooldownUntil' in digest, false);
+  assert.ok(digest.errors.some(item => item.type === 'open_batch' && item.code === 'STOPPED'));
 });
 
 test('P2: batchSize defaults to one full batch, not to concurrency', async context => {
@@ -1609,7 +1607,7 @@ test('AC-11/16/19/S5: one digest run keeps codes/counts, redacts every seed and 
   assert.equal(digest.counts.read, 2); // the second read failed
   // AC-19: the artifact keeps every key and array length; only string values change.
   assert.deepEqual(Object.keys(artifact).sort(), [
-    'artifact', 'budget', 'budgetMs', 'cards', 'challenge', 'cooldownUntil', 'counts',
+    'artifact', 'budget', 'budgetMs', 'cards', 'challenge', 'counts',
     'detailNavigations', 'elapsedMs', 'errors', 'finishedAt', 'name', 'navigations',
     'navigationsPerMinute', 'ok', 'partial', 'peakTabs', 'phases', 'profile', 'reads', 'reason',
     'reasons', 'runId', 'steps'

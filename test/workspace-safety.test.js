@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createWorkspace } from '../src/workspace.js';
@@ -74,7 +74,7 @@ function fixture(context, env = {}) {
   const archive = memoryArchive(), bridge = fakeBridge();
   let current = 1_000_000;
   const stateDir = mkdtempSync(join(tmpdir(), 'tab-ferre-workspace-safety-'));
-  const safety = createSafety({ stateDir, now: () => current });
+  const safety = createSafety({ now: () => current });
   const workspace = createWorkspace({
     archive, bridge, safety,
     policy: lifecyclePolicy({ TAB_FERRE_MAX_TABS_PER_ROUND: '3', ...env }),
@@ -89,8 +89,8 @@ function fixture(context, env = {}) {
 }
 const owner = 'a'.repeat(32);
 
-test('a CHALLENGE stops the workflow, hands off, closes siblings and writes cooldown', async context => {
-  const { workspace, bridge, safety, stateDir, now, advance } = fixture(context);
+test('a CHALLENGE stops the workflow, hands off, closes siblings and persists nothing', async context => {
+  const { workspace, bridge, safety, stateDir, now } = fixture(context);
   const challenged = await workspace.open(owner, {
     url: 'https://www.xiaohongshu.com/explore', name: '首页', new_round: true
   }, now());
@@ -107,10 +107,7 @@ test('a CHALLENGE stops the workflow, hands off, closes siblings and writes cool
   });
   assert.equal(failure.partial, true);
   assert.equal(failure.stopped, true);
-  assert.ok(Date.parse(failure.cooldownUntil) > now());
   assert.equal(failure.details.reason, 'challenge');
-  assert.equal(failure.details.cooldownUntil, failure.cooldownUntil);
-  assert.ok(failure.details.remainingMs > 0);
   assert.equal(failure.details.stopped, true);
   assert.match(failure.message, /safety stop-all active/);
 
@@ -119,8 +116,8 @@ test('a CHALLENGE stops the workflow, hands off, closes siblings and writes cool
   assert.ok(bridge.calls.some(call => call.session === challenged.id && call.action === 'handoff'));
   assert.ok(bridge.calls.some(call => call.session === sibling.id && call.action === 'close'));
 
-  // Stop-all blocks automation for this workflow, while the persisted cooldown blocks every
-  // high-risk navigation.
+  // Stop-all blocks automation for this owner on every origin, and the challenge writes no
+  // cooldown file: the next request starts clean once the round ends.
   await assert.rejects(workspace.perform({ owner }, challenged.id, 'snapshot', {}),
     error => error.code === 'STOPPED');
   await assert.rejects(workspace.perform({ owner }, challenged.id, 'reload', {}),
@@ -129,25 +126,12 @@ test('a CHALLENGE stops the workflow, hands off, closes siblings and writes cool
     error => error.code === 'STOPPED');
   await assert.rejects(workspace.open(owner, {
     url: 'https://www.xiaohongshu.com/explore', name: '再试', new_round: true
-  }, now()), error => error.code === 'COOLDOWN');
+  }, now()), error => error.code === 'STOPPED');
+  assert.equal(existsSync(join(stateDir, 'safety.json')), false);
 
-  const record = JSON.parse(readFileSync(join(stateDir, 'safety.json'), 'utf8'));
-  assert.ok(record.cooldownUntil > now());
-  assert.equal(record.host, 'www.xiaohongshu.com');
-
-  // round-end lifts the stop; the cooldown survives it until a human clears it.
+  // round-end lifts the stop; no cooldown outlives it.
   assert.deepEqual(await workspace.endRound(owner), { closed: 0, kept: 1, failed: 0 });
   assert.equal(safety.status(owner).stopped, false);
-  assert.equal(safety.status(owner).cooldownActive, true);
-  const ordinary = await workspace.open(owner, { url: 'https://example.org/next', name: '普通任务', new_round: true }, now());
-  assert.equal(ordinary.round, '普通任务');
-  advance(1);
-  await assert.rejects(workspace.open(owner, {
-    url: 'https://www.xiaohongshu.com/explore', name: '再试', new_round: true
-  }, now()), error => error.code === 'COOLDOWN');
-
-  assert.equal(workspace.safetyClear({ owner }, { confirm: true }).cooldownActive, false);
-  advance(1);
   const recovered = await workspace.open(owner, {
     url: 'https://www.xiaohongshu.com/explore', name: '恢复', new_round: true
   }, now());
@@ -223,7 +207,7 @@ test('other owners are not stopped by one workflow challenge', async context => 
   assert.ok(await workspace.perform({ owner: other }, opened.id, 'snapshot', {}));
 });
 
-test('the cooldown blocks high-risk navigation from another connection', async context => {
+test('a challenge stops only the challenged owner, even on the same host', async context => {
   const { workspace, bridge, now } = fixture(context);
   const other = 'b'.repeat(32);
   const otherTab = await workspace.open(other, {
@@ -238,16 +222,10 @@ test('the cooldown blocks high-risk navigation from another connection', async c
   ));
   await assert.rejects(workspace.perform({ owner }, tab.id, 'snapshot', {}), error => error.code === 'CHALLENGE');
 
-  // The cooldown is host-wide: the other connection's already-open high-risk tab can still
-  // be observed, but not navigated or reloaded.
+  // The stop is per owner: another connection keeps working on the same host.
   assert.ok(await workspace.perform({ owner: other }, otherTab.id, 'snapshot', {}));
-  await assert.rejects(
-    workspace.perform({ owner: other }, otherTab.id, 'navigate', { url: 'https://www.xiaohongshu.com/other' }),
-    error => error.code === 'COOLDOWN' && error.details.reason === 'challenge' &&
-      error.details.remainingMs > 0
-  );
-  await assert.rejects(workspace.perform({ owner: other }, otherTab.id, 'reload', {}),
-    error => error.code === 'COOLDOWN');
+  await workspace.perform({ owner: other }, otherTab.id, 'navigate', { url: 'https://www.xiaohongshu.com/other' });
+  await workspace.perform({ owner: other }, otherTab.id, 'reload', {});
 });
 
 test('a sibling that is busy during a challenge is closed once its action ends', async context => {
@@ -286,7 +264,7 @@ test('a CHALLENGE during open hands the opening tab off', async context => {
   assert.equal((await workspace.inspect({ owner }, opened.session)).mode, 'human');
   assert.equal(failure.partial, true);
   assert.equal(failure.details.reason, 'challenge');
-  assert.equal(safety.status(owner).cooldownActive, true);
+  assert.equal(safety.stopped(owner), true);
 });
 
 test('a CHALLENGE during navigate hands the tab off like other actions', async context => {
@@ -303,12 +281,10 @@ test('a CHALLENGE during navigate hands the tab off like other actions', async c
   assert.equal((await workspace.inspect({ owner }, tab.id)).mode, 'human');
 });
 
-test('clearing the cooldown does not resume a stopped workflow', async context => {
+test('ending the round lifts a stop written directly by a challenge', async context => {
   const { workspace, safety, now } = fixture(context);
   const tab = await workspace.open(owner, { url: 'https://example.org', name: '停止', new_round: true }, now());
   safety.challenge({ owner, session: tab.id, origin: 'https://example.org' });
-  assert.equal(safety.stopped(owner), true);
-  assert.equal(workspace.safetyClear({ owner }, { confirm: true }).cooldownActive, false);
   assert.equal(safety.stopped(owner), true);
   await assert.rejects(workspace.perform({ owner }, tab.id, 'snapshot', {}),
     error => error.code === 'STOPPED');

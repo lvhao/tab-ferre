@@ -87,9 +87,9 @@ export const allTools = [
     'Read session state, action history and the last snapshot. Pass sections to omit heavy fields.'
   ),
   tool('safety',
-    'Read navigation safety state: pacing profile and limits, the 24-hour challenge cooldown, stop-all and the last-minute navigation count. action=clear removes a cooldown and requires confirm=true after explicit human confirmation.',
-    { action: { type: 'string', enum: ['status', 'clear'], optional: true }, confirm: { type: 'boolean', optional: true } },
-    'Read TabFerre\'s navigation safety state: pacing profile and limits, the 24-hour challenge cooldown, stop-all and the last-minute navigation count. action=clear removes a cooldown and requires confirm=true; only use it after the human explicitly confirms, never automatically after a challenge.'
+    'Read navigation safety state: pacing profile and limits, stop-all and the last-minute navigation count.',
+    {},
+    'Read TabFerre\'s navigation safety state: pacing profile and limits, stop-all and the last-minute navigation count. A challenge stops the owner until the round ends; there is no persisted cooldown to clear.'
   ),
   runTool,
   tool('read_many',

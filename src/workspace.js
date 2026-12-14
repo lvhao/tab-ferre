@@ -211,7 +211,7 @@ export function createWorkspace({
   }
   async function restoreHandoff(session, args) {
     // A tier-3 hard block never mints a token, and any token that predates it stays dead: the
-    // session is not recoverable while the block/cooldown holds. Report it explicitly instead
+    // session is not recoverable while the block holds. Report it explicitly instead
     // of letting the token check fall back to a generic `session_mismatch`.
     if (session.restoreBlocked || safety.stopped(session.owner)) throw staleHandoff('blocked');
     if (session.mode !== 'human') throw staleHandoff('session_mismatch');
@@ -451,10 +451,11 @@ export function createWorkspace({
     return drainingChallenges;
   }
   // A tier-3 CHALLENGE is a whole-workflow stop, not a single-tab failure: no further
-  // automation for this owner, the challenged tab stays with the human, the workflow round's
-  // other agent tabs close, and a 24h cooldown is persisted. A tier-2 challenge is a session
-  // pause only: the tab is handed off, the owner keeps running, no cooldown is written and no
-  // sibling tab is closed, so `handoff_restore` can take the session back and continue.
+  // automation for this owner, the challenged tab stays with the human, and the workflow
+  // round's other agent tabs close. A tier-2 challenge is a session pause only: the tab is
+  // handed off, the owner keeps running and no sibling tab is closed, so `handoff_restore`
+  // can take the session back and continue. The error keeps its CHALLENGE code and gains
+  // partial fields so a later workflow can return them in its digest.
   // Sibling closes share a bounded deadline: the extension may serialize them behind an
   // in-flight open, and a challenge must not wait that out before reporting.
   // The caller's cleanup clock must start at the challenge, before the sibling sweep, or a
@@ -473,9 +474,7 @@ export function createWorkspace({
     error.safetyHandled = true;
     const tier = Number(error.details?.tier ?? 2);
     const hardStop = tier >= 3;
-    const info = hardStop
-      ? safety.challenge({ owner: session.owner, session: session.id, origin: session.origin, tier })
-      : null;
+    if (hardStop) safety.challenge({ owner: session.owner, session: session.id, origin: session.origin, tier });
     const localDeadline = Date.now() + challengeCleanupMs;
     const remainingMs = () => cleanupRemaining ? cleanupRemaining() : Math.max(0, localDeadline - Date.now());
     try {
@@ -533,23 +532,20 @@ export function createWorkspace({
     error.partial = true;
     if (hardStop) {
       error.stopped = true;
-      error.cooldownUntil = info.cooldownUntil;
       error.closedTabs = closed;
       error.details = {
         ...(error.details || {}),
         reason: 'challenge',
-        cooldownUntil: info.cooldownUntil,
-        remainingMs: Math.max(0, Date.parse(info.cooldownUntil) - now()),
         stopped: true,
         queuedTabs: challengeCloses.size,
         closedTabs: closed
       };
       if (!error.message.includes('safety stop-all'))
-        error.message = `${error.message}; safety stop-all active, cooldown until ${info.cooldownUntil}`;
+        error.message = `${error.message}; safety stop-all active`;
       return;
     }
-    // Tier 2: the session is paused by handing it to the person. Nothing owner-wide stops and
-    // no cooldown is written, so a successful `handoff_restore` can continue immediately.
+    // Tier 2: the session is paused by handing it to the person. Nothing owner-wide stops, so
+    // a successful `handoff_restore` can continue immediately.
     error.stopped = false;
     error.details = {
       ...(error.details || {}),
@@ -916,9 +912,6 @@ export function createWorkspace({
     safetyStatus(actor) {
       return safety.status(actor.owner);
     },
-    safetyClear(actor, args = {}) {
-      return safety.clear({ confirm: args.confirm });
-    },
     heartbeat(owner) {
       leases.set(owner, now());
       return { leased: true };
@@ -994,8 +987,7 @@ export function createWorkspace({
         totals.failed += result.failed;
         if (result.failures) totals.failures = [...(totals.failures || []), ...result.failures];
       }
-      // Ending the workflow lifts its stop-all; the persisted cooldown still gates high-risk
-      // hosts. A failed cleanup keeps the stop in place.
+      // Ending the workflow lifts its stop-all. A failed cleanup keeps the stop in place.
       if (!totals.failed) safety.resume(owner);
       return totals;
     },
@@ -1312,8 +1304,8 @@ export function createWorkspace({
         const session = sessionFor(actor, id);
         // A batch never reads from a page the user holds.
         if (session.mode === 'human') return { ...item, skipped: 'human', elapsedMs: now() - itemStarted };
-        // Safety gate for reads: stop-all and a high-risk cooldown stop scheduling without
-        // charging a navigation token (count 0). Closing is never gated.
+        // Safety gate for reads: stop-all stops scheduling without charging a navigation
+        // token (count 0). Closing is never gated.
         try {
           await safety.guardNavigation(actor.owner, { origin: session.origin, count: 0 });
         } catch (error) {
@@ -1432,8 +1424,8 @@ export function createWorkspace({
     if (!referrer && isHighRisk(origin))
       throw fail('This site requires a same-origin referrer for open_many', 400, codes.INVALID_REQUEST);
     if (!bridge.ws) throw fail('Extension offline', 503, codes.EXTENSION_OFFLINE);
-    // Whole-batch safety gate, before any quota is reserved: profile validity, cooldown and
-    // stop-all reject the batch as a unit. This runs even when a workflow supplies its own
+    // Whole-batch safety gate, before any quota is reserved: profile validity and stop-all
+    // reject the batch as a unit. This runs even when a workflow supplies its own
     // guard, so the internal seam can add checks but never bypass the governor. `maxTabs`
     // from the result is the profile's total tab budget (safe 4 / balanced 7 / fast 10) and
     // caps the seats below, including seats claimed by concurrent batches.
@@ -1486,8 +1478,7 @@ export function createWorkspace({
     // requires a check before every open with a wait when necessary. The deadline covers one
     // full refill of the batch at the profile rate; the 120/minute window still rejects
     // directly because waiting cannot make room inside a full rolling minute. The wait loop
-    // re-checks stop-all and — because all batches are rejected during a cooldown — the
-    // cooldown for every origin, not only high-risk ones.
+    // re-checks stop-all at the top of every wait iteration.
     const pacingWaitMs = Math.min(
       120_000,
       Math.max(5_000, Math.ceil(urls.length * 60_000 / budget.navigationsPerMinute) + 1_000)
@@ -1541,7 +1532,7 @@ export function createWorkspace({
           // workflow guard throwing) must refund exactly that charge.
           try {
             const grant = await safety.guardNavigation(owner, {
-              origin, count: 1, waitMs: pacingWaitMs, cooldownAll: true, signal: waitSignal
+              origin, count: 1, waitMs: pacingWaitMs, signal: waitSignal
             });
             charged = true;
             chargeId = grant.chargeId;

@@ -12,9 +12,7 @@ export function createRpc({ workspace, workflow = null }) {
     if (action === 'release') return workspace.release(owner);
     if (action === 'round_end') return workspace.endRound(owner, args);
     if (action === 'list') return workspace.list({ owner });
-    if (action === 'safety') return args.action === 'clear'
-      ? workspace.safetyClear({ owner }, args)
-      : workspace.safetyStatus({ owner });
+    if (action === 'safety') return workspace.safetyStatus({ owner });
     if (action === 'open') return workspace.open(owner, args, started);
     if (action === 'open_many') return workspace.openMany(owner, args, started);
     if (action === 'read_many') return workspace.readMany({ owner }, args);
