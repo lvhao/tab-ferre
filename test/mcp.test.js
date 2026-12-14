@@ -63,8 +63,9 @@ test('AC-4.1 the tool list meets the full and core byte budgets', () => {
   const full = JSON.stringify(toolList('full')).length;
   const core = JSON.stringify(toolList('core')).length;
   // T5 adds two login tools (~750 bytes), T6 one restore tool (~230), the dialog fix
-  // (~250) and interrupt (~300); keep the ceiling close so list growth stays visible.
-  assert.ok(full <= 22800, `full tool list is ${full} bytes (limit 22800)`);
+  // (~250), interrupt (~300), keep-live one wake-capable tool and upload one tool with a short schema
+  // (~1.1KB); keep the ceiling close so list growth stays visible.
+  assert.ok(full <= 23300, `full tool list is ${full} bytes (limit 23300)`);
   assert.ok(core <= 18400, `core tool list is ${core} bytes (limit 18400)`);
 });
 
