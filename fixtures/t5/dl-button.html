@@ -1,0 +1,17 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Fixture Button Download</title>
+<style>body { font: 16px system-ui; padding: 40px; } button { padding: 8px 14px; }</style>
+<h1>Export page</h1>
+<p>Clicking the button builds a file in memory and downloads it.</p>
+<p><button id="go">导出 CSV</button></p>
+<script>
+  document.getElementById('go').addEventListener('click', function () {
+    const blob = new Blob(['a,b\n1,2\n'], { type: 'text/csv' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = 'export.csv';
+    document.body.appendChild(a);
+    a.click();
+  });
+</script>
