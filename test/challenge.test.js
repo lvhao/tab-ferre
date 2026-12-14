@@ -98,13 +98,14 @@ function memoryArchive() {
     prune() {}
   };
 }
-function fakeBridge() {
+function fakeBridge({ beforeCall = null } = {}) {
   const calls = [], nextFailures = new Map();
   return {
     ws: {},
     calls,
     failNext(action, error) { nextFailures.set(action, error); },
     async call(session, action, args = {}) {
+      await beforeCall?.(session, action, args);
       calls.push({ session, action, args });
       if (nextFailures.has(action)) {
         const error = nextFailures.get(action);
@@ -124,8 +125,8 @@ const challengeError = (details = {}) => Object.assign(
   new Error('Challenge page detected; the tab has been handed off to the human'),
   { code: 'CHALLENGE', status: 409, details: { tier: 2, kinds: ['captcha'], ...details } }
 );
-function fixture(context) {
-  const archive = memoryArchive(), bridge = fakeBridge();
+function fixture(context, options = {}) {
+  const archive = memoryArchive(), bridge = fakeBridge(options);
   let current = 1_000_000;
   const stateDir = mkdtempSync(join(tmpdir(), 'tab-ferre-challenge-'));
   const safety = createSafety({ stateDir, now: () => current });
@@ -231,6 +232,50 @@ test('a tier-2 challenge hands off, exposes the restore token on handoff and res
     workspace.perform({ owner }, session.id, 'handoff_restore', { restoreToken: handed.restoreToken }),
     error => error.code === 'HANDOFF_STALE' && error.details.reason === 'session_mismatch'
   );
+});
+
+test('a tier-2 challenge mints the restore token when the extension hands off first', async context => {
+  let armed = false;
+  const { workspace, bridge, safety, now } = fixture(context, {
+    beforeCall: (session, action) => {
+      // The real extension's #handoffChallenge flips the tab to human before it returns the
+      // CHALLENGE error, and its control event can reach the host first. Reproduce that order:
+      // the host must still mint the token instead of skipping handoff on a human mode.
+      if (!armed || action !== 'snapshot') return;
+      armed = false;
+      workspace.bridgeEvent({ type: 'event', session, mode: 'human' });
+    }
+  });
+  const session = await workspace.open(owner, {
+    url: 'https://www.xiaohongshu.com/explore', name: '首页', new_round: true
+  }, now());
+  await workspace.perform({ owner }, session.id, 'snapshot', {});
+
+  armed = true;
+  bridge.failNext('snapshot', challengeError());
+  let failure;
+  await assert.rejects(workspace.perform({ owner }, session.id, 'snapshot', {}), error => {
+    failure = error;
+    return true;
+  });
+  assert.equal(failure.code, 'CHALLENGE');
+  assert.equal(failure.details.tier, 2);
+  assert.equal(failure.details.restoreAvailable, true);
+  assert.equal(failure.details.restoreToken, undefined);
+  assert.equal((await workspace.inspect({ owner }, session.id)).mode, 'human');
+  assert.equal(safety.stopped(owner), false);
+
+  // The explicit handoff re-reads the token the host minted during the race.
+  const handed = await workspace.perform({ owner }, session.id, 'handoff', {});
+  assert.equal(handed.mode, 'human');
+  assert.match(handed.restoreToken, /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/);
+  assert.equal(handed.restoreExpiresAt, new Date(now() + handoffTokenTtlMs).toISOString());
+
+  const restored = await workspace.perform({ owner }, session.id, 'handoff_restore',
+    { restoreToken: handed.restoreToken });
+  assert.equal(restored.mode, 'agent');
+  assert.equal((await workspace.inspect({ owner }, session.id)).mode, 'agent');
+  assert.deepEqual((await workspace.perform({ owner }, session.id, 'snapshot', {})).nodes, []);
 });
 
 test('a tier-2 challenge pauses only the challenged session and closes no sibling tab', async context => {

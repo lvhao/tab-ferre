@@ -480,7 +480,11 @@ export function createWorkspace({
     try {
       // An open failure can still have created the tab (the extension hands a challenged tab
       // off itself), so an "opening" record gets the same handoff attempt as an agent one.
-      if (['agent', 'opening'].includes(session.mode) && bridge.ws) {
+      // The extension flips the tab to human before it returns CHALLENGE, and that control
+      // event can reach the host first: a "human" record must still be handed off here or the
+      // tier-2 restore token is never minted. The bridge call is idempotent on a tab that is
+      // already human and returns the tab id the token binds to.
+      if (['agent', 'opening', 'human'].includes(session.mode) && bridge.ws) {
         const handoffMs = Math.min(2000, remainingMs());
         if (handoffMs > 0) {
           let timer;
