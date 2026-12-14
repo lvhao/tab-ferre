@@ -1,0 +1,33 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Fixture Login</title>
+<style>
+  body { font: 16px system-ui; padding: 40px; }
+  label { display: block; margin: 12px 0; }
+  input { padding: 6px; width: 260px; }
+  #echo { margin-top: 16px; font-family: monospace; color: #333; }
+</style>
+<h1>Sign in to Fixture</h1>
+<form id="f" method="post" action="/welcome.html">
+  <label>Email
+    <input id="u" type="text" name="username" autocomplete="username" placeholder="邮箱">
+  </label>
+  <label>Password
+    <input id="p" type="password" name="password" autocomplete="current-password">
+  </label>
+  <button id="b" type="submit">Sign in</button>
+</form>
+<div id="echo">pw-len=0 pw-sum=0</div>
+<script>
+  const p = document.getElementById('p');
+  const echo = document.getElementById('echo');
+  function report() {
+    const v = p.value;
+    let s = 0;
+    for (const c of v) s = (s + c.charCodeAt(0)) % 1000003;
+    echo.textContent = 'pw-len=' + v.length + ' pw-sum=' + s;
+  }
+  p.addEventListener('input', report);
+  p.addEventListener('change', report);
+  report();
+</script>

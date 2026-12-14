@@ -1,0 +1,15 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Fixture Script Download</title>
+<style>body { font: 16px system-ui; padding: 40px; }</style>
+<h1>Auto-download page</h1>
+<p>A script starts a download two seconds after load, with no user or agent action.</p>
+<script>
+  setTimeout(function () {
+    const a = document.createElement('a');
+    a.href = '/files/report.bin';
+    a.download = 'script-late.bin';
+    document.body.appendChild(a);
+    a.click();
+  }, 2000);
+</script>
