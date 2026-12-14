@@ -64,7 +64,7 @@ function fakeBridge({ onRead, onOpen, onClose, onUngroup } = {}) {
       }
       if (action === 'ungroup') return outcome(onUngroup?.(session)) || { mode: 'human', ungrouped: true };
       if (action === 'handoff') return { mode: 'human' };
-      if (action === 'keep_live') return { keepLive: Boolean(args.enabled) };
+      if (action === 'keep_live') { const mode = args.mode ?? (args.enabled ? 'live' : 'off'); return { keepLive: mode === 'live', keepLiveMode: mode }; }
       if (action === 'snapshot') return { nodes: [] };
       return { ok: true };
     }

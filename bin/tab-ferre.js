@@ -40,7 +40,7 @@ A lightweight MCP plugin that ferries agent commands to concurrent browser tabs.
   tab-ferre drag SESSION SOURCE TARGET [--humanize=false] [--settle=false] | mouse SESSION ACTION [ARGS]
   tab-ferre navigate SESSION URL [--settle=false] [--settle-timeout MS] | back|forward|reload SESSION [--settle=false]
   tab-ferre frame SESSION [REF] | frame-main SESSION
-  tab-ferre keep-live SESSION on|off
+  tab-ferre keep-live SESSION live|throttled|frozen (on/off aliases)
   tab-ferre screenshot SESSION OUTPUT [--full] [--format jpeg|png] [--quality N] [--annotated]
   tab-ferre pdf SESSION OUTPUT
   tab-ferre dialog SESSION status|accept|dismiss [TEXT]
@@ -54,7 +54,7 @@ A lightweight MCP plugin that ferries agent commands to concurrent browser tabs.
   tab-ferre workflow FILE|- | workflow-status RUN_ID [--cancel]
   tab-ferre runs list | runs show RUN_ID | runs clear
                   list/show/clear the local 7-day workflow artifacts under ~/.tab-ferre/runs
-  tab-ferre open-many URL... [--name TASK] [--new-round] [--referrer URL] [--keep-live]
+  tab-ferre open-many URL... [--name TASK] [--new-round] [--referrer URL] [--keep-live | --keep-live-mode MODE]
                   [--concurrency N] [--ramp 3,6,9] [--batch-pause-ms N] [--keep-opened]
   tab-ferre skill list | skill run NAME@VERSION SESSION
   tab-ferre mcp
@@ -253,6 +253,11 @@ async function main() {
   if (command === 'open-many') {
     const { positional, values } = options(args, ['new-round', 'keep-live', 'keep-opened']);
     if (!positional.length) throw new Error('Expected URL...');
+    if (values['keep-live'] && values['keep-live-mode'] !== undefined)
+      throw new Error('--keep-live and --keep-live-mode cannot be combined');
+    if (values['keep-live-mode'] !== undefined &&
+        !['live', 'throttled', 'frozen'].includes(values['keep-live-mode']))
+      throw new Error('Expected live, throttled or frozen');
     const ramp = values.ramp === undefined
       ? undefined
       : values.ramp.split(',').filter(Boolean).map(item => integer(item, 'ramp'));
@@ -262,6 +267,7 @@ async function main() {
       ...(values['new-round'] ? { newRound: true } : {}),
       ...(values.referrer !== undefined ? { referrer: values.referrer } : {}),
       ...(values['keep-live'] ? { keepLive: true } : {}),
+      ...(values['keep-live-mode'] !== undefined ? { keepLiveMode: values['keep-live-mode'] } : {}),
       ...(values.concurrency !== undefined ? { concurrency: integer(values.concurrency, 'concurrency') } : {}),
       ...(ramp && ramp.length ? { ramp } : {}),
       ...(values['batch-pause-ms'] !== undefined
@@ -484,9 +490,11 @@ async function main() {
     return action(call, command, args[0], args[1] ? { ref: args[1] } : {});
   }
   if (command === 'keep-live') {
-    if (args.length !== 2) throw new Error('Expected SESSION on|off');
-    if (!['on', 'off', 'true', 'false'].includes(args[1])) throw new Error('Expected on or off');
-    return action(call, 'keep_live', args[0], { enabled: ['on', 'true'].includes(args[1]) });
+    if (args.length !== 2) throw new Error('Expected SESSION live|throttled|frozen');
+    const aliases = { on: 'live', true: 'live', off: 'throttled', false: 'throttled' };
+    const mode = aliases[args[1]] ?? (['live', 'throttled', 'frozen'].includes(args[1]) ? args[1] : null);
+    if (!mode) throw new Error('Expected live, throttled, frozen, on or off');
+    return action(call, 'keep_live', args[0], { mode });
   }
   if (command === 'screenshot') {
     const { positional, values } = options(args, ['full', 'annotated']);

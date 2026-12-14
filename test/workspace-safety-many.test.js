@@ -57,7 +57,7 @@ function fakeBridge(clock) {
       if (action === 'close') return { mode: 'closed' };
       if (action === 'ungroup') return { mode: 'human', ungrouped: true };
       if (action === 'handoff') return { mode: 'human' };
-      if (action === 'keep_live') return { keepLive: Boolean(args.enabled) };
+      if (action === 'keep_live') { const mode = args.mode ?? (args.enabled ? 'live' : 'off'); return { keepLive: mode === 'live', keepLiveMode: mode }; }
       if (action === 'snapshot') return { nodes: [] };
       return { ok: true };
     }

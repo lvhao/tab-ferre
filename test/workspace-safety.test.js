@@ -54,11 +54,11 @@ function fakeBridge() {
         hold.started();
         await hold.gate;
       }
-      if (action === 'open') return { mode: 'agent', windowId: 1, keepLive: Boolean(args.keepLive) };
+      if (action === 'open') { const mode = args.keepLiveMode ?? (args.keepLive ? 'live' : 'throttled'); return { mode: 'agent', windowId: 1, keepLive: mode === 'live', keepLiveMode: mode }; }
       if (action === 'close') return { mode: 'closed' };
       if (action === 'ungroup') return { mode: 'human', ungrouped: true };
       if (action === 'handoff') return { mode: 'human' };
-      if (action === 'keep_live') return { keepLive: Boolean(args.enabled) };
+      if (action === 'keep_live') { const mode = args.mode ?? (args.enabled ? 'live' : 'off'); return { keepLive: mode === 'live', keepLiveMode: mode }; }
       if (action === 'click' && args.new_tab)
         return { newTabUrl: 'https://fixture.test/child', referrer: 'https://fixture.test/' };
       if (action === 'snapshot') return { nodes: [] };

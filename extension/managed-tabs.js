@@ -84,6 +84,16 @@ function downloadCauseWindow(value) {
   return Number.isFinite(ms) && ms >= 0 ? Math.min(Math.round(ms), 60_000) : downloadCauseDefault;
 }
 export const elementActions = new Set(['click','tap','dblclick','type','hover','focus','check','uncheck','drag','scrollintoview','fill','select']);
+export const keepLiveModes = new Set(['live','throttled','frozen']);
+export const WAKE_ACTIONS = new Set([
+  'snapshot','read','extract','get','is','find','wait','click','tap','dblclick','fill','type',
+  'secret_fill','text','press','keyboard','hover','focus','check','uncheck','select','drag',
+  'scrollintoview','scroll','login','login_state','login_result','download','pdf','screenshot',
+  'set','mouse','frame','frame_main','navigate','back','forward','reload','dialog','console','errors',
+  ...elementActions
+]);
+const normalizeKeepLiveMode = (value, legacy) =>
+  keepLiveModes.has(value) ? value : (legacy ? 'live' : 'throttled');
 // Actions whose click can start a download; Enter does too when it submits a form or follows a link.
 const downloadsCausedBy = new Set(['click','tap','dblclick']);
 const pressesEnter = key => String(key || '').split('+').at(-1) === 'Enter';
@@ -168,7 +178,19 @@ export class ManagedTabs {
           // returns. Only an actual takeover should require the user to return control.
           await this.#releaseFocus(entry);
           await this.#detach(entry);
-        } else if (current.status === 'complete') await this.#install(entry);
+        } else if (current.status === 'complete') {
+          // A frozen renderer cannot answer executeScript/sendMessage. Its page is installed
+          // after the next command wakes it, so the load event leaves it alone. A frozen
+          // session whose page was never frozen (open pre-attach, or a skipped active-tab
+          // freeze) still installs and applies normally.
+          const frozen = entry.keepLiveMode === 'frozen' && entry.attached &&
+            entry.appliedMode !== undefined;
+          if (!frozen) {
+            await this.#install(entry);
+            if (entry.mode === 'agent')
+              await this.#applyMode(entry, entry.keepLiveMode, { strict:false });
+          }
+        }
       });
     });
     chrome.tabs.onRemoved.addListener(tab => this.#owned(tab, async entry => {
@@ -187,6 +209,8 @@ export class ManagedTabs {
       // with the reason instead of silently handing the tab over.
       entry.attached = false;
       entry.page = undefined;
+      entry.appliedMode = undefined;
+      entry.woken = false;
       entry.detached = { reason: text(reason) || 'unknown', at: Date.now() };
       this.#owned(tabId, item => this.#notify(item, { debugger: { detached: item.detached.reason } }));
     });
@@ -305,6 +329,7 @@ export class ManagedTabs {
         // The dispatch fact is set by the command that owned the work; wrapping must not lose
         // it, or the host cannot tell a safe retry from a possible double action.
         if (typeof error?.dispatched === 'boolean') failure.dispatched = error.dispatched;
+        if (error?.details && !failure.details) failure.details = error.details;
         // A challenge page is a risk-control stop: yield the tab before returning, so the
         // person can act even if the agent never calls handoff. A rate limit (tier 1) is not
         // a takeover: it stays with the agent under the host's retry cooldown.
@@ -336,7 +361,13 @@ export class ManagedTabs {
       const command = new Command(this.#chrome,
         limitFor(action, this.#timeouts, args, entry ? isHighRisk(entry.origin) : false), action);
       this.#commands.set(id, command);
-      try { return await command.run(work); }
+      try {
+        return await command.run(async () => {
+          if (entry && this.#sessions.get(id) === entry)
+            await this.#enterWake(entry, action, args);
+          return work();
+        });
+      }
       catch (error) {
         if (error && typeof error === 'object' && typeof error.dispatched !== 'boolean')
           error.dispatched = command.dispatched;
@@ -351,8 +382,39 @@ export class ManagedTabs {
         }
         throw error;
       }
-      finally { this.#commands.delete(id); }
+      finally {
+        if (entry && entry.woken === true && this.#sessions.get(id) === entry &&
+            entry.mode === 'agent' && entry.attached) {
+          entry.woken = false;
+          await this.#applyMode(entry, entry.keepLiveMode, { strict:false, raw:true });
+        }
+        this.#commands.delete(id);
+      }
     });
+  }
+  // A frozen renderer cannot answer renderer-side CDP or page messages until the page is
+  // active again. Every page-touching command wakes the tab at the command entry, inside the
+  // command's own deadline, and the finally block restores the idle mode afterwards.
+  async #enterWake(entry, action, args) {
+    if (!WAKE_ACTIONS.has(action)) return;
+    if (action === 'dialog' && args?.action === 'status') return;
+    if (entry.mode !== 'agent') return;
+    // Validate the tab and origin before attaching so a command against a moved/deleted tab
+    // never touches the wrong document with wake CDP.
+    await this.#scope(entry);
+    await this.#page(entry);
+    await this.#wake(entry);
+  }
+  async #wake(entry) {
+    if (entry.woken) return;
+    entry.appliedMode = null;
+    if (!entry.attached) return;
+    try {
+      await this.#send(entry, 'Page.setWebLifecycleState', { state:'active' }).catch(() => {});
+      await this.#send(entry, 'Emulation.setFocusEmulationEnabled', { enabled:true }).catch(() => {});
+    } finally {
+      entry.woken = true;
+    }
   }
   // Record that this action has reached the browser. Placed at the last point before the
   // page can act, not at the first browser read: a missing tab or a failed debugger attach
@@ -389,7 +451,10 @@ export class ManagedTabs {
       try {
         await chrome.tabs.get(entry.tab);
         entry.mode = 'human';
-        entry.keepLive = Boolean(entry.keepLive);
+        entry.keepLiveMode = normalizeKeepLiveMode(entry.keepLiveMode, Boolean(entry.keepLive));
+        entry.keepLive = entry.keepLiveMode === 'live';
+        entry.appliedMode = undefined;
+        entry.woken = false;
         entry.dialog = null;
         entry.console = [];
         entry.errors = [];
@@ -402,8 +467,11 @@ export class ManagedTabs {
     await this.#updateBadge().catch(() => {});
   }
   #save(entry, cleanup = false) {
-    const bindings = [...this.#sessions.values()].map(({ id, tab, origin, mode, group, groupKey, keepLive }) =>
-      ({ id, tab, origin, mode, group, groupKey, keepLive:Boolean(keepLive) }));
+    const bindings = [...this.#sessions.values()].map(({ id, tab, origin, mode, group, groupKey, keepLiveMode }) => {
+      const normalized = normalizeKeepLiveMode(keepLiveMode);
+      return { id, tab, origin, mode, group, groupKey,
+        keepLiveMode:normalized, keepLive:normalized === 'live' };
+    });
     const command = this.#commands.get(entry.id), chrome = this.#browser(entry);
     this.#saving = this.#saving.catch(() => {}).then(() => cleanup && command
       ? command.cleanup(() => this.#chrome.storage.session.set({ bindings }))
@@ -431,6 +499,8 @@ export class ManagedTabs {
   #forget(entry) {
     entry.page = undefined;
     entry.attached = false;
+    entry.appliedMode = undefined;
+    entry.woken = false;
     entry.dialog = null;
     entry.console = [];
     entry.errors = [];
@@ -741,10 +811,7 @@ export class ManagedTabs {
     await this.#scope(entry);
     await this.#browser(entry).scripting.executeScript({ target: { tabId: entry.tab }, files: ['page.js'], injectImmediately: true });
     const result = await this.#message(entry, 'control', { mode: entry.mode, announce });
-    if (entry.mode === 'agent' && entry.attached) {
-      await this.#applyKeepLive(entry);
-      await this.#applySettings(entry);
-    }
+    if (entry.mode === 'agent' && entry.attached) await this.#applySettings(entry);
     return result;
   }
   async #detach(entry, strict = false) {
@@ -752,6 +819,8 @@ export class ManagedTabs {
     entry.diagnostics = false;
     if (!entry.attached) return;
     entry.attached = false;
+    entry.appliedMode = undefined;
+    entry.woken = false;
     try { await this.#browser(entry).debugger.detach({ tabId: entry.tab }); }
     catch (error) {
       if (strict) { entry.attached = true; throw error; }
@@ -781,11 +850,11 @@ export class ManagedTabs {
       // The new attachment owns the tab from here; a detach reported earlier says nothing
       // about it. A detach that happens after this point records itself again.
       entry.detached = undefined;
+      entry.appliedMode = undefined;
       await Promise.allSettled([
         chrome.debugger.sendCommand(target, 'Page.enable'),
         chrome.debugger.sendCommand(target, 'Network.enable')
       ]);
-      await this.#applyKeepLive(entry);
       await this.#applySettings(entry);
     }
     entry.page ||= new NativePage(
@@ -833,13 +902,69 @@ export class ManagedTabs {
     try { return await work(); }
     finally { await this.#message(entry, 'input-end', { input }, true).catch(() => {}); }
   }
-  // Managed tabs are background tabs. Chrome holds native input for seconds, and can hold a
-  // wheel until the command deadline, when the renderer is not treated as focused. Focus
-  // emulation makes input flow at foreground speed without stealing the user's focus.
-  async #applyKeepLive(entry) {
-    if (!entry.attached) return;
-    await this.#send(entry, 'Emulation.setFocusEmulationEnabled', { enabled:true }).catch(() => {});
-    if (entry.keepLive) await this.#send(entry, 'Page.setWebLifecycleState', { state:'active' }).catch(() => {});
+  // Apply one keep-live mode to an already attached tab. This never attaches: idle applies
+  // must not turn a plain throttled open into a debugger session. Strict applies surface
+  // failures so keep_live can roll back; best-effort applies swallow them.
+  async #applyMode(entry, mode, { strict = false, force = false, raw = false } = {}) {
+    if (!entry.attached) return false;
+    const target = normalizeKeepLiveMode(mode);
+    if (!strict && !force && entry.appliedMode === target) return true;
+    const send = raw
+      ? (method, args) => this.#rawSend(entry, method, args)
+      : (method, args) => this.#send(entry, method, args);
+    const active = async () => {
+      const tab = raw
+        ? await this.#bounded(() => this.#chrome.tabs.get(entry.tab))
+        : await this.#browser(entry).tabs.get(entry.tab);
+      return tab?.active === true;
+    };
+    if (target === 'frozen' && !strict) {
+      let isActive;
+      try { isActive = await active(); }
+      catch (error) {
+        entry.appliedMode = null;
+        return false;
+      }
+      if (isActive) {
+        entry.appliedMode = null;
+        return true;
+      }
+    }
+    entry.appliedMode = null;
+    try {
+      if (target === 'frozen') {
+        await send('Emulation.setFocusEmulationEnabled', { enabled:false });
+        // Narrow the race where the person activates the tab between the pre-check and the
+        // freeze: freeze itself would hide a visible page, so re-check immediately before it.
+        if (strict && await active())
+          throw new TabError(codes.CONFLICT, 'Cannot freeze the active tab');
+        await send('Page.setWebLifecycleState', { state:'frozen' });
+      } else if (target === 'live') {
+        await send('Page.setWebLifecycleState', { state:'active' });
+        await send('Emulation.setFocusEmulationEnabled', { enabled:true });
+      } else {
+        await send('Page.setWebLifecycleState', { state:'active' });
+        await send('Emulation.setFocusEmulationEnabled', { enabled:false });
+      }
+      entry.appliedMode = target;
+      return true;
+    } catch (error) {
+      entry.appliedMode = null;
+      if (strict) throw error;
+      return false;
+    }
+  }
+  #bounded(work, ms = 2_000) {
+    let timer;
+    const timeout = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error('CDP timeout')), ms);
+    });
+    return Promise.race([Promise.resolve().then(work), timeout])
+      .finally(() => clearTimeout(timer));
+  }
+  #rawSend(entry, method, args = {}) {
+    return this.#bounded(() =>
+      this.#chrome.debugger.sendCommand({ tabId:entry.tab }, method, args));
   }
   async #releaseFocus(entry) {
     if (!entry.attached) return;
@@ -893,10 +1018,21 @@ export class ManagedTabs {
     entry.mode = next;
     try {
       if (next === 'human') {
+        // A frozen renderer cannot answer the control message; detaching already stopped
+        // agent automation and the page stays frozen for the human to activate.
+        const frozen = entry.appliedMode === 'frozen';
         await this.#releaseFocus(entry);
         await this.#detach(entry, strict);
-        try { await this.#message(entry, 'control', { mode: 'human', announce:changed }); } catch { await this.#install(entry, changed); }
-      } else await this.#install(entry);
+        if (!frozen) {
+          try { await this.#message(entry, 'control', { mode: 'human', announce:changed }); } catch { await this.#install(entry, changed); }
+        }
+      } else {
+        // Resuming a frozen session must not touch the still-frozen renderer before wake.
+        // The next command installs page.js after waking it; the saved mode is applied here
+        // only when the tab is attached.
+        if (entry.keepLiveMode !== 'frozen') await this.#install(entry);
+        await this.#applyMode(entry, entry.keepLiveMode, { strict:false });
+      }
     } catch (error) {
       entry.mode = 'human';
       if (next === 'agent' || strict) { await this.#save(entry, true); this.#notify(entry); throw error; }
@@ -910,12 +1046,17 @@ export class ManagedTabs {
   async #open(id, args) {
     const chrome = this.#browser({ id }), target = new URL(args.url);
     if (!['http:', 'https:'].includes(target.protocol) || target.username || target.password) throw new TabError(codes.INVALID_REQUEST, 'HTTP(S) URL required');
+    if (args.keepLive !== undefined && args.keepLiveMode !== undefined)
+      throw new TabError(codes.INVALID_REQUEST, 'open accepts keepLive or keepLiveMode, not both');
+    if (args.keepLiveMode !== undefined && !keepLiveModes.has(args.keepLiveMode))
+      throw new TabError(codes.INVALID_REQUEST, 'Invalid keepLiveMode');
     await this.#allowed(target.origin, chrome);
     if (this.#sessions.has(id)) throw new TabError(codes.CONFLICT, 'Duplicate session');
     const groupKey = typeof args.group === 'string' ? args.group : '';
     const named = typeof args.title === 'string' && args.title ? args.title : 'TabFerre 👉';
     const groupTitle = /^✨/.test(named) ? named : `✨️ ${named}`;
-    const keepLive = Boolean(args.keepLive);
+    const keepLiveMode = normalizeKeepLiveMode(args.keepLiveMode, Boolean(args.keepLive));
+    const keepLive = keepLiveMode === 'live';
     let referrer = typeof args.referrer === 'string' && args.referrer ? args.referrer : '';
     if (referrer) {
       try { if (new URL(referrer).origin !== target.origin) referrer = ''; }
@@ -934,7 +1075,8 @@ export class ManagedTabs {
       () => this.#chrome.tabs.create({ windowId: window.id, url: 'about:blank', active: false }),
       created => this.#chrome.tabs.remove(created.id)
     ));
-    const entry = { id, tab: tab.id, origin: target.origin, mode: 'agent', groupKey, keepLive, dialog:null,
+    const entry = { id, tab: tab.id, origin: target.origin, mode: 'agent', groupKey, keepLiveMode, keepLive,
+      appliedMode:undefined, woken:false, dialog:null,
       rhythmSeed: Number.isInteger(args.seed) ? args.seed : (typeof args.seed === 'string' && args.seed ? args.seed : randomSeed()),
       // Click-like actions this tab took, newest last: the causal evidence for a download.
       downloadCauses:[],
@@ -959,11 +1101,16 @@ export class ManagedTabs {
       });
       await this.#save(entry);
       await this.#syncGroup(entry).catch(() => {});
-      // A child opened from an existing page carries that page as its referrer and can inherit
-      // keep-live. Both need the debugger before the first navigation, so navigate through CDP.
+      // A live tab enters foreground rhythm before navigation; frozen waits for load complete;
+      // a child opened from an existing page carries that page as its referrer and navigates
+      // through CDP. Plain throttled opens stay unattached (no debugger at all).
       let navigated = false;
-      if (keepLive || referrer) {
-        await this.#page(entry).catch(() => {});
+      const preAttach = keepLiveMode === 'live' || keepLiveMode === 'frozen' || Boolean(referrer);
+      if (preAttach) {
+        let attached = false;
+        try { await this.#page(entry); attached = true; } catch {}
+        if (attached && keepLiveMode === 'live')
+          await this.#applyMode(entry, 'live', { strict:false });
         if (referrer) {
           try {
             await this.#send(entry, 'Page.navigate', { url: target.href, referrer });
@@ -973,7 +1120,7 @@ export class ManagedTabs {
       }
       if (!navigated) await editTabs(() => chrome.tabs.update(tab.id, { url: target.href, active: false }));
       return { mode: 'agent', windowId: window.id, groupId: entry.group,
-        keepLive: Boolean(entry.keepLive && entry.attached) };
+        keepLive: entry.keepLiveMode === 'live', keepLiveMode: entry.keepLiveMode };
     } catch (error) {
       this.#forget(entry);
       await this.#save(entry, true).catch(() => {});
@@ -1421,12 +1568,40 @@ export class ManagedTabs {
       return args.settle === false ? result : { ...result, ...(await this.#settle(entry, before, args)) };
     }
     if (action === 'keep_live') {
-      entry.keepLive = Boolean(args.enabled);
+      if (args.mode !== undefined && args.enabled !== undefined)
+        throw new TabError(codes.INVALID_REQUEST, 'keep_live accepts mode or enabled, not both');
+      if (args.mode === undefined && args.enabled === undefined)
+        throw new TabError(codes.INVALID_REQUEST, 'keep_live requires mode or enabled');
+      let mode;
+      if (args.mode !== undefined) {
+        if (!keepLiveModes.has(args.mode))
+          throw new TabError(codes.INVALID_REQUEST, 'Invalid keep_live mode');
+        mode = args.mode;
+      } else mode = args.enabled ? 'live' : 'throttled';
+      const originMode = entry.keepLiveMode;
+      if (mode === 'frozen') {
+        // The active check must precede every debugger call, including attach.
+        const current = await this.#browser(entry).tabs.get(entry.tab);
+        if (current.active === true)
+          throw new TabError(codes.CONFLICT, 'Cannot freeze the active tab');
+      }
       this.#dispatch(id);
       await this.#page(entry);
-      await this.#applyKeepLive(entry);
+      try {
+        await this.#applyMode(entry, mode, { strict:true, force:true });
+      } catch (error) {
+        const rolled = await this.#applyMode(entry, originMode, { strict:false, force:true, raw:true });
+        if (!rolled) {
+          error.message = `${error.message}; rollback to ${originMode} failed`;
+          error.details = { ...(error.details || {}), rollbackFailed: true };
+          entry.appliedMode = undefined;
+        }
+        throw error;
+      }
+      entry.keepLiveMode = mode;
+      entry.keepLive = mode === 'live';
       await this.#save(entry);
-      return { keepLive:entry.keepLive };
+      return { keepLive: entry.keepLive, keepLiveMode: entry.keepLiveMode };
     }
     if (action === 'dialog') {
       if (args.action !== 'status') {

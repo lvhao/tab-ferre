@@ -15,7 +15,8 @@ function message(bus, msg, sender) {
     if (!results.includes(true)) queueMicrotask(() => reject(new Error('No receiver')));
   });
 }
-export function chromeFixture({ origin = extensionOrigin, downloads = true } = {}) {
+export function chromeFixture({ origin = extensionOrigin, downloads = true, frozenSendMessage = false } = {}) {
+  let frozenMessageMode = frozenSendMessage;
   const tabs = new Map(), captures = [], focus = [], attached = new Set();
   const commands = [], inputs = [], emulation = [], pdfs = [], groups = [], groupState = new Map(), press = new Map(), badge = [];
   const runtime = { id: new URL(origin).hostname, onMessage: event(), getURL: path => `${origin}/${path}` };
@@ -152,6 +153,7 @@ export function chromeFixture({ origin = extensionOrigin, downloads = true } = {
             return shadow;
           };
           tab.cdp = cdpFixture(window);
+          tab.frozen = false;
           Object.defineProperty(window.HTMLElement.prototype, 'innerText', { get() { return this.textContent; } });
           window.scrollBy = () => {};
           tab.channel = event();
@@ -167,7 +169,14 @@ export function chromeFixture({ origin = extensionOrigin, downloads = true } = {
         if (attached.delete(id)) chrome.debugger.onDetach.fire({ tabId:id },'target_closed');
         tabs.get(id)?.dom?.window.close(); tabs.delete(id); chrome.tabs.onRemoved.fire(id);
       },
-      sendMessage: async (id, msg) => message(tabs.get(id).channel, msg, { id: runtime.id })
+      sendMessage: async (id, msg) => {
+        const tab = tabs.get(id);
+        if (tab?.frozen && frozenMessageMode) {
+          if (frozenMessageMode === 'reject') throw new Error('Page is frozen');
+          return new Promise(() => {});
+        }
+        return message(tab.channel, msg, { id: runtime.id });
+      }
     },
     scripting: { executeScript: async ({ target }) => tabs.get(target.tabId).dom.window.eval(page) },
     debugger: { onDetach: event(), onEvent: event(),
@@ -244,6 +253,7 @@ export function chromeFixture({ origin = extensionOrigin, downloads = true } = {
         }
         if (method === 'Page.setWebLifecycleState') {
           emulation.push({ tabId, method, args });
+          tab.frozen = args?.state === 'frozen';
           return {};
         }
         if (['Page.enable','Runtime.enable','Log.enable','Network.enable'].includes(method)) return {};
@@ -252,6 +262,7 @@ export function chromeFixture({ origin = extensionOrigin, downloads = true } = {
   };
   let next = 20, nextGroup = 14;
   return { chrome, captures, focus, tabs, attached, commands, inputs, emulation, pdfs, groups, badge, downloads:downloadsHandle,
+    setFrozenSendMessage(mode) { frozenMessageMode = mode; },
     async close() {
       for (const tab of tabs.values()) tab.cdp?.resumeAction?.();
       for (const tab of tabs.values()) tab.dom?.window.close();

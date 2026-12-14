@@ -3,6 +3,8 @@
 // open calls it always has. Every batch is hard-capped at ten sessions or tabs regardless of
 // the environment-tunable round quota, and workflow callers can only lower these caps.
 
+import { keepLiveModes } from './actions.js';
+
 export const manyMaxSessions = 10;
 export const manyMaxTabs = 10;
 export const manyMaxConcurrency = 10;
@@ -40,6 +42,7 @@ export const openManyProperties = {
   newRound: optional({ type: 'boolean' }),
   referrer: optional({ type: 'string', maxLength: 2048 }),
   keepLive: optional({ type: 'boolean' }),
+  keepLiveMode: optional({ type: 'string', enum: keepLiveModes }),
   concurrency: optional(between(1, manyMaxConcurrency)),
   ramp: optional({
     type: 'array', minItems: 1, maxItems: manyMaxTabs, items: between(1, manyMaxTabs)

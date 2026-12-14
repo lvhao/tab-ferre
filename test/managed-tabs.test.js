@@ -521,12 +521,13 @@ test('navigation history, reload and keep-live stay background-safe', async cont
   await tabs.execute('first','navigate',{ url:'https://fixture.test/next' });
   assert.equal(browserTab.url,'https://fixture.test/next');
   await assert.rejects(tabs.execute('first','fill',{ ref:field(original),text:'stale' }),/Stale/);
-  assert.deepEqual(await tabs.execute('first','keep_live',{ enabled:true }),{ keepLive:true });
+  assert.deepEqual(await tabs.execute('first','keep_live',{ enabled:true }),{ keepLive:true, keepLiveMode:'live' });
   assert.ok(host.emulation.some(call => call.method === 'Emulation.setFocusEmulationEnabled' && call.args.enabled));
   assert.ok(host.emulation.some(call => call.method === 'Page.setWebLifecycleState' && call.args.state === 'active'));
   assert.equal((await tabs.execute('first','reload')).ok,true);
   assert.equal((await tabs.execute('first','back')).url,'https://fixture.test/');
-  assert.deepEqual(await tabs.execute('first','keep_live',{ enabled:false }),{ keepLive:false });
+  assert.deepEqual(await tabs.execute('first','keep_live',{ enabled:false }),{ keepLive:false, keepLiveMode:'throttled' });
+  assert.ok(host.emulation.some(call => call.method === 'Emulation.setFocusEmulationEnabled' && call.args.enabled === false));
   assert.deepEqual(host.focus,[]);
 });
 

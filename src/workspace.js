@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { rmdirSync } from 'node:fs';
 import { basename } from 'node:path';
 import { isHighRisk } from '../extension/policy.js';
-import { automaticRetryLimit, inputs, newRoundSpec, validate, validateAction, webUrl } from './actions.js';
+import { automaticRetryLimit, inputs, keepLiveModes, newRoundSpec, normalizeKeepLiveMode, validate, validateAction, webUrl } from './actions.js';
 import { codes, fail, undispatched, withAttempt } from './errors.js';
 import { createHandoffTokens } from './handoff-token.js';
 import {
@@ -561,9 +561,10 @@ export function createWorkspace({
   // The first tab of a round and a same-origin child share one creation path: quota, the
   // session record, the bridge call and failure bookkeeping stay in one place.
   async function openTab({
-    owner, round, url, name, keepLive = false, referrer, windowId, onSession, signal,
+    owner, round, url, name, keepLive = false, keepLiveMode, referrer, windowId, onSession, signal,
     onChallenge = null, cleanupRemaining = null
   }) {
+    const requestedMode = normalizeKeepLiveMode(keepLiveMode, Boolean(keepLive));
     // The workflow hard cap (10) also bounds the per-round quota, so raising
     // TAB_FERRE_MAX_TABS_PER_ROUND cannot lift it.
     const roundLimit = Math.min(policy.maxTabsPerRound, safety.maxTabs);
@@ -576,7 +577,8 @@ export function createWorkspace({
       roundId: round.id, roundName: round.name, roundWindowId: round.windowId, roundEnded: false,
       owner, mode: 'opening',
       created: now(), lastUsed: now(), leased: leases.has(owner),
-      logs: [], ax: null, keepLive: Boolean(keepLive), settings: {}, lastAction: null
+      logs: [], ax: null, keepLive: requestedMode === 'live', keepLiveMode: requestedMode,
+      settings: {}, lastAction: null
     };
     archive.save(session);
     // Batch callers use this to keep the record even when the bridge call never returns.
@@ -584,13 +586,17 @@ export function createWorkspace({
     try {
       const { value: opened, attempt } = await callWithRetry(session, 'open', {
         url: url.href, group: roundKey(owner, round.id), title: round.name,
-        window: windowId, ...(referrer ? { referrer } : {}), ...(keepLive ? { keepLive: true } : {}),
+        window: windowId, ...(referrer ? { referrer } : {}), keepLiveMode: requestedMode,
         // Pinning the seed makes a whole run reproducible; otherwise each session draws
         // its own seed and stays random across runs.
         ...(process.env.TAB_FERRE_RHYTHM_SEED ? { seed: process.env.TAB_FERRE_RHYTHM_SEED } : {})
       }, { signal });
       if (session.mode === 'opening') session.mode = opened?.mode || 'agent';
-      if (opened?.keepLive !== undefined) session.keepLive = Boolean(opened.keepLive);
+      if (opened?.keepLiveMode !== undefined || opened?.keepLive !== undefined) {
+        const resolved = opened?.keepLiveMode ?? (opened?.keepLive ? 'live' : requestedMode);
+        session.keepLiveMode = keepLiveModes.includes(resolved) ? resolved : requestedMode;
+        session.keepLive = session.keepLiveMode === 'live';
+      }
       if (Number.isInteger(opened?.windowId)) session.roundWindowId = opened.windowId;
       archive.log(session, 'open');
       // The retry fact belongs to this open result, not to the stored session: a later inspect
@@ -931,12 +937,14 @@ export function createWorkspace({
       session.lastUsed = now();
       archive.save(session);
       const sections = Array.isArray(args.sections) ? new Set(args.sections) : null;
+      const keepLiveMode = normalizeKeepLiveMode(session.keepLiveMode, Boolean(session.keepLive));
       const include = name => !sections || sections.has(name);
       return {
         ...summary(session),
         ...(include('logs') ? { logs: session.logs } : {}),
         ...(include('ax') ? { ax: redactUrlField(session.ax) } : {}),
-        keepLive: session.keepLive || false,
+        keepLive: keepLiveMode === 'live',
+        keepLiveMode,
         settings: session.settings || {},
         ...(include('console') ? { console: session.console || [] } : {}),
         ...(include('errors') ? { errors: session.errors || [] } : {})
@@ -946,8 +954,12 @@ export function createWorkspace({
       validate({
         url: inputs.navigate.url,
         name: { type: 'string', maxLength: 24, optional: true },
-        new_round: { ...newRoundSpec, optional: true }
+        new_round: { ...newRoundSpec, optional: true },
+        keepLive: { type: 'boolean', optional: true },
+        keepLiveMode: { type: 'string', enum: keepLiveModes, optional: true }
       }, args);
+      if (args.keepLive !== undefined && args.keepLiveMode !== undefined)
+        throw fail('open accepts keepLive or keepLiveMode, not both', 400, codes.INVALID_REQUEST);
       const url = webUrl(args.url);
       if (!bridge.ws) throw fail('Extension offline', 503, codes.EXTENSION_OFFLINE);
       const currentRound = activeRound(owner);
@@ -970,6 +982,7 @@ export function createWorkspace({
       }
       const opened = await openTab({
         owner, round, url, name: fresh ? round.name : url.host, windowId: round.windowId,
+        keepLive: Boolean(args.keepLive), keepLiveMode: args.keepLiveMode,
         signal: options.signal, onChallenge: options.onChallenge,
         cleanupRemaining: options.cleanupRemaining
       });
@@ -1068,7 +1081,10 @@ export function createWorkspace({
             ? { value: await secretFill(session, args, options), attempt: 1 }
             : action === 'login_result'
               ? { value: await loginResult(session, args, options), attempt: 1 }
-              : await callWithRetry(session, action, args, { signal: options.signal });
+              : action === 'keep_live'
+                ? await callWithRetry(session, action,
+                  { mode: normalizeKeepLiveMode(args.mode, Boolean(args.enabled)) }, { signal: options.signal })
+                : await callWithRetry(session, action, args, { signal: options.signal });
         let result = sent.value;
         if (sent.attempt > 1) result = { ...result, retried: true };
         if (action === 'click' && args.new_tab) {
@@ -1081,7 +1097,7 @@ export function createWorkspace({
             round: { id: roundId, name: roundName, windowId: session.roundWindowId },
             url: target,
             name: target.host,
-            keepLive: Boolean(session.keepLive),
+            keepLiveMode: normalizeKeepLiveMode(session.keepLiveMode, Boolean(session.keepLive)),
             referrer: result.referrer,
             windowId: session.roundWindowId,
             onChallenge: options.onChallenge, cleanupRemaining: options.cleanupRemaining
@@ -1144,7 +1160,17 @@ export function createWorkspace({
             challenge: result.challenge || { tier: 0, kinds: [] }
           };
         }
-        if (action === 'keep_live') session.keepLive = Boolean(result.keepLive);
+        if (action === 'keep_live') {
+          const requested = normalizeKeepLiveMode(args.mode, Boolean(args.enabled));
+          const mode = result.keepLiveMode !== undefined
+            ? normalizeKeepLiveMode(result.keepLiveMode, Boolean(result.keepLive))
+            : result.keepLive !== undefined
+              ? normalizeKeepLiveMode(undefined, Boolean(result.keepLive))
+              : requested;
+          session.keepLiveMode = mode;
+          session.keepLive = mode === 'live';
+          result = { ...result, keepLive: mode === 'live', keepLiveMode: mode };
+        }
         if (action === 'extract') {
           const raws = takeRawHrefs(result);
           if (raws) rawStore.set(result, raws);
@@ -1435,6 +1461,9 @@ export function createWorkspace({
 
   workspace.openMany = async (owner, args, started, options = {}) => {
     validate(openManyProperties, args);
+    if (args.keepLive !== undefined && args.keepLiveMode !== undefined)
+      throw fail('open_many accepts keepLive or keepLiveMode, not both', 400, codes.INVALID_REQUEST);
+    const keepLiveMode = normalizeKeepLiveMode(args.keepLiveMode, Boolean(args.keepLive));
     const waitSignal = options.signal || null;
     const waitAbort = () => waitSignal?.aborted === true;
     if (waitAbort()) throw fail('Workflow wait cancelled', 409, codes.STOPPED);
@@ -1509,7 +1538,6 @@ export function createWorkspace({
     );
     const cleanup = args.cleanup || 'close_opened';
     const pauseMs = args.batchPauseMs ?? manyDefaultPauseMs;
-    const keepLive = Boolean(args.keepLive);
     const startedAt = now();
     let windowId = round.windowId, next = 0, halt = null, closedByChallenge = 0;
     const created = [], attempts = new Array(urls.length), entries = new Array(urls.length);
@@ -1591,7 +1619,7 @@ export function createWorkspace({
           try {
             const { session } = await openTab({
               owner, round, url, name: fresh ? round.name : url.host,
-              keepLive, referrer, windowId, signal: options.signal,
+              keepLiveMode, referrer, windowId, signal: options.signal,
               onChallenge: options.onChallenge, cleanupRemaining: options.cleanupRemaining,
               onSession: item => {
                 created.push(item);

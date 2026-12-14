@@ -9,7 +9,7 @@ import { mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync }
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { webUrl } from './actions.js';
+import { keepLiveModes, webUrl } from './actions.js';
 import { home } from './config.js';
 import { codes, fail } from './errors.js';
 import { manyMaxTabs, rampWaves } from './many.js';
@@ -87,6 +87,7 @@ const spec = {
     sessions: optional({ type: 'array', minItems: 1, maxItems: maxBatch, items: variable }),
     concurrency: optional(boundedInt(1, maxBatch)), batchSize: optional(boundedInt(1, maxBatch)),
     referrer: optional(literal), keepLive: optional({ type: 'boolean' }),
+    keepLiveMode: optional({ type: 'string', enum: keepLiveModes }),
     noRound: optional({ type: 'boolean' }), read: optional(readOptions),
     ramp: optional({ type: 'array', minItems: 1, maxItems: maxBatch, items: boundedInt(1, maxBatch) }),
     batchPauseMs: optional(boundedInt(0, 10_000)),
@@ -161,7 +162,10 @@ export function normalizeWorkflow(args, { safety } = {}) {
     const type = step.type;
     const allowed = new Set(['type', 'timeoutMs', 'as']);
     const need = [];
-    if (type === 'open') { allowed.add('url'); allowed.add('name'); need.push('url'); }
+    if (type === 'open') {
+      allowed.add('url'); allowed.add('name'); allowed.add('keepLive'); allowed.add('keepLiveMode');
+      need.push('url');
+    }
     else if (type === 'scroll') {
       allowed.add('session'); allowed.add('dy'); allowed.add('dx'); allowed.add('waitMs'); need.push('session');
     } else if (type === 'extract') {
@@ -171,6 +175,7 @@ export function normalizeWorkflow(args, { safety } = {}) {
     } else if (type === 'open_batch') {
       allowed.add('from'); allowed.add('field'); allowed.add('urls'); allowed.add('batchSize');
       allowed.add('concurrency'); allowed.add('ramp'); allowed.add('referrer'); allowed.add('keepLive');
+      allowed.add('keepLiveMode');
       allowed.add('batchPauseMs'); allowed.add('noRound'); allowed.add('read');
       if (!present(step, 'from') && !present(step, 'urls')) throw failStep(index, 'open_batch requires from or urls');
       if (present(step, 'from') && present(step, 'urls')) throw failStep(index, 'open_batch accepts from or urls, not both');
@@ -187,6 +192,12 @@ export function normalizeWorkflow(args, { safety } = {}) {
     if (present(step, 'as') && !isName(step.as)) throw failStep(index, 'invalid as name');
     if (type === 'open' && present(step, 'name') && !isRoundName(step.name))
       throw failStep(index, 'name must be 1-24 characters');
+    if ((type === 'open' || type === 'open_batch') &&
+        present(step, 'keepLive') && present(step, 'keepLiveMode'))
+      throw failStep(index, 'keepLive and keepLiveMode are mutually exclusive');
+    if ((type === 'open' || type === 'open_batch') && present(step, 'keepLiveMode') &&
+        !keepLiveModes.includes(step.keepLiveMode))
+      throw failStep(index, 'invalid keepLiveMode');
     const usesVariable = value => {
       if (!isVariable(value)) return false;
       if (!variables.has(value.slice(1))) throw failStep(index, `unknown variable ${value}`);
@@ -914,7 +925,9 @@ export function createWorkflow({
               allowFast: definition.allowFast, tabs: activeTabs + 1
             });
             const opened = await raceDeadline(workspace.open(ownerId, {
-              url: url.href, name: step.name ? step.name.trim() : definition.name, new_round: true
+              url: url.href, name: step.name ? step.name.trim() : definition.name, new_round: true,
+              ...(present(step, 'keepLive') ? { keepLive: step.keepLive } : {}),
+              ...(present(step, 'keepLiveMode') ? { keepLiveMode: step.keepLiveMode } : {})
             }, startedAt, {
               signal: controller.signal,
               cleanupRemaining: () => cleanupRemainingMs(),
@@ -1038,7 +1051,8 @@ export function createWorkflow({
                 name: definition.name,
                 ...(step.noRound ? {} : { newRound: true }),
                 ...(step.referrer ? { referrer: step.referrer } : {}),
-                ...(step.keepLive ? { keepLive: true } : {}),
+                ...(present(step, 'keepLive') ? { keepLive: step.keepLive } : {}),
+                ...(present(step, 'keepLiveMode') ? { keepLiveMode: step.keepLiveMode } : {}),
                 concurrency: step.concurrency ?? size,
                 ...(step.ramp ? { ramp: step.ramp } : {}),
                 batchPauseMs: step.batchPauseMs ?? 0,
