@@ -1,0 +1,16 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Fixture Cancel Submit</title>
+<style>body { font: 16px system-ui; padding: 40px; } input { padding: 6px; width: 260px; }</style>
+<h1>Client-side blocked sign-in</h1>
+<form id="f" method="post" action="/welcome.html">
+  <label>Email <input id="u" type="text" name="username" autocomplete="username" placeholder="邮箱"></label>
+  <label>Password <input id="p" type="password" name="password" autocomplete="current-password"></label>
+  <button id="b" type="submit">Sign in</button>
+</form>
+<script>
+  document.getElementById('f').addEventListener('submit', function (event) {
+    event.preventDefault();
+    document.getElementById('u').value = '';
+  });
+</script>

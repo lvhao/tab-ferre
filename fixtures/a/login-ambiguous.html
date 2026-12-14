@@ -1,0 +1,15 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Fixture Ambiguous Login</title>
+<style>body { font: 16px system-ui; padding: 40px; } input { padding: 6px; width: 240px; }</style>
+<h1>Two sign-in forms</h1>
+<form id="f1" method="post" action="/welcome.html">
+  <label>Email <input type="text" name="username" autocomplete="username" placeholder="邮箱"></label>
+  <label>Password <input type="password" name="password" autocomplete="current-password"></label>
+  <button type="submit">Sign in</button>
+</form>
+<form id="f2" method="post" action="/welcome.html">
+  <label>Email <input type="text" name="username" autocomplete="username" placeholder="邮箱"></label>
+  <label>Password <input type="password" name="password" autocomplete="current-password"></label>
+  <button type="submit">Sign in</button>
+</form>
