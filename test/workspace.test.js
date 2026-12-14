@@ -32,11 +32,11 @@ function fakeBridge({
     snapshot(nodes, extra = {}) { snapshots.push({ nodes, ...extra }); },
     async call(session, action, args = {}) {
       calls.push({ session, action, args });
-      if (action === 'open') return { mode: 'agent', windowId: 1, keepLive: Boolean(args.keepLive) };
+      if (action === 'open') { const mode = args.keepLiveMode ?? (args.keepLive ? 'live' : 'throttled'); return { mode: 'agent', windowId: 1, keepLive: mode === 'live', keepLiveMode: mode }; }
       if (action === 'close') return { mode: 'closed' };
       if (action === 'ungroup') return { mode: 'human', ungrouped: true };
       if (action === 'handoff') return { mode: 'human' };
-      if (action === 'keep_live') return { keepLive: Boolean(args.enabled) };
+      if (action === 'keep_live') { const mode = args.mode ?? (args.enabled ? 'live' : 'off'); return { keepLive: mode === 'live', keepLiveMode: mode }; }
       if (action === 'click' && args.new_tab)
         return clickResult ?? { newTabUrl: 'https://fixture.test/child', referrer: 'https://fixture.test/' };
       if (action === 'reload' || action === 'back' || action === 'forward')
@@ -161,7 +161,7 @@ test('a child tab inherits its round and keep-live from the opener', async () =>
   const child = await workspace.inspect({ owner }, clicked.newTab.id);
   assert.equal(child.keepLive, true);
   const opened = bridge.calls.find(call => call.session === clicked.newTab.id && call.action === 'open');
-  assert.equal(opened.args.keepLive, true);
+  assert.equal(opened.args.keepLiveMode, 'live');
   assert.equal(opened.args.referrer, 'https://fixture.test/');
 });
 

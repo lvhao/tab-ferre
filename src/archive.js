@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { home } from './config.js';
 import { retrySync, writePrivate } from './files.js';
 import { redactText } from './redact.js';
+import { normalizeKeepLiveMode } from './actions.js';
 
 const dir = join(home, 'sessions');
 const idPattern = /^[a-f0-9-]{36}$/;
@@ -23,6 +24,9 @@ export class Archive {
       try {
         const session = JSON.parse(readFileSync(path));
         if (!session || typeof session !== 'object' || session.id !== id) throw new Error('Invalid session state');
+        const mode = normalizeKeepLiveMode(session.keepLiveMode, Boolean(session.keepLive));
+        session.keepLiveMode = mode;
+        session.keepLive = mode === 'live';
         this.#sessions.set(id, session);
       } catch (error) {
         // One unreadable record must not keep the whole host from starting. Keep it aside
@@ -41,6 +45,9 @@ export class Archive {
     return [...this.#sessions.values()];
   }
   save(session) {
+    const mode = normalizeKeepLiveMode(session.keepLiveMode, Boolean(session.keepLive));
+    session.keepLiveMode = mode;
+    session.keepLive = mode === 'live';
     const path = join(dir, session.id);
     mkdirSync(path, { recursive: true, mode: 0o700 });
     writePrivate(join(path, 'state.json'), JSON.stringify(persisted(session)));

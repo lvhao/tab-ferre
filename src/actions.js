@@ -147,7 +147,10 @@ export const inputs = {
   reload: { ...settle },
   frame: { ref: optionalRef },
   frame_main: {},
-  keep_live: { enabled: boolean },
+  keep_live: {
+    mode: optional(option(['live', 'throttled', 'frozen'])),
+    enabled: optionalBoolean
+  },
   screenshot: {
     full: optionalBoolean,
     format: optionalOption(['jpeg', 'png']),
@@ -223,7 +226,7 @@ export const descriptions = {
   reload: 'Reload the current page without changing the approved origin.',
   frame: 'Select a current iframe ref, or return to the main frame when ref is omitted.',
   frame_main: 'Return to the top-level frame.',
-  keep_live: 'Keep this background tab running at foreground speed without focusing Chrome.',
+  keep_live: 'Set background keep-live: live, throttled (default) or frozen. on/true and off/false are aliases for live/throttled. live runs at foreground speed; throttled stays background-safe (off disables focus emulation); frozen wakes before page commands.',
   screenshot: 'Capture a viewport or full-page JPEG/PNG, optionally with numbered refs. Use only when the user asks to see the page or visual state cannot be read from the snapshot.',
   pdf: 'Render the current page as PDF base64 data.',
   download: 'Download the file behind a same-origin link ref into the session sandbox. path is an optional file name (no directories); timeout is 1000-120000 ms, default 30000.',
@@ -269,7 +272,7 @@ export const details = {
   reload: 'Reload the current page without changing the approved origin.',
   frame: 'Select a current iframe ref, or return to the main frame when ref is omitted.',
   frame_main: 'Return to the top-level frame.',
-  keep_live: 'Keep this background tab running at foreground speed without focusing Chrome.',
+  keep_live: 'Set background keep-live mode: live, throttled (default) or frozen; on/true and off/false are legacy aliases for live/throttled. live keeps a background tab at foreground speed without focusing Chrome, throttled keeps it background-safe (off now disables focus emulation), frozen freezes a background tab and wakes it automatically before page commands (active tabs cannot be frozen; live/throttled/frozen; default throttled).',
   screenshot: 'Capture a viewport or full-page JPEG/PNG, optionally with numbered refs. Use only when the user asks to see the page or when visual state cannot be read from the snapshot; not for routine verification.',
   pdf: 'Render the current page as PDF base64 data.',
   download: 'Download the file behind a same-origin link ref into ~/.tab-ferre/downloads/<session>/. The returned path is inside that directory; path is an optional plain file name, never a directory or absolute path. The extension must have the downloads permission; the tool returns UNAVAILABLE when TAB_FERRE_FILES is not 1. timeout is the whole download budget in ms (1000-120000, default 30000).',
@@ -365,6 +368,11 @@ export function validateSchema(inputSchema, args) {
   return validate(properties, args);
 }
 
+export const keepLiveModes = ['live', 'throttled', 'frozen'];
+export function normalizeKeepLiveMode(mode, legacy = false) {
+  return keepLiveModes.includes(mode) ? mode : (legacy ? 'live' : 'throttled');
+}
+
 export function validateAction(action, args) {
   if (!Object.hasOwn(inputs, action)) throw fail('Unknown action');
   validate(inputs[action], args);
@@ -381,6 +389,12 @@ export function validateAction(action, args) {
     } else if (!['title', 'url'].includes(args.kind)) {
       if (!args.ref && !args.selector) throw fail(`get ${args.kind} requires ref or selector`);
     }
+  }
+  if (action === 'keep_live') {
+    if (args.mode === undefined && args.enabled === undefined)
+      throw fail('keep_live requires mode or enabled');
+    if (args.mode !== undefined && args.enabled !== undefined)
+      throw fail('keep_live accepts mode or enabled, not both');
   }
   if (action === 'extract') {
     for (const [name, field] of Object.entries(args.fields)) {

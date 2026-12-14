@@ -15,14 +15,14 @@ README 讲定位与快速开始；安装、修复、升级与卸载见 [INSTALL.
 | 枚举与读取 | `list [--needs-human]`、`inspect SESSION [--sections logs,ax,console,errors]`、`snapshot SESSION [--interactive] [--compact] [--depth N] [--selector CSS] [--frames all|top] [--include href,src] [--since ID] [--full]`、`read SESSION`、`extract SESSION ROOT --fields JSON [--limit N] [--frames all|top] [--required LIST]`、`get SESSION KIND ...`、`is SESSION STATE REF` |
 | 定位与等待 | `find SESSION BY VALUE ACTION ...`、`wait SESSION time/text/url/load/ref VALUE`；`load networkidle` 等待网络静默 |
 | 批量执行 | `run SESSION FILE\|- [--snapshot]`：按顺序执行 JSON 步骤数组（最多 20 步，`[{"action":"fill","args":{...}}, ...]`），首个失败即停并返回已完成结果；`--snapshot` 在末尾追加一次快照；步骤支持 `for_each`，一次调用遍历一组列表项（见下节） |
-| 批量标签 | `read-many SESSION... [--concurrency N] [--max-chars N] [--no-text] [--fail-fast]`、`close-many SESSION... [--concurrency N] [--no-keep-human]`、`open-many URL... [--name NAME] [--new-round] [--referrer URL] [--keep-live] [--concurrency N] [--ramp 3,6,9] [--batch-pause-ms N] [--keep-opened]`：一次调用读取、关闭或打开最多 10 个会话/标签（见下方批量原语） |
+| 批量标签 | `read-many SESSION... [--concurrency N] [--max-chars N] [--no-text] [--fail-fast]`、`close-many SESSION... [--concurrency N] [--no-keep-human]`、`open-many URL... [--name NAME] [--new-round] [--referrer URL] [--keep-live | --keep-live-mode MODE] [--concurrency N] [--ramp 3,6,9] [--batch-pause-ms N] [--keep-opened]`：一次调用读取、关闭或打开最多 10 个会话/标签（见下方批量原语） |
 | 安全治理 | `safety status`：查看速率档位、stop-all 和最近一分钟导航数 |
 | 工作流与运行记录 | `workflow FILE\|-`、`workflow-status RUN_ID [--cancel]`：执行一条有界声明式流水线（最多 32 步）并取回 digest，包括 `async: true` 启动的运行；`runs list`、`runs show RUN_ID`、`runs clear`：列出、查看或删除本地保留 7 天的运行 artifact（见下方 digest 表） |
-| 页面操作 | `click`、`tap`、`dblclick`、`fill`、`type`、`press`、`keyboard`、`hover`、`focus`、`check`、`uncheck`、`select`、`scroll`、`scrollintoview`、`drag`、`mouse`；`type` 默认按键串输入（英文逐键、中文整段上屏），`fill ... --humanize` 同样按键串输入，`--humanize=false` 回到最快的赋值方式；高危站点默认启用拟人输入；同源链接可用 `click ... --new-tab` 创建新的受管会话，子标签自动加入本轮分组、继承父标签的 `keep-live` 状态，并以父页面 URL 作为 referrer |
+| 页面操作 | `click`、`tap`、`dblclick`、`fill`、`type`、`press`、`keyboard`、`hover`、`focus`、`check`、`uncheck`、`select`、`scroll`、`scrollintoview`、`drag`、`mouse`；`type` 默认按键串输入（英文逐键、中文整段上屏），`fill ... --humanize` 同样按键串输入，`--humanize=false` 回到最快的赋值方式；高危站点默认启用拟人输入；同源链接可用 `click ... --new-tab` 创建新的受管会话，子标签自动加入本轮分组、继承父标签的 `keep-live` 档位（`live`/`throttled`/`frozen`），并以父页面 URL 作为 referrer |
 | 动作收尾 | 可能触发跳转的动作（`click`、`tap`、`dblclick`、`fill`、`type`、`press`、`keyboard`、`check`、`uncheck`、`select`、`drag`、`navigate`、`back`、`forward`、`reload`）只在页面停止变动后返回：顶层文档为 `complete`、没有在途请求，且最近 500ms 内既无跳转也无网络活动。返回值带 `settled: true` 和当前 `document` 标记，紧随其后的 `snapshot --since` 描述的是动作落地后的页面，不再普遍返回 `sinceStale`。`--settle=false` 在输入发出后立即返回；`--settle-timeout MS`（100-20000，默认 8000）限制等待上限。到期限时页面仍未 `complete` 则返回 `SETTLE_TIMEOUT`；页面已完成但始终不静默则返回 `settled: false` 和当前文档，会话仍可继续使用。若顶层跳转已开始但到期限仍未提交，结果会额外带 `navigationPending: true`，不把旧文档当成动作落地后的页面。顶层跳转提交时会丢弃旧文档遗留的在途请求，因此一个慢页面不会永久阻塞后续动作的收尾。动作执行中完成的跳转按成功处理，不再报 `DOCUMENT_CHANGED` |
 | 安全重试 | 若扩展能证明动作在派发前就失败了（页面从未收到该动作），宿主会在同一命令预算内自动重试一次，成功时返回值带 `retried: true`；重试仍失败则错误带 `attempt: 2`。已派发之后的失败，以及结果未知的失败（通道超时、连接断开、旧版扩展），一律不重试：错误带 `dispatched: true` 或没有 `dispatched` 字段，避免点击或提交被执行两次 |
 | 导航与 frame | `navigate`、`back`、`forward`、`reload`、`frame`、`frame-main` |
-| 后台运行 | `keep-live SESSION on/off`：不聚焦 Chrome，为后台标签启用焦点/可见性模拟和 best-effort 前台调度 |
+| 后台运行 | `keep-live SESSION live|throttled|frozen`（`on`/`true` = `live`，`off`/`false` = `throttled`，默认 `throttled`）：`live` 不聚焦 Chrome，为后台标签启用焦点/可见性模拟和 best-effort 前台调度；`throttled` 让后台标签保持后台节流语义，并会关闭焦点模拟（旧 `off` 只是不再发 lifecycle `active`）；`frozen` 冻结后台标签，下一条页面命令前自动解冻，拒绝冻结当前 active 标签。`open-many --keep-live-mode MODE` 为本批标签指定档位，不能与 `--keep-live` 同时使用 |
 | 截图与 PDF | `screenshot SESSION OUTPUT`（支持 `--full`、`--format jpeg/png`、`--quality`、`--annotated`）、`pdf SESSION OUTPUT`，均不覆盖已有文件。截图用于查看和留证，不用于常规验证：操作循环用 `snapshot`/`read`/`get`，只有用户要求看页面或目标是纯视觉内容时才截图 |
 | 模拟与诊断 | `set SESSION viewport/device/geo/offline/media/headers/credentials ...`、`console`、`errors`、`dialog` |
 | Agent 遇到登录、验证码或需确认的写入 | 检测到挑战时按等级处理：限流把标签留给 Agent（15 分钟冷却、允许重试一次），其余情况自动把标签交给用户；登录或需确认的写入调用 `handoff SESSION`。不拉起窗口，等待用户 |
@@ -99,7 +99,7 @@ tab-ferre extract SESSION 'section.card' --fields '{
 
 `open-many URL...`（MCP `tab_ferre_open_many`）一次打开最多 10 个同源标签。所有 URL 必须同源，混源返回 `INVALID_REQUEST`。高风险来源必须提供同源 `referrer`，没有直接打开的绕过开关；不是普通同源 HTTP(S) URL 的 referrer 会被丢弃。
 
-- `name`（最多 24 字符）用任务本身描述本轮/分组，不要用域名、账号/项目名、会话编号、测试串或裸 token；空值或标识符形态的名字会回落为 `浏览 <host>`。`newRound` 会结束本次调用之前创建的轮次；`keepLive` 让标签以接近前台的速度运行，但不聚焦 Chrome。
+- `name`（最多 24 字符）用任务本身描述本轮/分组，不要用域名、账号/项目名、会话编号、测试串或裸 token；空值或标识符形态的名字会回落为 `浏览 <host>`。`newRound` 会结束本次调用之前创建的轮次；`keepLiveMode` 取 `live`、`throttled`（默认）或 `frozen`（旧 `keepLive` true/false 保留为 `live`/`throttled` 别名，两者同时给会被拒绝）。`live` 让标签以接近前台的速度运行但不聚焦 Chrome；`frozen` 在下一条页面命令前自动解冻；旧 `off`/`false` 现在会关闭焦点模拟，真正按后台节流运行。
 - `concurrency`（1-10）是并发通道数；`ramp` 指定前几波的批量；`batchPauseMs`（默认 1200）是波间等待。
 - 打开前会检查全部配额。轮次配额和浏览器全局配额是 all-or-nothing：整个 `urls` 放不进目标轮次或浏览器时，调用在打开任何标签前直接 `QUOTA_EXCEEDED`。`urls` 数量超过档位总标签预算时也整批拒绝。只有剩余档位预算和并发调用共享的 host 级批量预算会让请求缩水；放不下的 URL 以 `skipped: "quota"` 返回，同时 `ok: false`、`partial: true`，已经打开的标签保留给调用方。
 - 每次真实打开前都从安全治理器领取一个导航额度，需要时等待补充。发生停止（挑战、stop-all、打开失败）时，`cleanup: "close_opened"`（默认）关闭本次调用已打开的标签；`cleanup: "keep_opened"` 留给调用方。配额缩水不是 halt：它不会关闭已打开的标签，`cleanup` 也报告没有关闭。
@@ -150,7 +150,7 @@ tab-ferre extract SESSION 'section.card' --fields '{
 | `open` | `url` | `name`（1-24 字符；描述任务，且仅当该 open 创建轮次时生效，即第一个 open） | 打开一个标签，计 1 次导航；所有 workflow URL 必须同源 |
 | `scroll` | `session`（`$ref`） | `dy`、`dx`、`waitMs` | 拟人滚动，单轴距离 ≤4000，可选等待最多 10 秒 |
 | `extract` | `session`、`root`、`fields` | `limit`、`frames`、`required`、`append`、`dedupeBy` | 语义同 `extract` 动作。未达到 `limit` 时会自行滚动（1200px + 400ms），最多 4 轮，直到达标或某一轮为空；`append` 合并前一个 `as` 结果，`dedupeBy` 去重，整条链最多 100 行 |
-| `open_batch` | `from`（`$rows`）或 `urls` | `field`（默认 `href`）、`batchSize`（默认 10）、`concurrency`、`ramp`、`referrer`、`keepLive`、`batchPauseMs`、`noRound`、`read` | 按每批最多 `batchSize` 打开详情，实际会缩减到轮次/档位的空闲槽位。每批 all-or-nothing：某个 open 失败会停止该批剩余打开，并由 `close_opened` 关闭本批已开标签；后续批继续。`read` 会对打开的会话执行 `read_many`，随后关闭 |
+| `open_batch` | `from`（`$rows`）或 `urls` | `field`（默认 `href`）、`batchSize`（默认 10）、`concurrency`、`ramp`、`referrer`、`keepLive`、`keepLiveMode`、`batchPauseMs`、`noRound`、`read` | 按每批最多 `batchSize` 打开详情，实际会缩减到轮次/档位的空闲槽位。每批 all-or-nothing：某个 open 失败会停止该批剩余打开，并由 `close_opened` 关闭本批已开标签；后续批继续。`read` 会对打开的会话执行 `read_many`，随后关闭 |
 | `read_batch` | `sessions`（`$ref[]`）或 `from` | `concurrency`、`read` | 批量读取。单条失败不关闭已成功的标签；停止/取消会关闭整组 |
 | `close_batch` | `sessions` 或 `from` | `concurrency` | 批量关闭，失败项重试一次；仍有残留标签时 digest 为 partial |
 | `pause` | `ms` | | 等待 1-10000ms |
