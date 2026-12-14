@@ -195,7 +195,7 @@ TabFerre 不自动录制页面画面。需要核对 Agent 做了什么时，用 
 
 MCP 进程会定时发送 owner 心跳，并在 stdin 结束或进程正常退出时自动关闭自己仍处于 Agent 控制的标签。进程被强制终止时，服务在租约过期后回收标签；每一轮默认最多同时打开 10 个标签。人工接管中的标签不会自动关闭，避免破坏用户正在查看或填写的页面。CLI 打开的轮次没有心跳租约，默认 30 分钟无操作后按 `round-idle` 关闭，避免遗忘的任务一直占用标签；可用 `TAB_FERRE_CLI_ROUND_IDLE_MS` 调整。标签如果在 TabFerre 之外被关闭（站点脚本、用户或 Chrome），`inspect` 的 `closedReason` 为 `external`；TabFerre 主动关闭会记录 `round-end`、`round-idle`、`released` 或 `lease-expired`。
 
-生命周期可通过环境变量调整：`TAB_FERRE_LEASE_MS`（异常退出租约，默认 45000）、`TAB_FERRE_HEARTBEAT_MS`（MCP 心跳间隔，默认 15000）、`TAB_FERRE_SESSION_IDLE_MS`（单标签闲置时间，默认 600000）、`TAB_FERRE_ROUND_IDLE_MS`（一轮无操作后的兜底关闭，默认 300000）、`TAB_FERRE_CLI_ROUND_IDLE_MS`（无租约 CLI 轮次的兜底关闭，默认 1800000）、`TAB_FERRE_MAX_TABS_PER_ROUND`（每轮并发上限，默认 10）和 `TAB_FERRE_COMMAND_TIMEOUT_MS`（单条桥接命令超时，默认 20000）。浏览器全局上限按每轮上限自动推导（默认 20，最少 12），不需要额外配置。下载默认关闭，需设 `TAB_FERRE_FILES=1`；`TAB_FERRE_DOWNLOAD_BYTES`（默认 209715200，最大夹到 1073741824）限制单次下载字节数，`TAB_FERRE_DOWNLOAD_TTL_MS`（默认 604800000）是整目录保留时长。
+生命周期可通过环境变量调整：`TAB_FERRE_LEASE_MS`（异常退出租约，默认 45000）、`TAB_FERRE_HEARTBEAT_MS`（MCP 心跳间隔，默认 15000）、`TAB_FERRE_SESSION_IDLE_MS`（单标签闲置时间，默认 600000）、`TAB_FERRE_ROUND_IDLE_MS`（一轮无操作后的兜底关闭，默认 300000）、`TAB_FERRE_CLI_ROUND_IDLE_MS`（无租约 CLI 轮次的兜底关闭，默认 1800000）、`TAB_FERRE_MAX_TABS_PER_ROUND`（每轮并发上限，默认 10）和 `TAB_FERRE_COMMAND_TIMEOUT_MS`（单条桥接命令超时，默认 20000）。浏览器全局上限按每轮上限自动推导（默认 20，最少 12），不需要额外配置。下载与上传默认关闭，需设 `TAB_FERRE_FILES=1`；`TAB_FERRE_DOWNLOAD_BYTES`（默认 209715200，最大夹到 1073741824）限制单次下载字节数，`TAB_FERRE_DOWNLOAD_TTL_MS`（默认 604800000）是整目录保留时长，`TAB_FERRE_UPLOAD_DIR` 是 Agent 唯一可读取文件的目录，`TAB_FERRE_UPLOAD_BYTES`（默认 52428800，最大夹到 209715200）限制单个上传文件。
 
 ## 凭据保险库
 
@@ -262,6 +262,7 @@ MCP 进程会定时发送 owner 心跳，并在 stdin 结束或进程正常退�
 | `TAB_FERRE_HOST_SOCKET` | 状态目录下 `host.sock` | host 与 CLI/MCP 之间的本机 socket 路径 |
 | `TAB_FERRE_CHROME_WAIT_MS` | 30000 | 启动 Chrome 后等待扩展连接的时长 |
 | `TAB_FERRE_NO_LAUNCH` | 未设 | 设为 `1` 禁止自动拉起 Chrome |
+`tab_ferre_upload` 用快照 `ref` 或 CSS `selector`（顶层文档；frame 内的输入用 ref）指向 `<input type="file">` 并设置其文件，返回 `{files,bytes}`。只接受 file input；隐藏的输入同样可用，因为浏览器通过 `DOM.setFileInputFiles` 填充 FileList，页面自己的 `input`/`change` 处理器照常触发。每个路径都必须解析到 `TAB_FERRE_UPLOAD_DIR` 内：相对名会拼到该目录，`..`、指向别处的绝对路径和指出去的符号链接在任何文件被读取前返回 `403 FILE_PATH_DENIED`。限额为单文件 50MB（`TAB_FERRE_UPLOAD_BYTES`）、单次 10 个文件、总计 200MB；任一超限返回 `413 FILE_TOO_LARGE` 且不会产生部分上传。文件不存在返回 `404 FILE_NOT_FOUND`，目标不是 file input 返回 `400 NOT_FILE_INPUT`，未设 `multiple` 却传多个文件返回 `400 MULTIPLE_NOT_ALLOWED`。工具始终注册，但 host 未设 `TAB_FERRE_FILES=1` 或未设 `TAB_FERRE_UPLOAD_DIR` 时返回 `UNAVAILABLE`。不支持目录上传（`webkitdirectory`）、拖拽上传、下载→上传联动和跨源文件。每次调用写一条审计记录，含目标、文件数、总字节和结果码；不记录路径与文件内容。
 | `TAB_FERRE_CHROME_PATH` | 自动查找 | Chrome 可执行文件路径 |
 | `TAB_FERRE_AGENT_HOME` | 用户家目录 | 定位 Agent skill 安装位置的家目录 |
 | `TAB_FERRE_NATIVE_DIR` | 按平台与家目录推导 | macOS/Linux 上的 native host manifest 目录；Windows 上指定目录时写入 manifest 而不写 HKCU 注册表 |
@@ -274,9 +275,11 @@ MCP 进程会定时发送 owner 心跳，并在 stdin 结束或进程正常退�
 | `TAB_FERRE_ROUND_IDLE_MS` | 300000 | 一轮无操作的兜底关闭 |
 | `TAB_FERRE_CLI_ROUND_IDLE_MS` | 1800000 | 无租约 CLI 轮次的兜底关闭 |
 | `TAB_FERRE_COMMAND_TIMEOUT_MS` | 20000 | 单条桥接命令超时 |
-| `TAB_FERRE_FILES` | 未设 | 设为 `1` 才启用 `tab_ferre_download`；否则返回 `UNAVAILABLE`（工具仍注册） |
+| `TAB_FERRE_FILES` | 未设 | 设为 `1` 才启用 `tab_ferre_download` 与 `tab_ferre_upload`；否则返回 `UNAVAILABLE`（工具仍注册） |
 | `TAB_FERRE_DOWNLOAD_BYTES` | 209715200 | 单次下载字节上限（最大夹到 1 GiB） |
 | `TAB_FERRE_DOWNLOAD_TTL_MS` | 604800000 | 整目录下载保留时长（默认 7 天） |
+| `TAB_FERRE_UPLOAD_DIR` | 未设 | `tab_ferre_upload` 唯一可读取的目录；未设时上传返回 `UNAVAILABLE` |
+| `TAB_FERRE_UPLOAD_BYTES` | 52428800 | 单个上传文件字节上限（最大夹到 200MB） |
 | `TAB_FERRE_AUTO_UPDATE` | 按安装方式 | 当前 host 进程禁用自动更新设为 `0` |
 
 ## MCP 客户端
@@ -529,7 +532,7 @@ steps:
 - **站点边界**：只处理扩展创建的标签，绝不接受任意 tab ID、CDP 命令、Cookie 读取或 JS 求值。每个会话绑定单一来源；站点重定向越界时暂停，需人工处理并返回原来源。站点自己的脚本、弹窗、系统对话框和浏览器本身不在标签级隔离范围内。
 - **AX 边界**：从 Chrome 原生无障碍树提取文档语义，包括角色、名称和控件状态；快照默认不批量导出控件的 `value` 字段，显式 `get value` 仍拒绝密码、OTP 和支付字段。引用与 frame、文档、控制周期及浏览器节点绑定；跨导航、交还控制权、节点替换或可操作语义变化后重新取快照。支持可访问 iframe、常见原生控件、关联标签及开放 Shadow DOM；关闭的 Shadow DOM、画布和无法由 CDP 访问的 frame 请人工处理。每次快照最多 600 个条目，截断时返回 `truncated`。需要 Chrome 允许通过扩展 debugger 使用 `Accessibility`、`Runtime`、`Page`、`Input` 和 `Emulation` 域；协议调用失败时明确报错。
 - **对话框与诊断**：`alert` 与 `beforeunload` 自动接受以避免阻塞；`confirm` 和 `prompt` 可通过 `dialog` 检查、接受或取消。console 与未捕获错误保留有界历史。网络请求体、HAR、trace 和 profiler 不属于核心浏览接口。
-- **数据留存**：macOS/Linux 上状态根目录 `~/.tab-ferre` 为 `0700`，凭据、状态与截图文件为 `0600`；Windows 上这些文件继承用户配置目录的 ACL。动作日志不保存填入的参数，但**标题和 AX 名称本身可能包含敏感信息**。每会话保留最近 300 条动作；活动会话默认全局上限为 20（随每轮上限推导），已关闭归档最多保留 20 个。不会把动作日志上传到远程服务。清理某一归档：先关闭标签，再删除 `sessions/` 下对应 ID 的目录。
+- **数据留存**：macOS/Linux 上状态根目录 `~/.tab-ferre` 为 `0700`，凭据、状态与截图文件为 `0600`；Windows 上这些文件继承用户配置目录的 ACL。动作日志不保存填入的参数，但**标题和 AX 名称本身可能包含敏感信息**。每会话保留最近 300 条动作；活动会话默认全局上限为 20（随每轮上限推导），已关闭归档最多保留 20 个。不会把动作日志上传到远程服务。上传审计记录只保留目标、文件数、总字节和结果码，不保留文件路径或内容。清理某一归档：先关闭标签，再删除 `sessions/` 下对应 ID 的目录。
 - **断线与恢复**：扩展断线时退回人工控制，不自动重放命令；重连后使用扩展持有的标签映射对账。debugger 分离不算人工接管：Chrome 可能自行断开，会话仍归 Agent，下一条动作会重新 attach；动作执行中丢掉 debugger 时返回 `DEBUGGER_DETACHED` 与 `details.reason`（`inspect` 中另记一条 `debugger_detached`），旧引用视为失效。单条命令超时只让该命令失败，不会断开扩展连接；扩展在服务重启或网络中断后自动重连。离线时 `inspect` 可能返回最近状态。Chrome 重启使会话内绑定失效，服务不会认领通过历史记录恢复的普通标签。不要在控制台调试标签的同时让 Agent 操作。
 - **协议门**：host 与扩展协商协议号（当前 `2`）。host 从 `package.json` 的 `tabFerre.protocol` 读取（`src/config.js`）；扩展唯一的字面量在 `extension/protocol.js`，测试断言两者相等。同一协议内发行版本号可以不同。任何混用都会被明确拒绝：0.2.0 扩展（协议 1）会收到 `incompatible {code: "VERSION_MISMATCH", protocol: 2, received: 1}` 且永远收不到 `ready`；0.2.0 客户端除 `status` 外的每个 action 都返回 `503 VERSION_MISMATCH` 与 `details {expected: 2, received: 1}`。`status` 仍会应答，并新增 `hostVersion`/`hostProtocol` 与 `extensionProtocol` 并列，被拒的一方能看到双方版本。被拒后扩展保持离线、不忙轮询；重载（开发版）或更新（商店版）扩展后才会重新握手。
 - **跨协议升级**：自动更新不会跨协议（`src/update.js` 拒绝协议不同的 release）。升级方式是运行 `npx -y tab-ferre@latest setup --json`：0.3.0 安装器通过一次性的 protocol-1 `maintenance` 预留停掉 0.2.0 host（begin、commit、abort 全程复用协议 1；不涉及其他 action，也不放宽 host），激活新运行时，然后返回 `state: "needs_human"` 与 `RELOAD_UNPACKED_EXTENSION`（开发版）或 `UPDATE_STORE_EXTENSION`（商店版），因为仍在运行的旧扩展会被拒绝。重载扩展后再运行 `doctor`。该回退在 0.4.0 移除。

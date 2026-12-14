@@ -10,7 +10,7 @@ import {
   manyMaxConcurrency, manyMaxTabs, manyMaxTotalChars, mapLimit, openManyProperties, rampWaves,
   readManyProperties, redactUrl, sameOriginReferrer
 } from './many.js';
-import { moveInto, safeFilename, sessionDownloadDir } from './files.js';
+import { moveInto, resolveUploads, safeFilename, sessionDownloadDir } from './files.js';
 import { redactError, redactSecretFill, redactText } from './redact.js';
 import { auditLog, hashUsername } from './auth/audit.js';
 import { createSafety } from './safety.js';
@@ -810,6 +810,45 @@ export function createWorkspace({
   }
   // Only whole, empty per-session directories are removed on close. Files are user data and
   // a non-empty directory stays; cleanup never fails a close.
+  function unavailableUpload(error) {
+    // An older extension has no upload action. Name the fix instead of the generic code.
+    if (error?.code === codes.UNKNOWN_ACTION)
+      return fail('Uploads need an updated TabFerre extension; reload it in chrome://extensions and retry',
+        503, codes.UNAVAILABLE);
+    return error;
+  }
+  // The host owns every file decision: the directory, the per-file and total limits and the
+  // realpath comparison. The extension only receives absolute paths that already passed.
+  async function uploadSession(session, args, options) {
+    const target = args.ref ?? args.selector;
+    let files = 0;
+    let bytes = 0;
+    try {
+      if (!policy.filesEnabled)
+        throw fail('Uploads are disabled; set TAB_FERRE_FILES=1 on the host to enable them',
+          503, codes.UNAVAILABLE);
+      if (!policy.uploadDir)
+        throw fail('Uploads need TAB_FERRE_UPLOAD_DIR on the host', 503, codes.UNAVAILABLE);
+      const resolved = resolveUploads(policy.uploadDir, args.files, { maxBytes: policy.uploadBytes });
+      files = resolved.length;
+      bytes = resolved.reduce((sum, item) => sum + item.bytes, 0);
+      const sent = await callWithRetry(session, 'upload', {
+        ...(args.ref ? { ref: args.ref } : {}),
+        ...(args.selector ? { selector: args.selector } : {}),
+        files: resolved.map(item => item.path)
+      }, { signal: options.signal });
+      const count = sent.value?.files;
+      if (!Number.isInteger(count) || count !== files)
+        throw fail('Upload did not set every file', 502, codes.ACTION_FAILED);
+      archive.log(session, 'upload', 'ok', { target, files, bytes, code: 'ok' });
+      return { value: { files, bytes }, attempt: sent.attempt };
+    } catch (raw) {
+      const error = unavailableUpload(raw);
+      // The audit keeps the decision, never the paths or the bytes themselves.
+      archive.log(session, 'upload', 'failed', { target, files, bytes, code: error?.code || codes.ACTION_FAILED });
+      throw error;
+    }
+  }
   function removeEmptyDownloadDir(id) {
     if (!home) return;
     try { rmdirSync(sessionDownloadDir(home, id, { create: false })); } catch {}
@@ -1147,6 +1186,8 @@ export function createWorkspace({
         }
         const sent = action === 'download'
           ? await downloadSession(session, args, options)
+          : action === 'upload'
+          ? await uploadSession(session, args, options)
           : action === 'handoff_restore'
             ? { value: await restoreHandoff(session, args), attempt: 1 }
             : action === 'secret_fill'
@@ -1250,7 +1291,8 @@ export function createWorkspace({
         if (action === 'set') session.settings = { ...(session.settings || {}), ...(result.settings || {}) };
         if (action === 'console') session.console = args.clear ? [] : (result.console || []);
         if (action === 'errors') session.errors = args.clear ? [] : (result.errors || []);
-        archive.log(session, action);
+        // upload writes its own record with the target, file count, byte total and result.
+        if (action !== 'upload') archive.log(session, action);
         // Remembers whether the next default snapshot should be a delta (an action happened)
         // or the full tree (the page was only observed).
         session.lastAction = action;
@@ -1259,7 +1301,7 @@ export function createWorkspace({
         if (session.mode === 'closed') archive.prune();
         return publicResult(action, args, result);
       } catch (error) {
-        archive.log(session, action, 'failed');
+        if (action !== 'upload') archive.log(session, action, 'failed');
         if (deprecatedCredentials)
           recordAudit({
             op: 'deprecated_credentials_path', origin: session.origin,

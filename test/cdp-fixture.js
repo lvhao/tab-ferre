@@ -1,3 +1,5 @@
+import { statSync } from 'node:fs';
+
 // A protocol fixture, not a replacement for Chrome's accessibility engine.
 // Unit tests can supply AX trees directly; system tests use a small DOM fixture.
 // A CDP error as Chrome's generated bindings produce it: a protocol error code plus the
@@ -192,6 +194,28 @@ export function cdpFixture(win) {
       const attributes = [];
       for (const item of element.attributes || []) attributes.push(item.name, item.value);
       return { attributes };
+    }
+    if (method === 'DOM.setFileInputFiles') {
+      // Chrome populates the input and fires input/change; the fixture does the same so a test
+      // can assert what the page actually received, not just which CDP command was sent.
+      const backendNodeId = args.backendNodeId ??
+        Number(String(args.nodeId ?? '').replace(/^node-/, ''));
+      const element = elements.get(backendNodeId);
+      if (!element) throw new Error('Could not find node');
+      const view = element.ownerDocument?.defaultView;
+      const files = (args.files || []).map(path => {
+        let size = 0;
+        try { size = statSync(path).size; } catch {}
+        const name = String(path).split(/[\\/]/).pop();
+        const file = new view.File([new Uint8Array(0)], name);
+        Object.defineProperty(file, 'size', { value:size, configurable:true });
+        return file;
+      });
+      Object.defineProperty(element, 'files', { value:files, configurable:true, writable:true });
+      element.dispatchEvent(new view.Event('input', { bubbles:true }));
+      element.dispatchEvent(new view.Event('change', { bubbles:true }));
+      state.filesSet = { backendNodeId, files:[...(args.files || [])] };
+      return {};
     }
     if (method === 'Runtime.evaluate') {
       if (args.expression !== 'globalThis') throw new Error(`Unexpected fixed expression: ${args.expression}`);

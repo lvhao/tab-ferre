@@ -44,6 +44,10 @@ export function lifecyclePolicy(env = process.env) {
   const uploadBytes = clamp(
     integer(env, 'TAB_FERRE_UPLOAD_BYTES', uploadBytesDefault, 1), 1, uploadBytesMax);
   const downloadTtlMs = integer(env, 'TAB_FERRE_DOWNLOAD_TTL_MS', downloadTtlMsDefault, 1000);
+  // Uploads read from exactly one directory, so a relative name in an agent's arguments
+  // cannot become any absolute path on the machine. The host resolves it to an absolute
+  // path once and hands that to the extension.
+  const uploadDir = env.TAB_FERRE_UPLOAD_DIR ? String(env.TAB_FERRE_UPLOAD_DIR) : null;
   return {
     idleMs,
     leaseMs,
@@ -57,6 +61,7 @@ export function lifecyclePolicy(env = process.env) {
     filesEnabled: env.TAB_FERRE_FILES === '1',
     downloadBytes,
     uploadBytes,
+    uploadDir,
     downloadTtlMs,
     // A browser-wide safety cap, not something users are expected to tune: two full rounds.
     globalTabs: Math.max(12, maxTabsPerRound * 2),

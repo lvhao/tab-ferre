@@ -1838,6 +1838,7 @@ export class ManagedTabs {
     if (action === 'read') { const page = await this.#page(entry); this.#dispatch(id); return page.read(identity); }
     if (action === 'extract') { const page = await this.#page(entry); this.#dispatch(id); return page.extract(identity, args); }
     if (action === 'get') { const page = await this.#page(entry); this.#dispatch(id); return page.get(identity, args); }
+    if (action === 'upload') { const page = await this.#page(entry); this.#dispatch(id); return page.upload(identity, args); }
     if (action === 'is') { const page = await this.#page(entry); this.#dispatch(id); return page.is(identity, args); }
     if (action === 'find') {
       try {

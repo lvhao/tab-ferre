@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { ManagedTabs } from '../extension/managed-tabs.js';
 import { NativePage } from '../extension/native-page.js';
 import { chromeFixture } from './chrome-fixture.js';
@@ -2195,4 +2198,20 @@ test('interrupt aborts a paused element action without waiting for it to finish'
   await assert.rejects(filling, error => error.code === 'INTERRUPTED');
   held.release();
   await assert.rejects(tabs.execute('first','fill',{ ref, text:'After' }),/Human has control/);
+});
+
+test('upload reaches the page through the tab interface and sets the input', async context => {
+  const { tabs,browserTab } = await fixture(context);
+  const { document } = browserTab.dom.window;
+  document.querySelector('main').insertAdjacentHTML('beforeend','<input type="file" id="cv">');
+  const dir = mkdtempSync(join(tmpdir(), 'tab-ferre-tab-upload-'));
+  context.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, 'cv.pdf');
+  writeFileSync(path, 'resume');
+  assert.deepEqual(await tabs.execute('first','upload',{ selector:'#cv', files:[path] }), { files:1 });
+  const input = document.querySelector('#cv');
+  assert.equal(input.files.length, 1);
+  assert.equal(input.files[0].name, 'cv.pdf');
+  await assert.rejects(tabs.execute('first','upload',{ selector:'#missing', files:[path] }),
+    error => error.code === 'INVALID_SELECTOR');
 });
