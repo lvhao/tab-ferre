@@ -211,3 +211,35 @@ test('CHALLENGE and HANDOFF_STALE details cross the MCP boundary redacted, never
   assert.equal(stale.code, 'HANDOFF_STALE');
   assert.deepEqual(stale.details, { reason: 'expired', tabId: 7 });
 });
+
+test('AC-11 list exposes control, needs_human filter and synchronized help schema', async () => {
+  const { invoke } = stub();
+  const listTool = allTools.find(item => item.name === 'tab_ferre_list');
+  assert.ok(toolList('core').some(item => item.name === 'tab_ferre_list'));
+  assert.equal(listTool.inputSchema.properties.needs_human.type, 'boolean');
+  assert.match(listTool.description, /needs_human/);
+  assert.match(listTool.description, /control/);
+  assert.match(listTool.details, /needs_human/);
+  assert.match(listTool.details, /control/);
+  const calls = [];
+  const invokeList = async (action, session, rest) => {
+    calls.push({ action, session, args: rest });
+    return [{ id: 's1', control: rest.needs_human ? 'human' : 'agent' }];
+  };
+  const call = value => callTool(active, invokeList, 'tab_ferre_list', value);
+  assert.deepEqual(JSON.parse((await call({})).content[0].text), [{ id: 's1', control: 'agent' }]);
+  assert.deepEqual(calls.at(-1), { action: 'list', session: undefined, args: {} });
+  assert.deepEqual(JSON.parse((await call({ needs_human: true })).content[0].text), [{ id: 's1', control: 'human' }]);
+  assert.deepEqual(calls.at(-1).args, { needs_human: true });
+  assert.deepEqual(JSON.parse((await call({ needs_human: false })).content[0].text), [{ id: 's1', control: 'agent' }]);
+  assert.deepEqual(calls.at(-1).args, { needs_human: false });
+  const count = calls.length;
+  const invalid = await call({ needs_human: 'true' });
+  assert.equal(invalid.isError, true);
+  assert.match(JSON.parse(invalid.content[0].text).error, /needs_human|boolean|Invalid/i);
+  assert.equal(calls.length, count);
+  const help = JSON.parse((await callTool(active, invoke, 'tab_ferre_help', { tool: 'tab_ferre_list' })).content[0].text);
+  assert.equal(help.summary, listTool.description);
+  assert.equal(help.details, listTool.details);
+  assert.equal(help.inputSchema.properties.needs_human.type, 'boolean');
+});

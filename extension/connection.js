@@ -123,6 +123,7 @@ export function connectExtension(chrome, {
       if (sender.id !== chrome.runtime.id) throw new Error('Unexpected sender');
       if (sender.url === chrome.runtime.getURL('options.html') && message.type === 'status')
         return { connected, hint };
+      if (message?.type === 'title-changed') return { updated: await tabs.updateTitle(message, sender) };
       return tabs.switchControl(message, sender);
     };
     process().then(respond, error => respond({ error: error.message, code: codeFor(error) }));

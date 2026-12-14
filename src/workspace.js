@@ -16,7 +16,8 @@ import { auditLog, hashUsername } from './auth/audit.js';
 import { createSafety } from './safety.js';
 
 const summary = ({ id, origin, name, mode, created, roundId, roundName, roundEnded, closedReason, axAt }) =>
-  ({ id, origin, name, mode, created, axAt: axAt || 0,
+  ({ id, origin, name, mode, control: mode === 'human' ? 'human' : mode === 'agent' ? 'agent' : 'none',
+    created, axAt: axAt || 0,
     roundId: roundId || '', round: roundName || '', roundEnded: Boolean(roundEnded),
     closedReason: closedReason || '' });
 const roundText = value => {
@@ -920,9 +921,13 @@ export function createWorkspace({
       leases.set(owner, now());
       return { leased: true };
     },
-    list(actor) {
+    list(actor, args = {}) {
+      if (args.needs_human !== undefined && typeof args.needs_human !== 'boolean')
+        throw fail('Invalid needs_human; expected a boolean', 400, codes.INVALID_REQUEST);
+      const needsHuman = args.needs_human === true;
       return sessions()
         .filter(item => item.owner === actor.owner)
+        .filter(item => !needsHuman || item.mode === 'human')
         .sort((left, right) => right.created - left.created)
         .map(summary);
     },
