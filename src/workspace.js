@@ -1034,7 +1034,7 @@ export function createWorkspace({
         error.details = { tier: 1, cooldownUntil: iso(limit), remainingMs: Math.max(0, limit - now()), retriesLeft: 0 };
         throw error;
       }
-      if (session.mode !== 'agent' && action !== 'handoff_restore') {
+      if (session.mode !== 'agent' && action !== 'handoff_restore' && action !== 'close') {
         if (action === 'handoff' && session.mode === 'human')
           return { mode: 'human', ...(existingRestore(session) || {}) };
         throw fail('The user has control; wait for them to click “交还 Agent” in the page dock, then take a fresh snapshot',

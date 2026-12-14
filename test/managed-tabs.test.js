@@ -408,6 +408,15 @@ test('an action that loses the debugger mid-flight reports the reason and keeps 
   assert.ok((await tabs.execute('first','screenshot',{ format:'png' })).data);
 });
 
+test('a human-held tab can still be closed', async context => {
+  const { tabs,host } = await fixture(context);
+  await tabs.execute('first','handoff');
+  assert.deepEqual(await tabs.inventory(),[{ id:'first',mode:'human' }]);
+  assert.deepEqual(await tabs.execute('first','close'),{ mode:'closed' });
+  assert.deepEqual(await tabs.inventory(),[]);
+  assert.equal(host.attached.size,0);
+});
+
 test('temporary external redirects preserve agent control and recover on returning to the session origin', async context => {
   const { tabs,host,browserTab,events } = await fixture(context);
   const original = await tabs.execute('first','snapshot');

@@ -490,6 +490,15 @@ test('handoff is safe to repeat while a real human takeover continues to block a
   assert.ok((await workspace.perform({ owner }, opened.id, 'snapshot', {})).snapshotId);
 });
 
+test('a human-held session can still be closed for cleanup', async () => {
+  const { workspace, bridge, now } = fixture();
+  const opened = await workspace.open(owner, { url: 'https://fixture.test/one', name: '轮次', new_round: true }, now());
+  workspace.bridgeEvent({ type: 'event', session: opened.id, mode: 'human' });
+  assert.deepEqual(await workspace.perform({ owner }, opened.id, 'close', {}), { mode: 'closed' });
+  assert.ok(bridge.calls.some(call => call.action === 'close' && call.session === opened.id));
+  assert.equal((await workspace.inspect({ owner }, opened.id)).mode, 'closed');
+});
+
 test('a debugger detach is recorded without handing the session to the person', async () => {
   const { workspace, now } = fixture();
   const opened = await workspace.open(owner, { url: 'https://fixture.test/one', name: '轮次', new_round: true }, now());

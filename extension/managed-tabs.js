@@ -1400,7 +1400,10 @@ export class ManagedTabs {
       await this.#syncGroup(group).catch(() => {});
       return { mode: entry.mode, ungrouped: true };
     }
-    if (entry.mode !== 'agent') throw new TabError(codes.HUMAN_CONTROL, 'Human has control');
+    // Closing a tab is cleanup, not automation: a human-held tab may still be closed, which
+    // is what `close --no-keep-human` promises when a round ends.
+    if (entry.mode !== 'agent' && action !== 'close')
+      throw new TabError(codes.HUMAN_CONTROL, 'Human has control');
     if (action === 'close') {
       const chrome = this.#browser(entry);
       this.#dispatch(id);
