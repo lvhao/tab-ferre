@@ -2,6 +2,11 @@
 
 Audit date: **2026-11-27**
 
+> **Superseded (2026-12-14):** re-audited against TabFerre `0.3.0` at `eb80ea8` in
+> [`agent-browser-regap-2026-12-14.md`](./agent-browser-regap-2026-12-14.md). That file
+> replaces this matrix; keep this one only for the 0.1.0 baseline and the original
+> reasoning. The agent-browser baseline has not changed since (still `0.45.0`).
+
 This compares TabFerre `0.1.0` at commit `b02db0480efdf283f0fdbd3360da623a3a7e07f8` with the current npm baseline, `agent-browser 0.45.0`. The locally installed `0.27.3` is retained only as a provenance note. It covers command and API surface, not browser-engine quality or unexercised site-specific behavior.
 
 > **Post-audit change:** the Viewer and the automatic JPEG frame replay were
