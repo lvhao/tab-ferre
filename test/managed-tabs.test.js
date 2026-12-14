@@ -8,6 +8,11 @@ async function fixture(context, options = {}) {
   const host = chromeFixture({ downloads:options.downloads !== false }), events = [], connection = { online:true };
   await host.chrome.storage.local.set({ config:{ port:17373 } });
   const tabs = new ManagedTabs(host.chrome,{ notify:event => events.push(event), connected:() => connection.online }, options);
+  host.chrome.runtime.onMessage.addListener((msg, sender, respond) => {
+    if (msg?.type !== 'title-changed') return;
+    tabs.updateTitle(msg, sender).then(updated => respond({ updated }), error => respond({ error:error.message }));
+    return true;
+  });
   context.after(async () => {
     connection.online = false;
     for (const tab of host.tabs.values()) tab.cdp?.resumeAction?.();
@@ -1462,4 +1467,581 @@ test('resume takes a handed-off tab back only on its origin and while human-cont
     assert.equal(error.code,'NO_SUCH_TAB');
     return true;
   });
+});
+
+// --- Group-locatable title marker (AC-1..AC-8) ---
+const TITLE_PREFIX = '⏸ 需人工 · ';
+const TITLE_MARK = '⏸ 需人工';
+const pageTitle = tab => tab.dom.window.document.title;
+const rawTitle = tab => tab.dom.window.document.querySelector('title')?.textContent ?? pageTitle(tab);
+const storedBindings = async host => (await host.chrome.storage.session.get('bindings')).bindings || [];
+const setTitle = (tab, title) => { tab.dom.window.document.title = title; };
+
+test('AC-1 handoff marks the tab title and resume restores it', async context => {
+  const { tabs,host,browserTab } = await fixture(context);
+  setTitle(browserTab,'Research desk');
+  const handed = await tabs.execute('first','handoff');
+  assert.equal(handed.mode,'human');
+  await tabs.titlesSettled();
+  assert.equal(pageTitle(browserTab), TITLE_PREFIX + 'Research desk');
+  const [binding] = await storedBindings(host);
+  assert.equal(binding.mode,'human');
+  assert.equal(binding.titleOriginal,'Research desk');
+  const resumed = await tabs.execute('first','resume',{ expectOrigin:'https://fixture.test' });
+  assert.equal(resumed.mode,'agent');
+  await tabs.titlesSettled();
+  assert.equal(pageTitle(browserTab), 'Research desk');
+  assert.deepEqual(host.focus,[]);
+});
+
+test('AC-1 empty original title renders the bare marker and restores empty', async context => {
+  const { tabs,browserTab } = await fixture(context);
+  assert.equal(pageTitle(browserTab),'');
+  await tabs.execute('first','handoff');
+  await tabs.titlesSettled();
+  assert.equal(pageTitle(browserTab), TITLE_MARK);
+  await tabs.execute('first','resume',{ expectOrigin:'https://fixture.test' });
+  await tabs.titlesSettled();
+  assert.equal(pageTitle(browserTab), '');
+});
+
+test('AC-1 challenge, dock switch, handoffAll, download, permission loss and SW restore all mark titles', async context => {
+  // challenge auto-handoff
+  {
+    const { tabs,browserTab } = await fixture(context);
+    setTitle(browserTab,'Challenge page');
+    const challenge = browserTab.dom.window.document.createElement('div');
+    challenge.className = 'captcha-panel';
+    browserTab.dom.window.document.body.append(challenge);
+    await assert.rejects(tabs.execute('first','snapshot'), error => error.code === 'CHALLENGE');
+    await tabs.titlesSettled();
+    assert.equal(pageTitle(browserTab), TITLE_PREFIX + 'Challenge page');
+  }
+  // page dock switch
+  {
+    const { tabs,host,browserTab } = await fixture(context);
+    setTitle(browserTab,'Dock page');
+    await switchMode(tabs,host,browserTab,'first','agent');
+    await tabs.titlesSettled();
+    assert.equal(pageTitle(browserTab), TITLE_PREFIX + 'Dock page');
+  }
+  // handoffAll
+  {
+    const { tabs,browserTab } = await fixture(context);
+    setTitle(browserTab,'All page');
+    await tabs.handoffAll();
+    await tabs.titlesSettled();
+    assert.equal(pageTitle(browserTab), TITLE_PREFIX + 'All page');
+  }
+  // download block handoff
+  {
+    const { tabs,host,browserTab } = await fixture(context);
+    setTitle(browserTab,'Download page');
+    await clickDownload(tabs,browserTab);
+    const item = host.downloads.create({ url:'https://fixture.test/files/report.pdf', referrer:'https://fixture.test/' });
+    await until(() => !host.downloads.items.has(item.id));
+    assert.equal((await tabs.inventory())[0].mode,'human');
+    await tabs.titlesSettled();
+    assert.equal(pageTitle(browserTab), TITLE_PREFIX + 'Download page');
+  }
+  // permission loss
+  {
+    const { tabs,host,browserTab } = await fixture(context);
+    setTitle(browserTab,'Permission page');
+    host.chrome.permissions.contains = async () => false;
+    host.chrome.permissions.onRemoved.fire();
+    await until(async () => (await tabs.inventory())[0]?.mode === 'human');
+    await tabs.titlesSettled();
+    assert.equal(pageTitle(browserTab), TITLE_PREFIX + 'Permission page');
+  }
+});
+
+test('AC-1 agent tabs keep their title and non-injectable or failing title work is skipped without errors', async context => {
+  {
+    const { tabs,browserTab } = await fixture(context);
+    setTitle(browserTab,'Agent page');
+    await tabs.execute('first','snapshot');
+    await tabs.titlesSettled();
+    assert.equal(pageTitle(browserTab), 'Agent page');
+  }
+  // restricted URL: handoff still succeeds, title untouched
+  {
+    const { tabs,browserTab } = await fixture(context);
+    setTitle(browserTab,'Restricted page');
+    browserTab.url = 'chrome://settings';
+    const handed = await tabs.execute('first','handoff');
+    assert.equal(handed.mode,'human');
+    await tabs.titlesSettled();
+    assert.equal(pageTitle(browserTab), 'Restricted page');
+  }
+  // executeScript and page control failures: handoff succeeds, title skipped
+  {
+    const { tabs,host,browserTab } = await fixture(context);
+    setTitle(browserTab,'Broken page');
+    const send = host.chrome.tabs.sendMessage;
+    host.chrome.tabs.sendMessage = async (id,msg) => {
+      if (msg?.type === 'page') throw new Error('page gone');
+      return send(id,msg);
+    };
+    host.chrome.scripting.executeScript = async () => { throw new Error('Cannot access contents of url'); };
+    const handed = await tabs.execute('first','handoff');
+    assert.equal(handed.mode,'human');
+    await tabs.titlesSettled();
+    assert.equal(pageTitle(browserTab), 'Broken page');
+  }
+});
+
+test('AC-1 concurrent handoff and page title change end with a single prefix', async context => {
+  const { tabs,browserTab } = await fixture(context);
+  setTitle(browserTab,'Before');
+  const handed = tabs.execute('first','handoff');
+  setTitle(browserTab,'During');
+  await handed;
+  await tabs.titlesSettled();
+  await until(() => pageTitle(browserTab) === TITLE_PREFIX + 'During');
+  const title = pageTitle(browserTab);
+  assert.equal(title.startsWith(TITLE_PREFIX), true);
+  assert.equal(title.slice(TITLE_PREFIX.length).startsWith(TITLE_MARK), false);
+});
+
+test('AC-2 restore uses the stripped current page title when persistence is stale, and leaves unmarked titles alone', async context => {
+  {
+    const { tabs,host,browserTab } = await fixture(context);
+    setTitle(browserTab,'Original');
+    await tabs.execute('first','handoff');
+    await tabs.titlesSettled();
+    // Simulate a lost title-changed report: page changes without updating storage.
+    const bindings = await storedBindings(host);
+    bindings[0].titleOriginal = 'Stale';
+    await host.chrome.storage.session.set({ bindings });
+    setTitle(browserTab, TITLE_PREFIX + 'Bar');
+    await tabs.execute('first','resume',{ expectOrigin:'https://fixture.test' });
+    await tabs.titlesSettled();
+    assert.equal(pageTitle(browserTab), 'Bar');
+  }
+  {
+    const { tabs,host,browserTab } = await fixture(context);
+    setTitle(browserTab,'Unmarked');
+    await tabs.execute('first','handoff');
+    await tabs.titlesSettled();
+    // Remove the prefix out of band before restoring: restore must not rewrite an unmarked title.
+    setTitle(browserTab,'Plain');
+    // Disconnect the observer first by sending a direct restore through the page channel.
+    await host.chrome.tabs.sendMessage(browserTab.id, { type:'title', worker:'w', seq:99, action:'restore', session:'first' });
+    assert.equal(pageTitle(browserTab), 'Plain');
+  }
+});
+
+test('AC-2 failed resume keeps human mode and marked title; title message failure is the known degradation', async context => {
+  {
+    const { tabs,connection,browserTab } = await fixture(context);
+    setTitle(browserTab,'Keep me');
+    await tabs.execute('first','handoff');
+    await tabs.titlesSettled();
+    connection.online = false;
+    await assert.rejects(tabs.execute('first','resume',{ expectOrigin:'https://fixture.test' }),/offline/i);
+    await tabs.titlesSettled();
+    assert.equal((await tabs.inventory())[0].mode,'human');
+    assert.equal(pageTitle(browserTab), TITLE_PREFIX + 'Keep me');
+  }
+  {
+    const { tabs,host,browserTab } = await fixture(context);
+    setTitle(browserTab,'Origin page');
+    await tabs.execute('first','handoff');
+    await tabs.titlesSettled();
+    browserTab.url = 'https://other.test/page';
+    await assert.rejects(tabs.execute('first','resume',{ expectOrigin:'https://fixture.test' }), error => error.code === 'ORIGIN_MISMATCH');
+    await tabs.titlesSettled();
+    assert.equal((await tabs.inventory())[0].mode,'human');
+    assert.equal(pageTitle(browserTab), TITLE_PREFIX + 'Origin page');
+  }
+  {
+    // Known degradation: mode becomes agent, but a failed title restore leaves the prefix.
+    const { tabs,host,browserTab } = await fixture(context);
+    setTitle(browserTab,'Degraded');
+    await tabs.execute('first','handoff');
+    await tabs.titlesSettled();
+    const send = host.chrome.tabs.sendMessage;
+    host.chrome.tabs.sendMessage = async (id,msg) => {
+      if (msg?.type === 'title') throw new Error('title channel failed');
+      return send(id,msg);
+    };
+    const resumed = await tabs.execute('first','resume',{ expectOrigin:'https://fixture.test' });
+    assert.equal(resumed.mode,'agent');
+    await tabs.titlesSettled();
+    assert.equal((await tabs.inventory())[0].mode,'agent');
+    assert.equal(pageTitle(browserTab), TITLE_PREFIX + 'Degraded');
+    host.chrome.tabs.sendMessage = send;
+  }
+});
+
+test('AC-3 repeated handoff, apply and restore are idempotent and never stack prefixes', async context => {
+  const { tabs,host,browserTab } = await fixture(context);
+  setTitle(browserTab,'Title');
+  await tabs.execute('first','handoff');
+  await tabs.execute('first','handoff');
+  await tabs.titlesSettled();
+  assert.equal(pageTitle(browserTab), TITLE_PREFIX + 'Title');
+  assert.equal((await storedBindings(host))[0].titleOriginal,'Title');
+  // Duplicate page-level apply keeps one prefix.
+  await host.chrome.tabs.sendMessage(browserTab.id, { type:'title', worker:'w', seq:50, action:'apply', original:'Title' });
+  await host.chrome.tabs.sendMessage(browserTab.id, { type:'title', worker:'w', seq:51, action:'apply', original:'Title' });
+  assert.equal(pageTitle(browserTab), TITLE_PREFIX + 'Title');
+  // Duplicate restore is harmless.
+  await host.chrome.tabs.sendMessage(browserTab.id, { type:'title', worker:'w', seq:52, action:'restore' });
+  await host.chrome.tabs.sendMessage(browserTab.id, { type:'title', worker:'w', seq:53, action:'restore' });
+  assert.equal(pageTitle(browserTab), 'Title');
+});
+
+test('AC-3 page titles that already start with the marker are stripped once', async context => {
+  const cases = [
+    [TITLE_PREFIX + '真标题','真标题', TITLE_PREFIX + '真标题'],
+    [TITLE_MARK,'', TITLE_MARK],
+    [TITLE_MARK + ' 正文',' 正文', TITLE_PREFIX + ' 正文']
+  ];
+  for (const [initial, expectedOriginal, expectedMarked] of cases) {
+    const { tabs,host,browserTab } = await fixture(context);
+    setTitle(browserTab, initial);
+    await tabs.execute('first','handoff');
+    await tabs.titlesSettled();
+    assert.equal(rawTitle(browserTab), expectedMarked);
+    assert.equal((await storedBindings(host))[0].titleOriginal, expectedOriginal);
+    await tabs.execute('first','resume',{ expectOrigin:'https://fixture.test' });
+    await tabs.titlesSettled();
+    assert.equal(rawTitle(browserTab), expectedOriginal);
+  }
+});
+
+test('AC-4 page title changes while human re-prefix and persist the new original', async context => {
+  const { tabs,host,browserTab } = await fixture(context);
+  setTitle(browserTab,'Original');
+  await tabs.execute('first','handoff');
+  await tabs.titlesSettled();
+  setTitle(browserTab,'Changed');
+  await until(async () => rawTitle(browserTab) === TITLE_PREFIX + 'Changed');
+  await tabs.titlesSettled();
+  assert.equal((await storedBindings(host))[0].titleOriginal,'Changed');
+  // Replacing the <title> node is also observed.
+  const { document } = browserTab.dom.window;
+  document.head.querySelector('title')?.remove();
+  const replacement = document.createElement('title');
+  replacement.textContent = 'Replaced';
+  document.head.append(replacement);
+  await until(async () => rawTitle(browserTab) === TITLE_PREFIX + 'Replaced');
+  await tabs.titlesSettled();
+  assert.equal((await storedBindings(host))[0].titleOriginal,'Replaced');
+  await tabs.execute('first','resume',{ expectOrigin:'https://fixture.test' });
+  await tabs.titlesSettled();
+  assert.equal(rawTitle(browserTab),'Replaced');
+  // After restore the observer is detached: page title changes are left alone.
+  setTitle(browserTab,'After restore');
+  await new Promise(resolve => setTimeout(resolve,30));
+  assert.equal(rawTitle(browserTab),'After restore');
+});
+
+test('AC-4 long and control-character titles are sanitized and bounded on both paths', async context => {
+  const long = 'a'.repeat(1000) + '\u0000\u0007' + 'b'.repeat(4000);
+  {
+    const { tabs,host,browserTab } = await fixture(context);
+    setTitle(browserTab, long);
+    await tabs.execute('first','handoff');
+    await tabs.titlesSettled();
+    const marked = rawTitle(browserTab);
+    assert.equal(marked.length, TITLE_PREFIX.length + 2000);
+    assert.equal(marked.slice(TITLE_PREFIX.length), 'a'.repeat(1000) + '  ' + 'b'.repeat(998));
+    assert.doesNotMatch(marked, /[\u0000-\u001f]/);
+    const [binding] = await storedBindings(host);
+    assert.equal(binding.titleOriginal.length, 2000);
+    assert.equal(binding.titleOriginal, 'a'.repeat(1000) + '  ' + 'b'.repeat(998));
+    const size = JSON.stringify(await storedBindings(host)).length;
+    assert.ok(size < 6000, `storage grew to ${size}`);
+  }
+  {
+    const { tabs,host,browserTab } = await fixture(context);
+    setTitle(browserTab,'Small');
+    await tabs.execute('first','handoff');
+    await tabs.titlesSettled();
+    const ok = await tabs.updateTitle({ type:'title-changed', session:'first', title:long },
+      { id:host.chrome.runtime.id, tab:browserTab, url:browserTab.url, frameId:0 });
+    assert.equal(ok, true);
+    await tabs.titlesSettled();
+    const [binding] = await storedBindings(host);
+    assert.equal(binding.titleOriginal.length, 2000);
+    assert.doesNotMatch(binding.titleOriginal, /[\u0000-\u001f]/);
+    assert.ok(JSON.stringify(await storedBindings(host)).length < 6000);
+  }
+});
+
+test('AC-5 human navigation marks the new document and agent navigation does not', async context => {
+  {
+    const { tabs,host,browserTab } = await fixture(context);
+    setTitle(browserTab,'Original');
+    await tabs.execute('first','handoff');
+    await tabs.titlesSettled();
+    await host.chrome.tabs.update(browserTab.id,{ url:'https://fixture.test/next' });
+    setTitle(browserTab,'New page');
+    await until(async () => rawTitle(browserTab) === TITLE_PREFIX + 'New page');
+    await tabs.titlesSettled();
+    assert.equal((await storedBindings(host))[0].titleOriginal,'New page');
+    await tabs.execute('first','resume',{ expectOrigin:'https://fixture.test' });
+    await tabs.titlesSettled();
+    assert.equal(rawTitle(browserTab),'New page');
+  }
+  {
+    const { tabs,host,browserTab } = await fixture(context);
+    setTitle(browserTab,'Original');
+    await tabs.execute('first','handoff');
+    await tabs.titlesSettled();
+    await host.chrome.tabs.update(browserTab.id,{ url:'https://other.test/page' });
+    setTitle(browserTab,'Cross page');
+    await until(async () => rawTitle(browserTab) === TITLE_PREFIX + 'Cross page');
+    await tabs.titlesSettled();
+    assert.equal((await storedBindings(host))[0].titleOriginal,'Cross page');
+  }
+  {
+    const { tabs,host,browserTab } = await fixture(context);
+    setTitle(browserTab,'Agent');
+    await tabs.execute('first','snapshot');
+    await host.chrome.tabs.update(browserTab.id,{ url:'https://fixture.test/next' });
+    setTitle(browserTab,'Agent next');
+    await new Promise(resolve => setTimeout(resolve,30));
+    await tabs.titlesSettled();
+    assert.equal(rawTitle(browserTab),'Agent next');
+  }
+});
+
+test('AC-5 failed injection on navigation does not block handoff and recovers on the next injectable navigation', async context => {
+  const { tabs,host,browserTab } = await fixture(context);
+  setTitle(browserTab,'Before');
+  const execute = host.chrome.scripting.executeScript;
+  host.chrome.scripting.executeScript = async () => { throw new Error('Cannot access contents'); };
+  const handed = await tabs.execute('first','handoff');
+  assert.equal(handed.mode,'human');
+  await tabs.titlesSettled();
+  assert.equal(rawTitle(browserTab),'Before');
+  host.chrome.scripting.executeScript = execute;
+  await host.chrome.tabs.update(browserTab.id,{ url:'https://other.test/page' });
+  setTitle(browserTab,'Recovered');
+  await until(async () => rawTitle(browserTab) === TITLE_PREFIX + 'Recovered');
+  await tabs.titlesSettled();
+});
+
+test('AC-6 SW restart restores human title, re-injects, normalizes bindings and restores on resume', async context => {
+  const { tabs,host,browserTab } = await fixture(context);
+  setTitle(browserTab,'Original');
+  await tabs.execute('first','handoff');
+  await tabs.titlesSettled();
+  // Second SW instance on the same chrome state.
+  const events2 = [];
+  const tabs2 = new ManagedTabs(host.chrome,{ notify:event => events2.push(event), connected:() => true });
+  host.chrome.runtime.onMessage.addListener((msg, sender, respond) => {
+    if (msg?.type !== 'title-changed') return;
+    tabs2.updateTitle(msg, sender).then(updated => respond({ updated }), error => respond({ error:error.message }));
+    return true;
+  });
+  await tabs2.titlesSettled();
+  assert.equal(rawTitle(browserTab), TITLE_PREFIX + 'Original');
+  await tabs2.execute('first','resume',{ expectOrigin:'https://fixture.test' });
+  await tabs2.titlesSettled();
+  assert.equal(rawTitle(browserTab), 'Original');
+  assert.equal((await storedBindings(host))[0].titleOriginal,'Original');
+  assert.equal((await storedBindings(host))[0].mode,'agent');
+});
+
+test('AC-6 bindings with missing or non-string titleOriginal normalize to empty and reconcile with the page', async context => {
+  for (const bad of [undefined, 123, null]) {
+    const { tabs,host,browserTab } = await fixture(context);
+    setTitle(browserTab,'Seed');
+    await tabs.execute('first','handoff');
+    await tabs.titlesSettled();
+    const bindings = await storedBindings(host);
+    if (bad === undefined) delete bindings[0].titleOriginal;
+    else bindings[0].titleOriginal = bad;
+    await host.chrome.storage.session.set({ bindings });
+    const tabs2 = new ManagedTabs(host.chrome,{ notify:()=>{}, connected:() => true });
+    host.chrome.runtime.onMessage.addListener((msg, sender, respond) => {
+      if (msg?.type !== 'title-changed') return;
+      tabs2.updateTitle(msg, sender).then(updated => respond({ updated }), error => respond({ error:error.message }));
+      return true;
+    });
+    await tabs2.titlesSettled();
+    await until(async () => typeof (await storedBindings(host))[0].titleOriginal === 'string');
+    assert.equal(rawTitle(browserTab), TITLE_PREFIX + 'Seed');
+    assert.equal((await storedBindings(host))[0].titleOriginal,'Seed');
+  }
+});
+
+test('AC-6 duplicate injection keeps one observer and close removes the binding with no further sendMessage', async context => {
+  {
+    const { tabs,host,browserTab } = await fixture(context);
+    setTitle(browserTab,'Single observer');
+    const { window } = browserTab.dom;
+    const callbacks = [];
+    const OriginalObserver = window.MutationObserver;
+    window.MutationObserver = class extends OriginalObserver {
+      constructor(callback) { super(callback); callbacks.push(callback.name); }
+    };
+    await tabs.execute('first','handoff');
+    await tabs.titlesSettled();
+    const titleObservers = () => callbacks.filter(name => name === 'onMutation').length;
+    assert.equal(titleObservers(), 1);
+    // Re-injecting the script and re-sending apply must not add another observer.
+    await host.chrome.scripting.executeScript({ target:{ tabId:browserTab.id }, files:['title.js'] });
+    await host.chrome.tabs.sendMessage(browserTab.id, { type:'title', worker:'dup', seq:10, action:'apply', original:'Single observer' });
+    await host.chrome.tabs.sendMessage(browserTab.id, { type:'title', worker:'dup', seq:11, action:'apply', original:'Single observer' });
+    assert.equal(titleObservers(), 1);
+    let calls = 0;
+    const update = tabs.updateTitle.bind(tabs);
+    tabs.updateTitle = (...args) => { calls++; return update(...args); };
+    setTitle(browserTab,'One report');
+    await until(async () => rawTitle(browserTab) === TITLE_PREFIX + 'One report');
+    await tabs.titlesSettled();
+    assert.equal(calls, 1);
+    assert.equal(titleObservers(), 1);
+  }
+  {
+    const { tabs,host,browserTab } = await fixture(context);
+    setTitle(browserTab,'Closing');
+    await tabs.execute('first','handoff');
+    await tabs.titlesSettled();
+    let sends = 0;
+    const send = host.chrome.tabs.sendMessage;
+    host.chrome.tabs.sendMessage = async (id,msg) => { if (id === browserTab.id) sends++; return send(id,msg); };
+    await tabs.execute('first','close');
+    await tabs.titlesSettled();
+    assert.deepEqual(await storedBindings(host), []);
+    const afterClose = sends;
+    await new Promise(resolve => setTimeout(resolve,30));
+    assert.equal(sends, afterClose);
+    const stale = await tabs.updateTitle({ type:'title-changed', session:'first', title:'Ghost' },
+      { id:host.chrome.runtime.id, tab:browserTab, url:browserTab.url, frameId:0 });
+    assert.equal(stale, false);
+  }
+});
+
+test('AC-7 title work never focuses or activates tabs or windows', async context => {
+  const { tabs,host,browserTab } = await fixture(context);
+  host.focus.length = 0;
+  setTitle(browserTab,'Focus check');
+  await tabs.execute('first','handoff');
+  await tabs.titlesSettled();
+  await tabs.execute('first','resume',{ expectOrigin:'https://fixture.test' });
+  await tabs.titlesSettled();
+  assert.deepEqual(host.focus,[]);
+});
+
+test('AC-8 suspended title messages do not block handoff or resume and titlesSettled bounds the wait', async context => {
+  const { tabs,host,browserTab } = await fixture(context);
+  setTitle(browserTab,'Suspended');
+  const send = host.chrome.tabs.sendMessage;
+  let controls = 0;
+  host.chrome.tabs.sendMessage = async (id,msg) => {
+    if (msg?.type === 'title') return new Promise(() => {});
+    if (msg?.type === 'page' && msg.action === 'control') controls++;
+    return send(id,msg);
+  };
+  const started = Date.now();
+  const handed = await tabs.execute('first','handoff');
+  const handoffMs = Date.now() - started;
+  assert.equal(handed.mode,'human');
+  assert.ok(handoffMs < 1000, `handoff took ${handoffMs}ms`);
+  assert.ok(controls > 0);
+  // The title task is still pending when the command finishes.
+  assert.equal(rawTitle(browserTab),'Suspended');
+  const settleStart = Date.now();
+  await tabs.titlesSettled();
+  const settleMs = Date.now() - settleStart;
+  assert.ok(settleMs >= 1800 && settleMs < 3500, `titlesSettled took ${settleMs}ms`);
+  assert.equal(rawTitle(browserTab),'Suspended');
+  host.chrome.tabs.sendMessage = send;
+  const resumed = await tabs.execute('first','resume',{ expectOrigin:'https://fixture.test' });
+  assert.equal(resumed.mode,'agent');
+  await tabs.titlesSettled();
+  assert.equal(rawTitle(browserTab),'Suspended');
+});
+
+test('AC-8 forged title-changed messages are rejected while cross-origin human reports are accepted', async context => {
+  const { tabs,host,browserTab } = await fixture(context);
+  setTitle(browserTab,'Original');
+  await tabs.execute('first','handoff');
+  await tabs.titlesSettled();
+  const sender = { id:host.chrome.runtime.id, tab:browserTab, url:'https://other.test/page', frameId:0 };
+  const sendRuntime = (msg, from) => new Promise(resolve => {
+    host.chrome.runtime.onMessage.fire(msg, from, resolve);
+  });
+  // Cross-origin sender.url is accepted through the runtime path.
+  assert.deepEqual(await sendRuntime({ type:'title-changed', session:'first', title:'Cross origin' }, sender), { updated:true });
+  assert.equal((await storedBindings(host))[0].titleOriginal,'Cross origin');
+  const invalid = [
+    [{ type:'title-changed', session:'first', title:'A' }, { ...sender, id:'other' }],
+    [{ type:'title-changed', session:'first', title:'B' }, { ...sender, tab:{ id:999 } }],
+    [{ type:'title-changed', session:'first', title:'C' }, { ...sender, frameId:1 }],
+    [{ type:'title-changed', session:'nope', title:'D' }, sender],
+    [{ type:'other', session:'first', title:'E' }, sender],
+    [{ type:'title-changed', session:'first', title:42 }, sender]
+  ];
+  for (const [msg, from] of invalid)
+    assert.equal(await tabs.updateTitle(msg, from), false);
+  assert.equal((await storedBindings(host))[0].titleOriginal,'Cross origin');
+  await tabs.execute('first','resume',{ expectOrigin:'https://fixture.test' });
+  await tabs.titlesSettled();
+  assert.deepEqual(await sendRuntime({ type:'title-changed', session:'first', title:'Agent mode' }, sender), { updated:false });
+  assert.equal((await storedBindings(host))[0].titleOriginal,'Cross origin');
+});
+
+test('AC-8 title sequence numbers are finite, strictly increasing, and stale page messages are dropped', async context => {
+  const { tabs,host,browserTab } = await fixture(context);
+  setTitle(browserTab,'Sequenced');
+  const send = host.chrome.tabs.sendMessage;
+  const sent = [];
+  host.chrome.tabs.sendMessage = async (id,msg) => {
+    if (msg?.type === 'title') sent.push({ ...msg });
+    return send(id,msg);
+  };
+  await tabs.execute('first','handoff');
+  await tabs.titlesSettled();
+  await tabs.execute('first','resume',{ expectOrigin:'https://fixture.test' });
+  await tabs.titlesSettled();
+  await tabs.execute('first','handoff');
+  await tabs.titlesSettled();
+  assert.deepEqual(sent.map(msg => msg.action), ['apply','restore','apply']);
+  for (const msg of sent) assert.equal(Number.isFinite(msg.seq), true);
+  assert.ok(sent[0].seq < sent[1].seq && sent[1].seq < sent[2].seq);
+  const worker = sent[0].worker;
+  assert.ok(sent.every(msg => msg.worker === worker));
+  // A late message with a lower seq is ignored by the page.
+  const stale = await host.chrome.tabs.sendMessage(browserTab.id, { type:'title', worker, seq:0, action:'restore', session:'first' });
+  assert.equal(stale.value.stale, true);
+  assert.equal(rawTitle(browserTab), TITLE_PREFIX + 'Sequenced');
+  const fresh = await host.chrome.tabs.sendMessage(browserTab.id, { type:'title', worker, seq:999, action:'restore', session:'first' });
+  assert.equal(fresh.value.ok, true);
+  assert.equal(rawTitle(browserTab), 'Sequenced');
+  host.chrome.tabs.sendMessage = send;
+});
+
+test('AC-8 rapid human to agent switching interleaved with navigation ends unmarked', async context => {
+  {
+    const { tabs,host,browserTab } = await fixture(context);
+    setTitle(browserTab,'Rapid');
+    const handing = tabs.execute('first','handoff');
+    const resuming = tabs.execute('first','resume',{ expectOrigin:'https://fixture.test' });
+    await Promise.all([handing,resuming]);
+    await tabs.titlesSettled();
+    assert.equal((await tabs.inventory())[0].mode,'agent');
+    assert.equal(rawTitle(browserTab),'Rapid');
+  }
+  {
+    const { tabs,host,browserTab } = await fixture(context);
+    setTitle(browserTab,'Nav race');
+    await tabs.execute('first','handoff');
+    await tabs.titlesSettled();
+    const resuming = tabs.execute('first','resume',{ expectOrigin:'https://fixture.test' });
+    await host.chrome.tabs.update(browserTab.id,{ url:'https://fixture.test/next' });
+    setTitle(browserTab,'New doc');
+    await resuming;
+    await tabs.titlesSettled();
+    await new Promise(resolve => setTimeout(resolve,30));
+    assert.equal((await tabs.inventory())[0].mode,'agent');
+    assert.equal(rawTitle(browserTab),'New doc');
+  }
 });

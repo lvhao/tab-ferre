@@ -4,6 +4,7 @@ import { cdpFixture } from './cdp-fixture.js';
 import { i18n } from './i18n-fixture.js';
 
 const page = readFileSync(new URL('../extension/page.js', import.meta.url), 'utf8');
+const titleScript = readFileSync(new URL('../extension/title.js', import.meta.url), 'utf8');
 export const extensionOrigin = `chrome-extension://${'a'.repeat(32)}`;
 function event() {
   const listeners = [];
@@ -178,7 +179,12 @@ export function chromeFixture({ origin = extensionOrigin, downloads = true, froz
         return message(tab.channel, msg, { id: runtime.id });
       }
     },
-    scripting: { executeScript: async ({ target }) => tabs.get(target.tabId).dom.window.eval(page) },
+    scripting: {
+      executeScript: async ({ target, files }) => {
+        const window = tabs.get(target.tabId).dom.window;
+        for (const file of files || []) window.eval(file === 'title.js' ? titleScript : page);
+      }
+    },
     debugger: { onDetach: event(), onEvent: event(),
       attach: async ({ tabId }) => {
         if (attached.has(tabId)) throw new Error('Debugger already attached');

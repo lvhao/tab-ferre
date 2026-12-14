@@ -79,8 +79,10 @@ export const allTools = [
     {},
     'Finish the current round: close every agent-controlled tab opened for this user request and remove its Chrome tab group. Call this once when the user\'s request is fully handled, before your final response. Tabs the user has taken over are ungrouped and left open. Safe to call again.'
   ),
-  tool('list', 'List only the tabs and rounds owned by this MCP connection.',
-    {}, 'List only the tabs and rounds owned by this MCP connection.'),
+  tool('list',
+    'List owned tabs; control field, needs_human filter.',
+    { needs_human: { type: 'boolean', optional: true } },
+    'List only the tabs and rounds owned by this MCP connection. Each entry has control: agent, human (taken over by the person, including after handoff or a challenge) or none. Pass needs_human:true to keep only human-controlled tabs.'),
   tool('inspect',
     'Read session state, action history and the last snapshot. Pass sections to omit heavy fields.',
     { session, sections: inspectSections },
