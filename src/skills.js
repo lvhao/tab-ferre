@@ -60,7 +60,9 @@ export async function runSkill(call, session, id) {
     const args = { ...template };
     try {
       if (selectors.has(op)) {
-        const { nodes } = await call('snapshot', session);
+        // A skill resolves refs by role and name, so it needs the whole node list even when the
+        // previous step was an action (which makes the plain default a delta).
+        const { nodes } = await call('snapshot', session, { full: true });
         const matches = nodes.filter(node => node.role === args.role && node.name === args.name && !node.disabled);
         if (matches.length !== 1) throw fail(`Expected a single matching element; found ${matches.length}`);
         delete args.role; delete args.name;

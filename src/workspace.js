@@ -576,7 +576,7 @@ export function createWorkspace({
       roundId: round.id, roundName: round.name, roundWindowId: round.windowId, roundEnded: false,
       owner, mode: 'opening',
       created: now(), lastUsed: now(), leased: leases.has(owner),
-      logs: [], ax: null, keepLive: Boolean(keepLive), settings: {}
+      logs: [], ax: null, keepLive: Boolean(keepLive), settings: {}, lastAction: null
     };
     archive.save(session);
     // Batch callers use this to keep the record even when the bridge call never returns.
@@ -1103,8 +1103,18 @@ export function createWorkspace({
           const previous = session.ax;
           session.ax = full;
           session.axAt = now();
-          if (args.since) {
-            result = previous?.snapshotId === args.since && previous.document === full.document
+          // After an action most refs the agent holds are still valid, and the full tree is the
+          // expensive part of a task, so the default answer is the delta from the previous
+          // snapshot. Observations (read, snapshot) do not change the page, and a handoff gives
+          // the tab to a person who may change it, so those keep returning the full tree;
+          // --full asks for it explicitly. A delta whose base is no longer the current document
+          // (navigation, reload) cannot be trusted, so it falls back to the full snapshot with
+          // sinceStale.
+          const observed = ['snapshot', 'read', 'handoff', 'handoff_restore'].includes(session.lastAction);
+          const since = args.since ??
+            (args.full || !previous || observed ? undefined : previous.snapshotId);
+          if (since) {
+            result = previous?.snapshotId === since && previous.document === full.document
               ? snapshotDelta(previous, full, snapshotId)
               : { ...full, sinceStale: true };
           } else result = full;
@@ -1143,6 +1153,9 @@ export function createWorkspace({
         if (action === 'console') session.console = args.clear ? [] : (result.console || []);
         if (action === 'errors') session.errors = args.clear ? [] : (result.errors || []);
         archive.log(session, action);
+        // Remembers whether the next default snapshot should be a delta (an action happened)
+        // or the full tree (the page was only observed).
+        session.lastAction = action;
         if (deprecatedCredentials)
           recordAudit({ op: 'deprecated_credentials_path', origin: session.origin, result: 'ok' });
         if (session.mode === 'closed') archive.prune();

@@ -172,7 +172,7 @@ test('for_each can use the top frame for its single snapshot', async () => {
     action: 'for_each',
     args: { role: 'button', frames: 'top', steps: [{ action: 'read' }] }
   }]);
-  assert.deepEqual(calls[0], { action: 'snapshot', args: { frames: 'top' } });
+  assert.deepEqual(calls[0], { action: 'snapshot', args: { full: true, frames: 'top' } });
   assert.throws(() => normalizeSteps([{
     action: 'for_each', args: { role: 'button', frames: 'side', steps: [{ action: 'read' }] }
   }]), /Invalid frames/);

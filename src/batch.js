@@ -114,7 +114,10 @@ function matchesLocator(node, { role, name, exact }) {
 }
 
 async function runForEach(call, session, args) {
+  // for_each needs the whole node list to match items, and it runs right after an action, so
+  // it must not inherit the post-action delta default.
   const snapshotArgs = {
+    full: true,
     ...(args.selector && { selector: args.selector }),
     ...(args.frames && { frames: args.frames })
   };
