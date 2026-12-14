@@ -1172,6 +1172,15 @@ test('AC-U1: upload stays unavailable until the file gate and the upload directo
     noDir.workspace.perform({ owner }, second.id, 'upload', { ref: 'r1', files: [source] }),
     error => error.code === 'UNAVAILABLE' && error.status === 503);
   assert.equal(noDir.bridge.calls.filter(call => call.action === 'upload').length, 0);
+
+  // The directory alone is not the gate: without TAB_FERRE_FILES=1 the upload stays off and
+  // never reaches the extension, even though the path would pass the directory check.
+  const noGate = fixture({ TAB_FERRE_UPLOAD_DIR: dir }, { home });
+  const third = await openSession(noGate.workspace, noGate.now);
+  await assert.rejects(
+    noGate.workspace.perform({ owner }, third.id, 'upload', { ref: 'r1', files: [source] }),
+    error => error.code === 'UNAVAILABLE' && error.status === 503);
+  assert.equal(noGate.bridge.calls.filter(call => call.action === 'upload').length, 0);
 });
 
 test('AC-U2: an upload sends the resolved absolute paths and reports files and bytes', async t => {
