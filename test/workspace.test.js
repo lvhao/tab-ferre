@@ -490,6 +490,17 @@ test('handoff is safe to repeat while a real human takeover continues to block a
   assert.ok((await workspace.perform({ owner }, opened.id, 'snapshot', {})).snapshotId);
 });
 
+test('a debugger detach is recorded without handing the session to the person', async () => {
+  const { workspace, now } = fixture();
+  const opened = await workspace.open(owner, { url: 'https://fixture.test/one', name: '轮次', new_round: true }, now());
+  workspace.bridgeEvent({
+    type: 'event', session: opened.id, mode: 'agent', debugger: { detached: 'canceled_by_user' }
+  });
+  const session = await workspace.inspect({ owner }, opened.id);
+  assert.equal(session.mode, 'agent');
+  assert.ok(session.logs.some(entry => entry.action === 'debugger_detached' && entry.outcome === 'canceled_by_user'));
+});
+
 test('sessions stay inside their owner', async () => {
   const { workspace, now } = fixture();
   const opened = await workspace.open(owner, { url: 'https://fixture.test/one', name: '轮次', new_round: true }, now());

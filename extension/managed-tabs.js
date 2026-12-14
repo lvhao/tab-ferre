@@ -178,13 +178,17 @@ export class ManagedTabs {
       await this.#save(entry);
       await this.#syncGroup(entry).catch(() => {});
     }));
-    chrome.debugger.onDetach.addListener(({ tabId }) => {
+    chrome.debugger.onDetach.addListener(({ tabId }, reason) => {
       const entry = [...this.#sessions.values()].find(item => item.tab === tabId);
       if (!entry?.attached) return;
+      // Chrome can drop the debugger on its own: a renderer crash, another client attaching,
+      // a target that went away. That is not the person taking the tab, so the session stays
+      // with the agent: the next action re-attaches, and an action caught mid-detach fails
+      // with the reason instead of silently handing the tab over.
       entry.attached = false;
       entry.page = undefined;
-      entry.mode = 'human';
-      this.#owned(tabId, item => this.#setMode(item, 'human'));
+      entry.detached = { reason: text(reason) || 'unknown', at: Date.now() };
+      this.#owned(tabId, item => this.#notify(item, { debugger: { detached: item.detached.reason } }));
     });
     chrome.debugger.onEvent?.addListener(({ tabId }, method, params = {}) => {
       const entry = [...this.#sessions.values()].find(item => item.tab === tabId);
@@ -336,6 +340,15 @@ export class ManagedTabs {
       catch (error) {
         if (error && typeof error === 'object' && typeof error.dispatched !== 'boolean')
           error.dispatched = command.dispatched;
+        // Say why the debugger went away: an action that lost it mid-flight must not look
+        // like the person taking the tab. The host reads details.reason to explain the stop.
+        if (entry?.detached && (error?.code ?? codeFor(error)) === codes.DEBUGGER_DETACHED) {
+          const detached = new TabError(codes.DEBUGGER_DETACHED, String(error?.message ?? error),
+            error instanceof Error ? error : undefined);
+          detached.details = { reason: entry.detached.reason };
+          detached.dispatched = typeof error?.dispatched === 'boolean' ? error.dispatched : command.dispatched;
+          throw detached;
+        }
         throw error;
       }
       finally { this.#commands.delete(id); }
@@ -765,6 +778,9 @@ export class ManagedTabs {
         () => entry.attached ? undefined : this.#chrome.debugger.detach(target)
       );
       entry.attached = true;
+      // The new attachment owns the tab from here; a detach reported earlier says nothing
+      // about it. A detach that happens after this point records itself again.
+      entry.detached = undefined;
       await Promise.allSettled([
         chrome.debugger.sendCommand(target, 'Page.enable'),
         chrome.debugger.sendCommand(target, 'Network.enable')
