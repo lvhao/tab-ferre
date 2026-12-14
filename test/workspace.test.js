@@ -680,6 +680,73 @@ test('sessions stay inside their owner', async () => {
   await assert.rejects(workspace.perform({ owner: other }, opened.id, 'read', {}), error => error.code === 'UNKNOWN_SESSION');
 });
 
+// --- Group-locatable control field (AC-9, AC-10) ---------------------------------
+test('AC-9 control maps agent, human, opening and closed and rides on every session summary', async () => {
+  const { workspace, bridge, now } = fixture({ TAB_FERRE_MAX_TABS_PER_ROUND: '10' });
+  const agent = await workspace.open(owner, { url: 'https://fixture.test/a', name: 'a', new_round: true }, now());
+  assert.equal(agent.control, 'agent');
+  const human = await workspace.open(owner, { url: 'https://fixture.test/b', name: 'b' }, now());
+  workspace.bridgeEvent({ type: 'event', session: human.id, mode: 'human' });
+  const closed = await workspace.open(owner, { url: 'https://fixture.test/c', name: 'c' }, now());
+  await workspace.perform({ owner }, closed.id, 'close', {});
+  const listed = new Map(workspace.list({ owner }).map(item => [item.id, item.control]));
+  assert.equal(listed.get(agent.id), 'agent');
+  assert.equal(listed.get(human.id), 'human');
+  assert.equal(listed.get(closed.id), 'none');
+  for (const [id, expected] of [[agent.id, 'agent'], [human.id, 'human'], [closed.id, 'none']])
+    assert.equal((await workspace.inspect({ owner }, id)).control, expected);
+  const clicked = await workspace.perform({ owner }, agent.id, 'click', { ref: 'ref', new_tab: true });
+  assert.equal(clicked.newTab.control, 'agent');
+  assert.equal((await workspace.inspect({ owner }, clicked.newTab.id)).control, 'agent');
+});
+
+test('AC-9 control is none while a session is still opening', async () => {
+  const { workspace, bridge, now } = fixture();
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const call = bridge.call.bind(bridge);
+  bridge.call = async (...args) => {
+    if (args[1] === 'open') await gate;
+    return call(...args);
+  };
+  const pending = workspace.open(owner, { url: 'https://fixture.test/open', name: 'opening', new_round: true }, now());
+  let listed = [];
+  for (let attempt = 0; attempt < 20 && !listed.length; attempt++) {
+    await new Promise(resolve => setTimeout(resolve, 0));
+    listed = workspace.list({ owner });
+  }
+  assert.equal(listed.length, 1);
+  assert.equal(listed[0].mode, 'opening');
+  assert.equal(listed[0].control, 'none');
+  release();
+  const opened = await pending;
+  assert.equal(opened.control, 'agent');
+  assert.equal(workspace.list({ owner })[0].control, 'agent');
+});
+
+test('AC-10 list needs_human keeps only human sessions in newest-first order', async () => {
+  const { workspace, now, advance } = fixture({ TAB_FERRE_MAX_TABS_PER_ROUND: '10' });
+  const other = 'd'.repeat(32);
+  const agent = await workspace.open(owner, { url: 'https://fixture.test/1', name: 'agent', new_round: true }, now());
+  advance(10);
+  const olderHuman = await workspace.open(owner, { url: 'https://fixture.test/2', name: 'h1' }, now());
+  workspace.bridgeEvent({ type: 'event', session: olderHuman.id, mode: 'human' });
+  advance(10);
+  const closed = await workspace.open(owner, { url: 'https://fixture.test/3', name: 'closed' }, now());
+  await workspace.perform({ owner }, closed.id, 'close', {});
+  advance(10);
+  const newerHuman = await workspace.open(owner, { url: 'https://fixture.test/4', name: 'h2' }, now());
+  workspace.bridgeEvent({ type: 'event', session: newerHuman.id, mode: 'human' });
+  advance(10);
+  const foreignHuman = await workspace.open(other, { url: 'https://fixture.test/5', name: 'foreign', new_round: true }, now());
+  workspace.bridgeEvent({ type: 'event', session: foreignHuman.id, mode: 'human' });
+  assert.deepEqual(workspace.list({ owner }).map(item => item.id), [newerHuman.id, closed.id, olderHuman.id, agent.id]);
+  assert.deepEqual(workspace.list({ owner }, { needs_human: true }).map(item => item.id), [newerHuman.id, olderHuman.id]);
+  assert.deepEqual(workspace.list({ owner }, { needs_human: false }).map(item => item.id), [newerHuman.id, closed.id, olderHuman.id, agent.id]);
+  assert.deepEqual(workspace.list({ owner: other }, { needs_human: true }).map(item => item.id), [foreignHuman.id]);
+  assert.throws(() => workspace.list({ owner }, { needs_human: 'true' }), error => error.code === 'INVALID_REQUEST');
+});
+
 // --- T7c download orchestration -------------------------------------------------
 function downloadHome(t) {
   const home = mkdtempSync(join(tmpdir(), 'tab-ferre-download-'));

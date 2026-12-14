@@ -24,7 +24,7 @@ A lightweight MCP plugin that ferries agent commands to concurrent browser tabs.
   tab-ferre uninstall [--json] [--keep-state]
   setup, update and doctor print a human summary; pass --json for the structured result.
   tab-ferre guide | install-guide [--zh-CN] | extension-path | version
-  tab-ferre open URL [TASK] [--new-round] | list | inspect SESSION [--sections LIST]
+  tab-ferre open URL [TASK] [--new-round] | list [--needs-human] | inspect SESSION [--sections LIST]
                   TASK describes the user's intent for the Chrome group; never a host, account, session id or bare token
   tab-ferre snapshot SESSION [--interactive] [--compact] [--depth N] [--selector CSS] [--frames all|top] [--include href,src] [--since ID] [--full]
   tab-ferre read SESSION | get SESSION KIND [REF|SELECTOR] [--attr NAME]
@@ -220,7 +220,13 @@ async function main() {
     if (!result.ok) process.exitCode = 1;
     return values.json ? result : doctorReport(result);
   }
-  if (command === 'list') return call(command);
+  if (command === 'list') {
+    const { positional, values } = options(args, ['needs-human']);
+    if (positional.length || Object.keys(values).some(key => key !== 'needs-human'))
+      throw new Error('Invalid list options; run tab-ferre help');
+    const filter = values['needs-human'] === undefined ? undefined : { needs_human: Boolean(values['needs-human']) };
+    return call(command, undefined, filter);
+  }
   if (command === 'run') {
     const { positional, values } = options(args, ['snapshot']);
     if (positional.length !== 2) throw new Error('Expected SESSION FILE|-');

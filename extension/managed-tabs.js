@@ -20,6 +20,15 @@ async function editTabs(work, attempts = 20) {
   }
 }
 const text = value => String(value ?? '').replace(/\s+/g, ' ').trim().slice(0, 2_000);
+// Keep in sync with title.js: the marker is a fixed literal so strip() stays stable across locales.
+const titleSanitize = (raw, max = 2_000) =>
+  String(raw ?? '').replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ').slice(0, max);
+const titleMark = original => original ? `⏸ 需人工 · ${original}` : '⏸ 需人工';
+const titleStrip = value => {
+  if (!value.startsWith('⏸ 需人工')) return value;
+  const rest = value.slice('⏸ 需人工'.length);
+  return rest.startsWith(' · ') ? rest.slice(3) : rest;
+};
 // `*` is a wildcard, but building `.*` per star let a value full of stars backtrack
 // exponentially and wedge the extension. Walking the star-free chunks from both ends never
 // backtracks and keeps the anchoring the pattern had; folding is left to the caller, as before.
@@ -146,6 +155,10 @@ export class ManagedTabs {
   // One-time fill tokens are consumed here, before any page work, so a replayed command can
   // never reach the input even if the host retries the same message.
   #fillTokens = new Map();
+  // Title work has its own per-session queue: it never blocks commands or #ready, and the
+  // worker id plus per-entry seq let the page discard messages from a superseded SW or task.
+  #titleWorker = crypto.randomUUID();
+  #titleQueues = new Map();
   #saving = Promise.resolve();
   #ready;
   #downloadCauseMs;
@@ -169,6 +182,7 @@ export class ManagedTabs {
           await this.#releaseFocus(entry);
           await this.#detach(entry);
         } else if (current.status === 'complete') await this.#install(entry);
+        if (current.status === 'complete' && entry.mode === 'human') this.#scheduleTitle(entry);
       });
     });
     chrome.tabs.onRemoved.addListener(tab => this.#owned(tab, async entry => {
@@ -374,6 +388,65 @@ export class ManagedTabs {
       return this.#setMode(entry, entry.mode === 'agent' ? 'human' : 'agent');
     });
   }
+  // Title work is best-effort: handoff/resume/#ready never wait for it, failures are swallowed,
+  // and each task is bounded by a 2000ms budget. A newer schedule bumps titleSeq so a late task
+  // skips every side effect and the page drops stale seqs.
+  #scheduleTitle(entry) {
+    if (!entry) return undefined;
+    entry.titleSeq = (Number.isFinite(entry.titleSeq) ? entry.titleSeq : 0) + 1;
+    const target = entry.mode, seq = entry.titleSeq, id = entry.id;
+    const previous = this.#titleQueues.get(id) || Promise.resolve();
+    const task = previous.catch(() => {}).then(() => this.#runTitle(entry, target, seq)).catch(() => {});
+    this.#titleQueues.set(id, task);
+    const cleanup = () => { if (this.#titleQueues.get(id) === task) this.#titleQueues.delete(id); };
+    task.then(cleanup, cleanup);
+    return undefined;
+  }
+  #runTitle(entry, target, seq) {
+    const valid = () => Number.isFinite(seq) && entry.titleSeq === seq &&
+      this.#sessions.get(entry.id) === entry && entry.mode === target;
+    let timer;
+    const work = (async () => {
+      if (!valid()) return;
+      const tab = await this.#chrome.tabs.get(entry.tab).catch(() => null);
+      if (!tab || !/^https?:/i.test(String(tab.url || '')) || !valid()) return;
+      await this.#chrome.scripting.executeScript({ target: { tabId: entry.tab }, files: ['title.js'] });
+      if (!valid()) return;
+      await this.#chrome.tabs.sendMessage(entry.tab, {
+        type: 'title', worker: this.#titleWorker, seq,
+        action: target === 'human' ? 'apply' : 'restore',
+        session: entry.id, original: entry.titleOriginal
+      }, { frameId: 0 });
+    })().catch(() => {});
+    const timeout = new Promise(resolve => { timer = setTimeout(resolve, 2_000); });
+    return Promise.race([work, timeout]).catch(() => {}).finally(() => clearTimeout(timer));
+  }
+  // Test hook: wait for every queued title task and the storage writes it triggered.
+  async titlesSettled(id) {
+    await this.#ready.catch(() => {});
+    const ids = id === undefined ? [...this.#titleQueues.keys()] : [id];
+    for (const key of ids) {
+      while (this.#titleQueues.has(key)) {
+        const task = this.#titleQueues.get(key);
+        await task.catch(() => {});
+        if (this.#titleQueues.get(key) === task) break;
+      }
+    }
+    await this.#saving.catch(() => {});
+  }
+  async updateTitle(message, sender) {
+    await this.#ready;
+    if (sender?.id !== this.#chrome.runtime.id || message?.type !== 'title-changed' ||
+        typeof message.session !== 'string' || !sender?.tab || sender.frameId !== 0 ||
+        typeof message.title !== 'string') return false;
+    const entry = this.#sessions.get(message.session);
+    if (!entry || entry.tab !== sender.tab.id || entry.mode !== 'human') return false;
+    const title = titleSanitize(message.title);
+    if (title === entry.titleOriginal) return false;
+    entry.titleOriginal = title;
+    try { this.#save(entry).catch(() => {}); } catch {}
+    return true;
+  }
   async handoffAll() {
     await this.#ready;
     await Promise.allSettled([...this.#queues.values()]);
@@ -390,6 +463,8 @@ export class ManagedTabs {
         await chrome.tabs.get(entry.tab);
         entry.mode = 'human';
         entry.keepLive = Boolean(entry.keepLive);
+        entry.titleOriginal = typeof entry.titleOriginal === 'string' ? titleSanitize(entry.titleOriginal) : '';
+        entry.titleSeq = 0;
         entry.dialog = null;
         entry.console = [];
         entry.errors = [];
@@ -397,13 +472,15 @@ export class ManagedTabs {
         this.#sessions.set(entry.id, entry);
         await this.#message(entry, 'control', { mode: 'human', announce:false }).catch(() => {});
         await this.#syncGroup(entry).catch(() => {});
+        this.#scheduleTitle(entry);
       } catch {}
     }
     await this.#updateBadge().catch(() => {});
   }
   #save(entry, cleanup = false) {
-    const bindings = [...this.#sessions.values()].map(({ id, tab, origin, mode, group, groupKey, keepLive }) =>
-      ({ id, tab, origin, mode, group, groupKey, keepLive:Boolean(keepLive) }));
+    const bindings = [...this.#sessions.values()].map(({ id, tab, origin, mode, group, groupKey, keepLive, titleOriginal }) =>
+      ({ id, tab, origin, mode, group, groupKey, keepLive:Boolean(keepLive),
+        titleOriginal: typeof titleOriginal === 'string' ? titleOriginal : '' }));
     const command = this.#commands.get(entry.id), chrome = this.#browser(entry);
     this.#saving = this.#saving.catch(() => {}).then(() => cleanup && command
       ? command.cleanup(() => this.#chrome.storage.session.set({ bindings }))
@@ -899,8 +976,14 @@ export class ManagedTabs {
       } else await this.#install(entry);
     } catch (error) {
       entry.mode = 'human';
-      if (next === 'agent' || strict) { await this.#save(entry, true); this.#notify(entry); throw error; }
+      if (next === 'agent' || strict) {
+        this.#scheduleTitle(entry);
+        await this.#save(entry, true);
+        this.#notify(entry);
+        throw error;
+      }
     }
+    this.#scheduleTitle(entry);
     await this.#save(entry, true);
     this.#notify(entry);
     const command = this.#commands.get(entry.id);
@@ -935,6 +1018,7 @@ export class ManagedTabs {
       created => this.#chrome.tabs.remove(created.id)
     ));
     const entry = { id, tab: tab.id, origin: target.origin, mode: 'agent', groupKey, keepLive, dialog:null,
+      titleOriginal: '', titleSeq: 0,
       rhythmSeed: Number.isInteger(args.seed) ? args.seed : (typeof args.seed === 'string' && args.seed ? args.seed : randomSeed()),
       // Click-like actions this tab took, newest last: the causal evidence for a download.
       downloadCauses:[],
