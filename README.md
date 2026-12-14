@@ -80,7 +80,7 @@ The agent will:
 | Goal | Operations |
 | :-- | :-- |
 | Open, navigate | `open`, `navigate`, `back`, `forward` |
-| Understand a page | `snapshot` (actionable refs), `read` (text), `find` (locate by text) |
+| Understand a page | `snapshot` (actionable refs; after an action it returns only the delta — `--full` for the whole tree), `read` (text), `find` (locate by text) |
 | Act on a page | `click`, `fill`, `type`, `select`, `scroll`, `drag` |
 | Wait | `wait` (time / text / URL / load) |
 | Keep evidence | `screenshot`, `pdf`, `inspect` (action log) |

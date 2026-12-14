@@ -7,6 +7,7 @@ import { ensureSocketHost, onDemand } from '../src/service.js';
 import { installedDir } from '../src/installation.js';
 import { dependenciesInstalled, installDependencies } from '../src/runtime.js';
 import { validateAction } from '../src/actions.js';
+import { serializeResult } from '../src/cli-output.js';
 import { runSteps } from '../src/batch.js';
 import { doctor } from '../src/doctor.js';
 import { setupReport, updateReport, doctorReport, uninstallReport } from '../src/report.js';
@@ -25,7 +26,7 @@ A lightweight MCP plugin that ferries agent commands to concurrent browser tabs.
   tab-ferre guide | install-guide [--zh-CN] | extension-path | version
   tab-ferre open URL [TASK] [--new-round] | list | inspect SESSION [--sections LIST]
                   TASK describes the user's intent for the Chrome group; never a host, account, session id or bare token
-  tab-ferre snapshot SESSION [--interactive] [--compact] [--depth N] [--selector CSS] [--frames all|top] [--include href,src] [--since ID]
+  tab-ferre snapshot SESSION [--interactive] [--compact] [--depth N] [--selector CSS] [--frames all|top] [--include href,src] [--since ID] [--full]
   tab-ferre read SESSION | get SESSION KIND [REF|SELECTOR] [--attr NAME]
   tab-ferre extract SESSION ROOT --fields JSON [--limit N] [--frames all|top] [--required LIST]
   tab-ferre is SESSION visible|enabled|checked REF
@@ -306,7 +307,7 @@ async function main() {
   }
 
   if (command === 'snapshot') {
-    const { positional, values } = options(args, ['interactive', 'compact']);
+    const { positional, values } = options(args, ['interactive', 'compact', 'full']);
     if (positional.length !== 1) throw new Error('Expected SESSION');
     return action(call, command, positional[0], {
       ...(values.interactive ? { interactive: true } : {}),
@@ -315,7 +316,8 @@ async function main() {
       ...(values.selector !== undefined ? { selector: values.selector } : {}),
       ...(values.frames !== undefined ? { frames: values.frames } : {}),
       ...(values.include !== undefined ? { include: values.include.split(',').filter(Boolean) } : {}),
-      ...(values.since !== undefined ? { since: values.since } : {})
+      ...(values.since !== undefined ? { since: values.since } : {}),
+      ...(values.full ? { full: true } : {})
     });
   }
   if (command === 'read') {
@@ -540,7 +542,7 @@ async function main() {
 
 try {
   const result = await main();
-  if (result !== undefined) console.log(typeof result === 'string' ? result : JSON.stringify(result, null, 2));
+  if (result !== undefined) console.log(serializeResult(result, process.stdout));
 } catch (error) {
   if (args.includes('--json') || args.includes('--json=true'))
     console.log(JSON.stringify({

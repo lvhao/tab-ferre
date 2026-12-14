@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { createWorkspace, internalRaw, rawHrefsOf } from '../src/workspace.js';
+import { runSteps } from '../src/batch.js';
 import { lifecyclePolicy } from '../src/lifecycle.js';
 
 function memoryArchive() {
@@ -240,6 +241,165 @@ test('snapshot deltas report added, removed and changed nodes', async () => {
   const stale = await workspace.perform({ owner }, opened.id, 'snapshot', { since: 'expired' });
   assert.equal(stale.sinceStale, true);
   assert.ok(Array.isArray(stale.nodes));
+});
+
+// Token cost: the full tree is the expensive part of a task. After an action most refs still
+// hold, so a plain snapshot returns the delta; --full asks for the whole tree.
+test('snapshot after an action defaults to a delta from the previous snapshot', async () => {
+  const { workspace, bridge, now } = fixture();
+  const opened = await workspace.open(owner, { url: 'https://fixture.test/one', name: '轮次', new_round: true }, now());
+  bridge.snapshot([{ ref: 'a', role: 'button', name: 'One', depth: 0 }]);
+  const first = await workspace.perform({ owner }, opened.id, 'snapshot', {});
+  assert.deepEqual(first.nodes.map(node => node.ref), ['a']);
+
+  await workspace.perform({ owner }, opened.id, 'click', { ref: 'a' });
+  bridge.snapshot([
+    { ref: 'a', role: 'button', name: 'One', depth: 0 },
+    { ref: 'b', role: 'link', name: 'Two', depth: 1 }
+  ]);
+  const after = await workspace.perform({ owner }, opened.id, 'snapshot', {});
+  assert.equal(after.delta, true);
+  assert.equal(after.nodes, undefined, 'a delta carries no full tree');
+  assert.notEqual(after.snapshotId, first.snapshotId);
+  assert.deepEqual(after.added.map(node => node.ref), ['b']);
+  assert.deepEqual(after.removed, []);
+  assert.deepEqual(after.changed, []);
+});
+
+test('--full returns the complete tree after an action', async () => {
+  const { workspace, bridge, now } = fixture();
+  const opened = await workspace.open(owner, { url: 'https://fixture.test/one', name: '轮次', new_round: true }, now());
+  bridge.snapshot([{ ref: 'a', role: 'button', name: 'One', depth: 0 }]);
+  await workspace.perform({ owner }, opened.id, 'snapshot', {});
+  await workspace.perform({ owner }, opened.id, 'click', { ref: 'a' });
+  bridge.snapshot([
+    { ref: 'a', role: 'button', name: 'One', depth: 0 },
+    { ref: 'b', role: 'link', name: 'Two', depth: 1 }
+  ]);
+  const full = await workspace.perform({ owner }, opened.id, 'snapshot', { full: true });
+  assert.equal(full.delta, undefined);
+  assert.deepEqual(full.nodes.map(node => node.ref), ['a', 'b']);
+});
+
+test('the first snapshot of a session is full, and observation keeps it full', async () => {
+  const { workspace, bridge, now } = fixture();
+  const opened = await workspace.open(owner, { url: 'https://fixture.test/one', name: '轮次', new_round: true }, now());
+  bridge.snapshot([{ ref: 'a', role: 'button', name: 'One', depth: 0 }]);
+  const first = await workspace.perform({ owner }, opened.id, 'snapshot', {});
+  assert.deepEqual(first.nodes.map(node => node.ref), ['a'], 'no previous snapshot means full');
+
+  await workspace.perform({ owner }, opened.id, 'read', {});
+  bridge.snapshot([{ ref: 'a', role: 'button', name: 'One', depth: 0 }]);
+  const afterRead = await workspace.perform({ owner }, opened.id, 'snapshot', {});
+  assert.equal(afterRead.delta, undefined, 'read does not change the page');
+  assert.ok(Array.isArray(afterRead.nodes));
+
+  bridge.snapshot([{ ref: 'a', role: 'button', name: 'One', depth: 0 }]);
+  const afterSnapshot = await workspace.perform({ owner }, opened.id, 'snapshot', {});
+  assert.equal(afterSnapshot.delta, undefined, 'a second observation stays full');
+  assert.ok(Array.isArray(afterSnapshot.nodes));
+});
+
+test('an explicit since still chooses the delta base, and wins over full', async () => {
+  const { workspace, bridge, now } = fixture();
+  const opened = await workspace.open(owner, { url: 'https://fixture.test/one', name: '轮次', new_round: true }, now());
+  bridge.snapshot([{ ref: 'a', role: 'button', name: 'One', depth: 0 }]);
+  const first = await workspace.perform({ owner }, opened.id, 'snapshot', {});
+  await workspace.perform({ owner }, opened.id, 'click', { ref: 'a' });
+
+  bridge.snapshot([{ ref: 'a', role: 'button', name: 'One', depth: 0 }, { ref: 'b', role: 'link', name: 'Two', depth: 1 }]);
+  const chosen = await workspace.perform({ owner }, opened.id, 'snapshot', { since: first.snapshotId });
+  assert.equal(chosen.delta, true);
+  assert.deepEqual(chosen.added.map(node => node.ref), ['b']);
+
+  bridge.snapshot([{ ref: 'a', role: 'button', name: 'One', depth: 0 }, { ref: 'b', role: 'link', name: 'Two', depth: 1 }]);
+  const both = await workspace.perform({ owner }, opened.id, 'snapshot', { since: chosen.snapshotId, full: true });
+  assert.equal(both.delta, true, 'an explicit since is an explicit request for the delta');
+});
+
+test('a default delta composes with compact, interactive and depth', async () => {
+  const { workspace, bridge, now } = fixture();
+  const opened = await workspace.open(owner, { url: 'https://fixture.test/one', name: '轮次', new_round: true }, now());
+  bridge.snapshot([{ ref: 'a', role: 'button', name: 'One', depth: 0 }]);
+  await workspace.perform({ owner }, opened.id, 'snapshot', {});
+  await workspace.perform({ owner }, opened.id, 'click', { ref: 'a' });
+  bridge.snapshot([
+    { ref: 'a', role: 'button', name: 'One', depth: 0 },
+    { ref: 'b', role: 'button', name: 'Two', depth: 0 }
+  ]);
+  const delta = await workspace.perform({ owner }, opened.id, 'snapshot', { compact: true, interactive: true, depth: 1 });
+  const last = bridge.calls.filter(call => call.action === 'snapshot').at(-1);
+  assert.deepEqual(
+    { compact: last.args.compact, interactive: last.args.interactive, depth: last.args.depth, since: Boolean(last.args.since) },
+    { compact: true, interactive: true, depth: 1, since: false },
+    'the reducing options reach the extension, and the base is still the host default'
+  );
+  assert.equal(delta.delta, true);
+  assert.deepEqual(delta.added.map(node => node.ref), ['b'], 'the delta is computed on the reduced trees');
+});
+
+test('a default delta with no page change keeps the empty delta shape', async () => {
+  const { workspace, bridge, now } = fixture();
+  const opened = await workspace.open(owner, { url: 'https://fixture.test/one', name: '轮次', new_round: true }, now());
+  bridge.snapshot([{ ref: 'a', role: 'button', name: 'One', depth: 0 }]);
+  await workspace.perform({ owner }, opened.id, 'snapshot', {});
+  await workspace.perform({ owner }, opened.id, 'click', { ref: 'a' });
+  bridge.snapshot([{ ref: 'a', role: 'button', name: 'One', depth: 0 }]);
+  const empty = await workspace.perform({ owner }, opened.id, 'snapshot', {});
+  assert.equal(empty.delta, true);
+  assert.deepEqual(empty.added, []);
+  assert.deepEqual(empty.removed, []);
+  assert.deepEqual(empty.changed, []);
+  assert.ok(empty.snapshotId, 'the delta is a usable base for the next one');
+  assert.equal('nodes' in empty, false);
+});
+
+test('a default delta across a document change falls back to the full snapshot', async () => {
+  const { workspace, bridge, now } = fixture();
+  const opened = await workspace.open(owner, { url: 'https://fixture.test/one', name: '轮次', new_round: true }, now());
+  bridge.snapshot([{ ref: 'a', role: 'button', name: 'One', depth: 0 }], { document: 'document-1' });
+  await workspace.perform({ owner }, opened.id, 'snapshot', {});
+  await workspace.perform({ owner }, opened.id, 'click', { ref: 'a' });
+  bridge.snapshot([{ ref: 'z', role: 'link', name: 'New page', depth: 0 }], { document: 'document-2' });
+  const moved = await workspace.perform({ owner }, opened.id, 'snapshot', {});
+  assert.equal(moved.sinceStale, true);
+  assert.deepEqual(moved.nodes.map(node => node.ref), ['z'], 'a stale base returns the full tree');
+});
+
+test('a default delta keeps frame information for nodes from another frame', async () => {
+  const { workspace, bridge, now } = fixture();
+  const opened = await workspace.open(owner, { url: 'https://fixture.test/one', name: '轮次', new_round: true }, now());
+  bridge.snapshot([
+    { ref: 'a', role: 'link', name: 'Top', depth: 0, frame: 'frame-top' },
+    { ref: 'b', role: 'link', name: 'Child', depth: 0, frame: 'frame-child' }
+  ], { selectedFrame: 'frame-top' });
+  await workspace.perform({ owner }, opened.id, 'snapshot', {});
+  await workspace.perform({ owner }, opened.id, 'click', { ref: 'b' });
+  bridge.snapshot([
+    { ref: 'a', role: 'link', name: 'Top', depth: 0, frame: 'frame-top' },
+    { ref: 'b', role: 'link', name: 'Child', depth: 0, frame: 'frame-child', disabled: true }
+  ], { selectedFrame: 'frame-top' });
+  const delta = await workspace.perform({ owner }, opened.id, 'snapshot', {});
+  assert.equal(delta.delta, true);
+  assert.deepEqual(delta.changed.map(node => [node.ref, node.frame]), [['b', 'frame-child']]);
+});
+
+test('for_each matches items right after an action', async () => {
+  const { workspace, bridge, now } = fixture();
+  const opened = await workspace.open(owner, { url: 'https://fixture.test/one', name: '轮次', new_round: true }, now());
+  bridge.snapshot([{ ref: 'a', role: 'button', name: 'One', depth: 0 }]);
+  await workspace.perform({ owner }, opened.id, 'snapshot', {});
+  await workspace.perform({ owner }, opened.id, 'click', { ref: 'a' });
+  bridge.snapshot([
+    { ref: 'a', role: 'button', name: 'One', depth: 0 },
+    { ref: 'b', role: 'button', name: 'Two', depth: 0 }
+  ]);
+  const call = (action, session, args) => workspace.perform({ owner }, session, action, args);
+  const outcome = await runSteps(call, opened.id, [
+    { action: 'for_each', args: { role: 'button', steps: [{ action: 'click' }] } }
+  ]);
+  assert.equal(outcome.ok, true);
+  assert.equal(outcome.results[0].result.completed, 2, 'for_each must not inherit the delta default');
 });
 
 // AC-13 / D3: every public URL exit redacts credentials, while the stored snapshot keeps the
