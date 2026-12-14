@@ -1038,7 +1038,7 @@ export function createWorkspace({
         error.details = { tier: 1, cooldownUntil: iso(limit), remainingMs: Math.max(0, limit - now()), retriesLeft: 0 };
         throw error;
       }
-      if (session.mode !== 'agent' && action !== 'handoff_restore') {
+      if (session.mode !== 'agent' && action !== 'handoff_restore' && action !== 'close') {
         if (action === 'handoff' && session.mode === 'human')
           return { mode: 'human', ...(existingRestore(session) || {}) };
         throw fail('The user has control; wait for them to click “交还 Agent” in the page dock, then take a fresh snapshot',
@@ -1202,7 +1202,14 @@ export function createWorkspace({
         archive.prune();
       } else {
         const session = archive.get(event.session);
-        if (!session || session.mode === 'closed' || !['agent', 'human', 'closed'].includes(event.mode)) return;
+        if (!session || session.mode === 'closed') return;
+        // The extension lost its debugger without the person taking the tab; keep the mode
+        // and record why, so the agent reads a real error instead of a silent handoff.
+        if (event.debugger?.detached) {
+          archive.log(session, 'debugger_detached', String(event.debugger.detached));
+          return;
+        }
+        if (!['agent', 'human', 'closed'].includes(event.mode)) return;
         session.mode = event.mode;
         // The extension only reports this when Chrome removed the tab; host-initiated closes
         // record their own reason in closeSession.

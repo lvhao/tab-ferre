@@ -203,14 +203,14 @@ test('close_many reports hard failures and treats already-closed tabs as skipped
   assert.equal(bridge.calls.filter(call => call.action === 'close').length, 2);
 });
 
-test('close_many can attempt a human-held tab and reports HUMAN_CONTROL', async () => {
+test('close_many can close a human-held tab when keep-human is off', async () => {
   const { workspace, now } = fixture();
   const ids = await seed(workspace, 1, now);
   workspace.bridgeEvent({ type: 'event', session: ids[0], mode: 'human' });
   const result = await workspace.closeMany({ owner }, { sessions: ids, keepHuman: false });
-  assert.equal(result.ok, false);
-  assert.equal(result.failed, 1);
-  assert.equal(result.results[0].code, 'HUMAN_CONTROL');
+  assert.equal(result.ok, true);
+  assert.equal(result.closed, 1);
+  assert.equal((await workspace.inspect({ owner }, ids[0])).mode, 'closed');
 });
 
 test('read_many retries DOCUMENT_LOADING with a bounded wait', async () => {

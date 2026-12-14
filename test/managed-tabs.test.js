@@ -362,23 +362,59 @@ test('disconnect drains the in-flight action and refuses writes still waiting in
   await assert.rejects(switchMode(tabs,host,browserTab,'first','human'),/offline/);
 });
 
-test('debugger detachment rejects queued navigation and invalidates the previous control period', async context => {
+test('an external debugger detach keeps the session with the agent', async context => {
   const { tabs,browserTab,host,events } = await fixture(context);
   const old = field(await tabs.execute('first','snapshot'));
   const held = browserTab.cdp.pauseAction('fill');
   const filling = tabs.execute('first','fill',{ ref:old,text:'In flight' });
   await held.entered;
-  const rejected = assert.rejects(tabs.execute('first','navigate',{ url:'https://fixture.test/queued' }),/Human has control/);
   await host.chrome.debugger.detach({ tabId:browserTab.id });
   held.release();
-  await Promise.all([filling,rejected]);
-  await until(() => events.some(event => event.session === 'first' && event.mode === 'human'));
-  assert.equal(browserTab.url,'https://fixture.test/');
-  assert.deepEqual(await tabs.inventory(),[{ id:'first',mode:'human' }]);
-  await assert.rejects(tabs.execute('first','snapshot'),/Human has control/);
-  await switchMode(tabs,host,browserTab,'first','human');
+  // Losing the debugger is not the person taking the tab: the action still lands, the session
+  // stays with the agent, and the detach is reported instead of silently changing hands.
+  assert.equal((await filling).ok, true);
+  await until(() => events.some(event => event.debugger?.detached === 'canceled_by_user'));
+  assert.equal(events.some(event => event.mode === 'human'), false);
+  assert.deepEqual(await tabs.inventory(),[{ id:'first',mode:'agent' }]);
+  assert.equal(host.attached.size,0);
+  // The next action that needs the debugger re-attaches by itself.
+  assert.ok((await tabs.execute('first','screenshot',{ format:'png' })).data);
+  assert.equal(host.attached.size,1);
+});
+
+test('an action that loses the debugger mid-flight reports the reason and keeps the session', async context => {
+  const { tabs,browserTab,host,events } = await fixture(context);
+  const old = field(await tabs.execute('first','snapshot'));
+  const send = host.chrome.debugger.sendCommand;
+  host.chrome.debugger.sendCommand = async (target, method, args) => {
+    if (method === 'Page.captureScreenshot') {
+      host.chrome.debugger.sendCommand = send;
+      await host.chrome.debugger.detach({ tabId:target.tabId });
+      throw new Error(`Debugger is not attached to the tab with id: ${target.tabId}`);
+    }
+    return send(target, method, args);
+  };
+  await assert.rejects(tabs.execute('first','screenshot',{ format:'png' }), error => {
+    assert.equal(error.code, 'DEBUGGER_DETACHED');
+    assert.equal(error.details?.reason, 'canceled_by_user');
+    return true;
+  });
+  assert.equal(events.some(event => event.mode === 'human'), false);
+  assert.deepEqual(await tabs.inventory(),[{ id:'first',mode:'agent' }]);
+  // The retry re-attaches; refs minted before the detach belong to the page the old attachment
+  // was driving, so they are stale rather than silently reused.
   await assert.rejects(tabs.execute('first','fill',{ ref:old,text:'Old' }),/Stale/);
-  assert.notEqual(field(await tabs.execute('first','snapshot')),old);
+  assert.equal(host.attached.size,1);
+  assert.ok((await tabs.execute('first','screenshot',{ format:'png' })).data);
+});
+
+test('a human-held tab can still be closed', async context => {
+  const { tabs,host } = await fixture(context);
+  await tabs.execute('first','handoff');
+  assert.deepEqual(await tabs.inventory(),[{ id:'first',mode:'human' }]);
+  assert.deepEqual(await tabs.execute('first','close'),{ mode:'closed' });
+  assert.deepEqual(await tabs.inventory(),[]);
+  assert.equal(host.attached.size,0);
 });
 
 test('temporary external redirects preserve agent control and recover on returning to the session origin', async context => {
