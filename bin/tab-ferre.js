@@ -8,6 +8,7 @@ import { installedDir } from '../src/installation.js';
 import { dependenciesInstalled, installDependencies } from '../src/runtime.js';
 import { validateAction } from '../src/actions.js';
 import { runSteps } from '../src/batch.js';
+import { serializeResult } from '../src/cli-output.js';
 import { doctor } from '../src/doctor.js';
 import { setupReport, updateReport, doctorReport, uninstallReport } from '../src/report.js';
 import { createRunStore, runRetentionMs } from '../src/workflow.js';
@@ -540,7 +541,7 @@ async function main() {
 
 try {
   const result = await main();
-  if (result !== undefined) console.log(typeof result === 'string' ? result : JSON.stringify(result, null, 2));
+  if (result !== undefined) console.log(serializeResult(result, process.stdout));
 } catch (error) {
   if (args.includes('--json') || args.includes('--json=true'))
     console.log(JSON.stringify({
