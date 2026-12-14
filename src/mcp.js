@@ -70,7 +70,7 @@ const helpTool = tool('help',
 export const allTools = [
   helpTool,
   tool('open',
-    'Open a background tab for the current user request. On the first open pass name = a short task description (max 24 characters) of the user\'s overall intent and new_round=true; later opens join the same round and Chrome group. A round is one user request, never a subtask.',
+    'Open a background tab for this user request. On the first open pass name = a short task description (max 24 characters) of overall intent and new_round=true; later opens join the same round and group. A round is one request, never a subtask.',
     { url: inputs.navigate.url, name: roundNameSpec, new_round: { ...newRoundSpec, optional: true } },
     'Open a background tab for the current user request. A round is one user request: on the first open pass name = a short task description (24 characters or fewer) of the user\'s overall intent and new_round=true; every further open in the same request joins the same round and Chrome tab group automatically. Write what the person wants done, never an identifier: no site host, account or project name, session id, test string, or bare token such as "example.com", "msg-12-12" or "dalas". Good names read like "比三款降噪耳机价格" or "book a dentist appointment". Do not use a subtask name. When the request is fully handled, call tab_ferre_round_end once before your final response.'
   ),
