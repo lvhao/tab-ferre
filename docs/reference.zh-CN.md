@@ -28,7 +28,7 @@ README 讲定位与快速开始；安装、修复、升级与卸载见 [INSTALL.
 | Agent 遇到登录、验证码或需确认的写入 | 检测到挑战时按等级处理：限流把标签留给 Agent（15 分钟冷却、允许重试一次），其余情况自动把标签交给用户；登录或需确认的写入调用 `handoff SESSION`。不拉起窗口，等待用户 |
 | 用户主动接管 | 在 Chrome 标签栏展开本轮的 `✨️` 分组并切到目标标签，点击页面边缘浮动入口中的「人工接管」 |
 | 用户交还 | 在页面边缘点「交还 Agent」。随后 Agent 重新获取快照 |
-| 结束 | `round-end` 结束当前轮：关闭本轮 Agent 标签并移除分组，人工接管的标签只解除分组、不关闭；`close SESSION` 关闭单个标签；`close` 关闭当前 owner 的全部 Agent 标签；用户也可直接在 Chrome 关闭标签 |
+| 结束 | `round-end` 结束当前轮：关闭本轮 Agent 标签并移除分组，人工接管的标签只解除分组、不关闭；`close SESSION` 关闭单个标签，包括人工接管的标签：关闭属于清理，不受人工控制拦截；`close` 关闭当前 owner 的全部 Agent 标签；用户也可直接在 Chrome 关闭标签 |
 | 卸载 | `uninstall [--json] [--keep-state]`：移除 native host、扩展目录、skill 和检测到的 MCP 客户端中的 `tab-ferre` 条目；有活动任务时返回 `UPDATE_BUSY`。之后仍需在 `chrome://extensions` 移除扩展并重启 Chrome |
 
 `run` 的步骤里可以使用 `for_each` 一次处理一组列表项：先按 `selector`（可选，限定列表容器）取一次快照，用 `role`/`name` 匹配条目（`exact` 默认关闭，按不区分大小写的子串匹配，`*` 是通配符），然后对每一条执行内层 `steps`，并把条目 ref 注入内层未写 `ref` 的 selector 动作。`skip`/`limit` 用于分片，单次最多 20 项、10 步/项、100 个内层动作；首个失败即停，返回已完成条目和失败条目。内层动作仍走正常执行路径，高危站点照旧拟人，批处理不会改变单次输入的节奏特征。
@@ -528,7 +528,7 @@ steps:
 - **AX 边界**：从 Chrome 原生无障碍树提取文档语义，包括角色、名称和控件状态；快照默认不批量导出控件的 `value` 字段，显式 `get value` 仍拒绝密码、OTP 和支付字段。引用与 frame、文档、控制周期及浏览器节点绑定；跨导航、交还控制权、节点替换或可操作语义变化后重新取快照。支持可访问 iframe、常见原生控件、关联标签及开放 Shadow DOM；关闭的 Shadow DOM、画布和无法由 CDP 访问的 frame 请人工处理。每次快照最多 600 个条目，截断时返回 `truncated`。需要 Chrome 允许通过扩展 debugger 使用 `Accessibility`、`Runtime`、`Page`、`Input` 和 `Emulation` 域；协议调用失败时明确报错。
 - **对话框与诊断**：`alert` 与 `beforeunload` 自动接受以避免阻塞；`confirm` 和 `prompt` 可通过 `dialog` 检查、接受或取消。console 与未捕获错误保留有界历史。网络请求体、HAR、trace 和 profiler 不属于核心浏览接口。
 - **数据留存**：macOS/Linux 上状态根目录 `~/.tab-ferre` 为 `0700`，凭据、状态与截图文件为 `0600`；Windows 上这些文件继承用户配置目录的 ACL。动作日志不保存填入的参数，但**标题和 AX 名称本身可能包含敏感信息**。每会话保留最近 300 条动作；活动会话默认全局上限为 20（随每轮上限推导），已关闭归档最多保留 20 个。不会把动作日志上传到远程服务。清理某一归档：先关闭标签，再删除 `sessions/` 下对应 ID 的目录。
-- **断线与恢复**：扩展断线或 debugger 分离时退回人工控制，不自动重放命令；重连后使用扩展持有的标签映射对账。单条命令超时只让该命令失败，不会断开扩展连接；扩展在服务重启或网络中断后自动重连。离线时 `inspect` 可能返回最近状态。Chrome 重启使会话内绑定失效，服务不会认领通过历史记录恢复的普通标签。不要在控制台调试标签的同时让 Agent 操作。
+- **断线与恢复**：扩展断线时退回人工控制，不自动重放命令；重连后使用扩展持有的标签映射对账。debugger 分离不算人工接管：Chrome 可能自行断开，会话仍归 Agent，下一条动作会重新 attach；动作执行中丢掉 debugger 时返回 `DEBUGGER_DETACHED` 与 `details.reason`（`inspect` 中另记一条 `debugger_detached`），旧引用视为失效。单条命令超时只让该命令失败，不会断开扩展连接；扩展在服务重启或网络中断后自动重连。离线时 `inspect` 可能返回最近状态。Chrome 重启使会话内绑定失效，服务不会认领通过历史记录恢复的普通标签。不要在控制台调试标签的同时让 Agent 操作。
 - **协议门**：host 与扩展协商协议号（当前 `2`）。host 从 `package.json` 的 `tabFerre.protocol` 读取（`src/config.js`）；扩展唯一的字面量在 `extension/protocol.js`，测试断言两者相等。同一协议内发行版本号可以不同。任何混用都会被明确拒绝：0.2.0 扩展（协议 1）会收到 `incompatible {code: "VERSION_MISMATCH", protocol: 2, received: 1}` 且永远收不到 `ready`；0.2.0 客户端除 `status` 外的每个 action 都返回 `503 VERSION_MISMATCH` 与 `details {expected: 2, received: 1}`。`status` 仍会应答，并新增 `hostVersion`/`hostProtocol` 与 `extensionProtocol` 并列，被拒的一方能看到双方版本。被拒后扩展保持离线、不忙轮询；重载（开发版）或更新（商店版）扩展后才会重新握手。
 - **跨协议升级**：自动更新不会跨协议（`src/update.js` 拒绝协议不同的 release）。升级方式是运行 `npx -y tab-ferre@latest setup --json`：0.3.0 安装器通过一次性的 protocol-1 `maintenance` 预留停掉 0.2.0 host（begin、commit、abort 全程复用协议 1；不涉及其他 action，也不放宽 host），激活新运行时，然后返回 `state: "needs_human"` 与 `RELOAD_UNPACKED_EXTENSION`（开发版）或 `UPDATE_STORE_EXTENSION`（商店版），因为仍在运行的旧扩展会被拒绝。重载扩展后再运行 `doctor`。该回退在 0.4.0 移除。
 - **无状态迁移**：0.2.0 的 `sessions/*/state.json` 原样加载（字段集一致，新增字段可选）；inventory 对账把旧记录转为 `closed`，不重写任何文件。0.2.0 没有 `runs/` artifact。重载扩展会清空 Chrome 的会话标签绑定，因此升级前打开的会话都会变 `closed`，需要重新 `open`。
