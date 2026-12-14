@@ -61,10 +61,10 @@ const args = {
 test('AC-4.1 the tool list meets the full and core byte budgets', () => {
   const full = JSON.stringify(toolList('full')).length;
   const core = JSON.stringify(toolList('core')).length;
-  // T5 adds two login tools (~750 bytes) and T6 one restore tool (~230); keep the ceiling
-  // close so list growth stays visible.
+  // T5 adds two login tools (~750 bytes), T6 one restore tool (~230) and the dialog fix
+  // (~250); keep the ceiling close so list growth stays visible.
   assert.ok(full <= 22500, `full tool list is ${full} bytes (limit 22500)`);
-  assert.ok(core <= 17500, `core tool list is ${core} bytes (limit 17500)`);
+  assert.ok(core <= 18000, `core tool list is ${core} bytes (limit 18000)`);
 });
 
 test('AC-4.2 summaries stay short and details carry the long text', () => {
@@ -171,12 +171,23 @@ test('the core profile keeps help and is a strict subset of full', () => {
   const full = toolList('full');
   assert.equal(core[0].name, 'tab_ferre_help');
   assert.equal(full[0].name, 'tab_ferre_help');
-  assert.equal(core.length, 44);
+  assert.equal(core.length, 45);
   assert.ok(core.some(item => item.name === 'tab_ferre_run'));
   assert.ok(core.some(item => item.name === 'tab_ferre_workflow'));
+  assert.ok(core.some(item => item.name === 'tab_ferre_dialog'));
   assert.ok(!core.some(item => item.name === 'tab_ferre_pdf'));
   assert.ok(core.every(item => full.some(other => other.name === item.name)));
   assert.deepEqual(Object.keys(inputs).length, 43);
+});
+
+test('the core profile can accept and dismiss a dialog without the full profile', async () => {
+  const core = new Set(toolList('core').map(tool => tool.name));
+  for (const action of ['accept', 'dismiss']) {
+    const { calls, invoke } = stub();
+    const response = await callTool(core, invoke, 'tab_ferre_dialog', { session: id, action });
+    assert.ok(!response.isError, `${action} failed: ${response.content[0].text}`);
+    assert.deepEqual(calls, [{ action: 'dialog', session: id, args: { action } }]);
+  }
 });
 
 test('CHALLENGE and HANDOFF_STALE details cross the MCP boundary redacted, never dropped', async () => {

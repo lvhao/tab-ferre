@@ -138,9 +138,11 @@ export const allTools = [
     'Manage the local credential vault at $TAB_FERRE_HOME/auth (directory 0700, files 0600). grant takes an exact http(s) origin (scheme, host and port; no path, query, fragment or userinfo), username, secret, optional label and ttlSeconds (60-3600, default 900), encrypts the secret with AES-256-GCM and stores the 32-byte master key in the system keychain (macOS security, Linux secret-tool). One effective grant per origin and 20 overall; the same origin+username replaces the previous grant. list returns metadata only, sorted by expiresAt. revoke takes grantId or origin. status reports backend, vaultReady, grantCount and auditPath, and returns vaultReady=false instead of throwing when the backend is unavailable. The secret is never returned; errors use AUTH_BACKEND_UNAVAILABLE, AUTH_PERMISSIONS, AUTH_LIMIT, AUTH_GRANT_MISSING, AUTH_GRANT_EXPIRED and INVALID_ARGS. Windows is not supported in v1.'
   )
 ];
-// Core keeps the everyday navigation, observation, form and round tools. Niche surfaces
-// (pointer primitives, iframe frames, keep-live, emulation, dialogs, diagnostics, PDF) stay in `full`.
-const coreNames = new Set(['help','open','round_end','list','inspect','run','snapshot','read','get','is','wait','find','click','dblclick','fill','secret_fill','login','login_result','type','press','hover','focus','check','uncheck','select','scroll','scrollintoview','navigate','back','forward','reload','screenshot','handoff','handoff_restore','close','skills','run_skill','auth']
+// Core keeps the everyday navigation, observation, form and round tools, plus `dialog`: a
+// pending confirm/prompt blocks the tab, so a core-only client needs an escape hatch.
+// Niche surfaces (pointer primitives, iframe frames, keep-live, emulation, diagnostics, PDF)
+// stay in `full`.
+const coreNames = new Set(['help','open','round_end','list','inspect','run','snapshot','read','get','is','wait','find','click','dblclick','fill','secret_fill','login','login_result','type','press','hover','focus','check','uncheck','select','scroll','scrollintoview','navigate','back','forward','reload','screenshot','handoff','handoff_restore','dialog','close','skills','run_skill','auth']
   .map(name => `tab_ferre_${name}`));
 coreNames.add('tab_ferre_extract');
 // Multi-tab work stays one tool call, so the batch primitives belong to the core surface.
