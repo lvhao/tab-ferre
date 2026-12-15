@@ -1052,6 +1052,23 @@ export class ManagedTabs {
     try { return await work(); }
     finally { await this.#message(entry, 'input-end', { input }, true).catch(() => {}); }
   }
+  // A renderer blocked on a JavaScript dialog cannot answer the CDP or page message an
+  // action is waiting for; race the work against the dialog event so the action reports the
+  // dialog at once instead of running out the command deadline.
+  async #raceDialog(entry, work) {
+    if (entry.dialog) throw dialogOpened;
+    const waiters = entry.dialogWaiters ||= new Set();
+    let watcher;
+    const opened = new Promise((_, reject) => {
+      watcher = () => reject(dialogOpened);
+      waiters.add(watcher);
+    });
+    try { return await Promise.race([work(), opened]); }
+    finally { if (watcher) waiters.delete(watcher); }
+  }
+  #dialogOutcome(identity) {
+    return { settled:false, document: identity?.document ?? null, readyState:null, dialog:true };
+  }
   // Apply one keep-live mode to an already attached tab. This never attaches: idle applies
   // must not turn a plain throttled open into a debugger session. Strict applies surface
   // failures so keep_live can roll back; best-effort applies swallow them.
@@ -1822,7 +1839,17 @@ export class ManagedTabs {
     if (action === 'extract') { const page = await this.#page(entry); this.#dispatch(id); return page.extract(identity, args); }
     if (action === 'get') { const page = await this.#page(entry); this.#dispatch(id); return page.get(identity, args); }
     if (action === 'is') { const page = await this.#page(entry); this.#dispatch(id); return page.is(identity, args); }
-    if (action === 'find') return this.#withInput(entry, () => { this.#dispatch(id); return this.#find(entry, identity, args); });
+    if (action === 'find') {
+      try {
+        return await this.#withInput(entry, () => {
+          this.#dispatch(id);
+          return this.#raceDialog(entry, () => this.#find(entry, identity, args));
+        });
+      } catch (error) {
+        if (error === dialogOpened) return this.#dialogOutcome(identity);
+        throw error;
+      }
+    }
     if (action === 'press') {
       await this.#page(entry);
       // Enter can submit a form or follow a focused link, which may start a download; record the
@@ -1830,23 +1857,56 @@ export class ManagedTabs {
       const cause = pressesEnter(args.key)
         ? this.#recordDownloadCause(entry, { url: await this.#tabUrl(entry) }) : null;
       try {
-        const result = await this.#withInput(entry, () => { this.#dispatch(id); return this.#inputs(entry).press(args.key, { natural: isHighRisk(entry.origin) }); });
+        const result = await this.#withInput(entry, () => {
+          this.#dispatch(id);
+          return this.#raceDialog(entry, () => this.#inputs(entry).press(args.key, { natural: isHighRisk(entry.origin) }));
+        });
         return args.settle === false ? result : { ...result, ...(await this.#settle(entry, identity.document, args)) };
       } catch (error) {
         if (cause) this.#dropDownloadCause(entry, cause);
+        if (error === dialogOpened) return this.#dialogOutcome(identity);
         throw error;
       }
     }
     if (action === 'keyboard') {
       await this.#page(entry);
-      const result = await this.#withInput(entry, () => { this.#dispatch(id); return this.#keyboard(entry, args); });
-      return args.settle === false ? result : { ...result, ...(await this.#settle(entry, identity.document, args)) };
+      try {
+        const result = await this.#withInput(entry, () => {
+          this.#dispatch(id);
+          return this.#raceDialog(entry, () => this.#keyboard(entry, args));
+        });
+        return args.settle === false ? result : { ...result, ...(await this.#settle(entry, identity.document, args)) };
+      } catch (error) {
+        if (error === dialogOpened) return this.#dialogOutcome(identity);
+        throw error;
+      }
     }
-    if (action === 'mouse') { await this.#page(entry); return this.#withInput(entry, () => { this.#dispatch(id); return this.#mouse(entry, args); }); }
+    if (action === 'mouse') {
+      await this.#page(entry);
+      try {
+        return await this.#withInput(entry, () => {
+          this.#dispatch(id);
+          return this.#raceDialog(entry, () => this.#mouse(entry, args));
+        });
+      } catch (error) {
+        if (error === dialogOpened) return this.#dialogOutcome(identity);
+        throw error;
+      }
+    }
     if (action === 'set') { this.#dispatch(id); return this.#set(entry, args); }
     if (action === 'pdf') { await this.#page(entry); this.#dispatch(id); return this.#pdf(entry, identity); }
     if (action === 'screenshot') { await this.#page(entry); this.#dispatch(id); return this.#capture(entry, identity, args); }
-    if (action === 'scroll') return this.#withInput(entry, () => { this.#dispatch(id); return this.#scroll(entry, args); });
+    if (action === 'scroll') {
+      try {
+        return await this.#withInput(entry, () => {
+          this.#dispatch(id);
+          return this.#raceDialog(entry, () => this.#scroll(entry, args));
+        });
+      } catch (error) {
+        if (error === dialogOpened) return this.#dialogOutcome(identity);
+        throw error;
+      }
+    }
     const page = await this.#page(entry);
     if (action === 'login') { this.#dispatch(id); return page.login(identity); }
     if (action === 'login_state') { this.#dispatch(id); return page.loginState(identity, args); }
@@ -1905,12 +1965,17 @@ export class ManagedTabs {
       cause = this.#recordDownloadCause(entry, { href, url: await this.#tabUrl(entry) });
     }
     try {
-      const result = action === 'click'
-        ? await this.#withInput(entry, () => { this.#dispatch(id); return this.#withoutControls(entry, identity, () => page.act(identity, action, args, { settle })); })
-        : await this.#withInput(entry, () => { this.#dispatch(id); return page.act(identity, action, args, { settle }); });
+      const act = () => this.#withInput(entry, () => {
+        this.#dispatch(id);
+        return this.#raceDialog(entry, () => action === 'click'
+          ? this.#withoutControls(entry, identity, () => page.act(identity, action, args, { settle }))
+          : page.act(identity, action, args, { settle }));
+      });
+      const result = await act();
       return settle ? { ...result, ...(await this.#settle(entry, identity.document, args)) } : result;
     } catch (error) {
       if (cause) this.#dropDownloadCause(entry, cause);
+      if (error === dialogOpened) return this.#dialogOutcome(identity);
       throw error;
     }
   }

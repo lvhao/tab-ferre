@@ -1092,7 +1092,7 @@ test('settle: waits on page events instead of polling on a fixed cadence', async
   assert.equal(clicked.document, snapshot.document);
   // loadingFinished wakes the loop; settle then waits out the 500ms quiet window, not the timeout.
   const elapsed = Date.now() - finished;
-  assert.ok(elapsed >= 450 && elapsed < 1_200, `settle finished ${elapsed}ms after loadingFinished`);
+  assert.ok(elapsed >= 450 && elapsed < 700, `settle finished ${elapsed}ms after loadingFinished`);
 });
 
 test('settle: console output during settle does not hold the page open', async context => {
@@ -1120,6 +1120,40 @@ test('settle: a JavaScript dialog reports the page as unstable instead of hangin
   assert.equal(clicked.settled, false);
   assert.equal(clicked.dialog, true);
   assert.ok(Date.now() - started < 1_000, `dialog settle took ${Date.now() - started}ms`);
+  host.chrome.debugger.onEvent.fire({ tabId:browserTab.id }, 'Page.javascriptDialogClosed', { result:false });
+  browserTab.dom.window.document.querySelector('button').onclick = null;
+});
+
+test('settle: a dialog that opens before the action returns reports unstable instead of timing out', async context => {
+  const { tabs,host,browserTab } = await fixture(context);
+  const snapshot = await tabs.execute('first','snapshot');
+  const sendCommand = host.chrome.debugger.sendCommand;
+  const sendMessage = host.chrome.tabs.sendMessage;
+  let blocked = false;
+  host.chrome.debugger.sendCommand = async (...params) => {
+    const [, method, args] = params;
+    if (blocked && method.startsWith('Runtime.')) return new Promise(() => {});
+    if (method === 'Input.dispatchMouseEvent' && args?.type === 'mouseReleased') {
+      blocked = true;
+      host.chrome.debugger.onEvent.fire({ tabId:browserTab.id },
+        'Page.javascriptDialogOpening', { type:'confirm', message:'Continue?' });
+      return {};
+    }
+    return sendCommand(...params);
+  };
+  host.chrome.tabs.sendMessage = async (...params) => {
+    if (blocked && params[1]?.action === 'document') return new Promise(() => {});
+    return sendMessage(...params);
+  };
+  context.after(() => {
+    host.chrome.debugger.sendCommand = sendCommand;
+    host.chrome.tabs.sendMessage = sendMessage;
+  });
+  const started = Date.now();
+  const clicked = await tabs.execute('first','click',{ ref:buttonRef(snapshot), settleTimeout:3_000 });
+  assert.equal(clicked.settled, false);
+  assert.equal(clicked.dialog, true);
+  assert.ok(Date.now() - started < 1_000, `dialog during act took ${Date.now() - started}ms`);
   host.chrome.debugger.onEvent.fire({ tabId:browserTab.id }, 'Page.javascriptDialogClosed', { result:false });
   browserTab.dom.window.document.querySelector('button').onclick = null;
 });
