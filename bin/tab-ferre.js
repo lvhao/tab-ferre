@@ -30,10 +30,10 @@ A lightweight MCP plugin that ferries agent commands to concurrent browser tabs.
   tab-ferre read SESSION | get SESSION KIND [REF|SELECTOR] [--attr NAME]
   tab-ferre extract SESSION ROOT --fields JSON [--limit N] [--frames all|top] [--required LIST]
   tab-ferre is SESSION visible|enabled|checked REF
-  tab-ferre find SESSION BY VALUE ACTION [TEXT] [--exact] [--name NAME]
+  tab-ferre find SESSION BY VALUE ACTION [TEXT] [--exact] [--name NAME] [--confirm-token TOKEN]
   tab-ferre wait SESSION time|text|url|load|ref [VALUE] [--state STATE] [--timeout MS]
-  tab-ferre click SESSION REF [--button left|right|middle] [--modifiers LIST] [--new-tab] [--humanize=false] [--settle=false] [--settle-timeout MS]
-  tab-ferre tap|dblclick SESSION REF | type SESSION REF TEXT [--humanize[=false]] | fill SESSION REF TEXT [--humanize]  (all accept --settle=false [--settle-timeout MS])
+  tab-ferre click SESSION REF [--button left|right|middle] [--modifiers LIST] [--new-tab] [--humanize=false] [--settle=false] [--settle-timeout MS] [--confirm-token TOKEN]
+  tab-ferre tap|dblclick SESSION REF [--confirm-token TOKEN] | type SESSION REF TEXT [--humanize[=false]] | fill SESSION REF TEXT [--humanize]  (all accept --settle=false [--settle-timeout MS])
   tab-ferre press SESSION KEY | keyboard SESSION type|inserttext TEXT [--humanize=false] [--settle=false]
   tab-ferre hover|check|uncheck SESSION REF [--humanize=false] | focus|scrollintoview SESSION REF
   tab-ferre select SESSION REF VALUE... [--settle=false] | scroll SESSION DY [DX] [--humanize=false]
@@ -377,7 +377,8 @@ async function main() {
       by, value, action: findAction,
       ...(text !== undefined ? { text } : {}),
       ...(values.exact ? { exact: true } : {}),
-      ...(values.name !== undefined ? { name: values.name } : {})
+      ...(values.name !== undefined ? { name: values.name } : {}),
+      ...(values['confirm-token'] !== undefined ? { confirmToken: values['confirm-token'] } : {})
     });
   }
   if (command === 'wait') {
@@ -400,6 +401,7 @@ async function main() {
       ...(values.modifiers ? { modifiers: values.modifiers } : {}),
       ...(values['new-tab'] ? { new_tab: true } : {}),
       ...(values.humanize !== undefined ? { humanize: values.humanize } : {}),
+      ...(values['confirm-token'] !== undefined ? { confirmToken: values['confirm-token'] } : {}),
       ...settling(values)
     });
   }
@@ -409,6 +411,8 @@ async function main() {
     return action(call, command, positional[0], {
       ref: positional[1],
       ...(values.humanize !== undefined ? { humanize: values.humanize } : {}),
+      ...(['tap', 'dblclick'].includes(command) && values['confirm-token'] !== undefined
+        ? { confirmToken: values['confirm-token'] } : {}),
       ...(command === 'hover' ? {} : settling(values))
     });
   }

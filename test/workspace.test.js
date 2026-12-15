@@ -1061,6 +1061,22 @@ test('high-risk clicks require confirmation before dispatching', async () => {
   assert.equal(bridge.calls.length, before + 3, 'ordinary clicks and non-actionable text are not gated');
 });
 
+test('high-risk wording covers documented top-up, cancellation and case variants', async () => {
+  const { workspace, bridge, now } = fixture();
+  const opened = await workspace.open(owner, { url: 'https://fixture.test/one', name: '轮次', new_round: true }, now());
+  const names = ['Top up', 'Top-up', 'Cancel account', 'Cancel-account', 'DeleteAccount', 'delete_account'];
+  bridge.snapshot(names.map((name, index) => ({ ref: `r${index}`, role: 'button', name, depth: 0 })));
+  await workspace.perform({ owner }, opened.id, 'snapshot', {});
+  for (const [index, name] of names.entries()) {
+    const ref = `r${index}`;
+    const gate = await workspace.perform({ owner }, opened.id, 'click', { ref });
+    assert.equal(gate.status, 'confirmation_required', `${name} must be gated`);
+    assert.equal(gate.target, name);
+    const done = await workspace.perform({ owner }, opened.id, 'click', { ref, confirmToken: gate.confirmationToken });
+    assert.equal(done.ok, true);
+  }
+});
+
 test('confirmation tokens are single use, bound to the target and expire', async () => {
   const { workspace, bridge, now, advance } = fixture();
   const opened = await workspace.open(owner, { url: 'https://fixture.test/one', name: '轮次', new_round: true }, now());
@@ -1105,4 +1121,19 @@ test('find with action click is gated on high-risk locators too', async () => {
   });
   assert.equal(normal.ok, true);
   assert.equal(bridge.calls.at(-1).action, 'find');
+});
+
+test('find with a high-risk locator value is gated even without a name', async () => {
+  const { workspace, bridge, now } = fixture();
+  const opened = await workspace.open(owner, { url: 'https://fixture.test/one', name: '轮次', new_round: true }, now());
+  const gate = await workspace.perform({ owner }, opened.id, 'find', {
+    by: 'text', value: '立即支付', action: 'click'
+  });
+  assert.equal(gate.status, 'confirmation_required');
+  assert.equal(gate.target, '立即支付');
+  const done = await workspace.perform({ owner }, opened.id, 'find', {
+    by: 'text', value: '立即支付', action: 'click', confirmToken: gate.confirmationToken
+  });
+  assert.equal(done.ok, true);
+  assert.equal(bridge.calls.at(-1).args.value, '立即支付');
 });

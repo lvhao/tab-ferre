@@ -183,10 +183,17 @@ export function createWorkspace({
   const confirmTokens = new Map(), confirmTtlMs = 90_000;
   const confirmActions = new Set(['click', 'tap', 'dblclick']);
   const confirmRoles = new Set(['button', 'link', 'menuitem', 'menuitemcheckbox', 'menuitemradio', 'tab', 'checkbox', 'radio', 'switch', 'option']);
-  const highRiskTarget = /支付|付款|提交订单|下单|购买|结算|删除|注销|清空|发布|提交|转账|提现|充值|退订|解绑|\b(?:pay|payment|checkout|purchase|buy|delete|publish|submit|transfer|withdraw|deposit|unsubscribe)\b|\bplace order\b/i;
+  const highRiskTarget = /支付|付款|提交订单|下单|购买|结算|删除|注销|清空|发布|提交|转账|提现|充值|退订|解绑|\b(?:pay|payment|checkout|purchase|buy|delete|publish|submit|transfer|withdraw|deposit|unsubscribe|top up|cancel account|close account)\b|\bplace order\b/i;
   const highRiskName = value => {
     const name = String(value || '').normalize('NFKC').trim();
-    return name && highRiskTarget.test(name) ? name : null;
+    // Split camelCase, snake_case and hyphens so DeleteAccount and delete_account are
+    // recognized together with "Delete account" and "delete-account".
+    const words = name.replace(/([a-z0-9])([A-Z])/g, '$1 $2').replace(/[_-]+/g, ' ');
+    return name && highRiskTarget.test(words) ? name : null;
+  };
+  const dropConfirmTokens = sessionId => {
+    for (const [token, entry] of confirmTokens)
+      if (entry.sessionId === sessionId) confirmTokens.delete(token);
   };
   function confirmationGate(session, action, args) {
     const findClick = action === 'find' && args?.action === 'click';
@@ -194,7 +201,7 @@ export function createWorkspace({
     const { confirmToken, ...rest } = args || {};
     let target = null, role = null, bind = '';
     if (findClick) {
-      target = highRiskName(rest.name || rest.value);
+      target = highRiskName(rest.name) || highRiskName(rest.value);
       if (!target) return { args: rest };
       role = rest.by === 'role' ? rest.value : null;
       bind = `find|${rest.by}|${rest.value}|${rest.name || ''}`;
@@ -360,6 +367,7 @@ export function createWorkspace({
       session.autoCloseError = message;
       return false;
     } finally {
+      dropConfirmTokens(session.id);
       busy.delete(session.id);
     }
   }
