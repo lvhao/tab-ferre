@@ -46,7 +46,7 @@ A lightweight MCP plugin that ferries agent commands to concurrent browser tabs.
   tab-ferre dialog SESSION status|accept|dismiss [TEXT]
   tab-ferre console|errors SESSION [--clear]
   tab-ferre set SESSION viewport|device|geo|offline|media|headers|credentials ARGS...
-  tab-ferre handoff SESSION | handoff-restore SESSION TOKEN | close [SESSION] | round-end
+  tab-ferre handoff SESSION | interrupt SESSION | handoff-restore SESSION TOKEN | close [SESSION] | round-end
   tab-ferre safety status
   tab-ferre run SESSION FILE|- [--snapshot]
   tab-ferre read-many SESSION... [--concurrency N] [--max-chars N] [--no-text] [--fail-fast]
@@ -543,7 +543,7 @@ async function main() {
     else parsed = { setting, value: values.join(' ') };
     return action(call, command, session, parsed);
   }
-  if (command === 'handoff' || command === 'close') {
+  if (command === 'handoff' || command === 'interrupt' || command === 'close') {
     if (args.length !== 1) throw new Error('Expected SESSION');
     return action(call, command, args[0]);
   }

@@ -26,6 +26,13 @@ export class Command {
   // point may already have acted, so the host must not retry it automatically.
   get dispatched() { return this.#dispatched; }
   dispatch() { this.#dispatched = true; }
+  // Abort signal for waits that do not go through call(), such as settle's timers.
+  get signal() { return this.#controller.signal; }
+  // Stop a running command from outside its queue: the person asked for control, so the
+  // in-flight wait/settle unwinds immediately instead of holding the tab until its timeout.
+  interrupt(reason = new TabError(codes.INTERRUPTED, 'Interrupted: the tab was handed to the person')) {
+    this.#controller.abort(reason);
+  }
   async run(work) {
     const timer = setTimeout(() => this.#controller.abort(this.#error), this.#timeout);
     timer?.unref?.();

@@ -144,7 +144,7 @@ export const allTools = [
 // pending confirm/prompt blocks the tab, so a core-only client needs an escape hatch.
 // Niche surfaces (pointer primitives, iframe frames, keep-live, emulation, diagnostics, PDF)
 // stay in `full`.
-const coreNames = new Set(['help','open','round_end','list','inspect','run','snapshot','read','get','is','wait','find','click','dblclick','fill','secret_fill','login','login_result','type','press','hover','focus','check','uncheck','select','scroll','scrollintoview','navigate','back','forward','reload','screenshot','handoff','handoff_restore','dialog','close','skills','run_skill','auth']
+const coreNames = new Set(['help','open','round_end','list','inspect','run','snapshot','read','get','is','wait','find','click','dblclick','fill','secret_fill','login','login_result','type','press','hover','focus','check','uncheck','select','scroll','scrollintoview','navigate','back','forward','reload','screenshot','handoff','interrupt','handoff_restore','dialog','close','skills','run_skill','auth']
   .map(name => `tab_ferre_${name}`));
 coreNames.add('tab_ferre_extract');
 // Multi-tab work stays one tool call, so the batch primitives belong to the core surface.

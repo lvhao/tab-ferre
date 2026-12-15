@@ -184,6 +184,7 @@ export const inputs = {
     ['pass' + 'word']: optional({ type: 'string', maxLength: 4096 })
   },
   handoff: {},
+  interrupt: {},
   handoff_restore: { restoreToken: string },
   close: {}
 };
@@ -235,6 +236,7 @@ export const descriptions = {
   errors: 'Read or clear bounded uncaught page errors.',
   set: 'Apply safe viewport, device, geolocation, offline, media, header or HTTP credential emulation.',
   handoff: 'Yield to the human without focusing Chrome. Only the user can return control.',
+  interrupt: 'Abort the running command now and hand the tab to the person.',
   handoff_restore: 'Resume a handed-off tab with handoff\'s restoreToken. HANDOFF_STALE: expired, tab closed, origin changed, other session, or blocked.',
   close: 'Close this agent-controlled tab and retain its bounded recording.'
 };
@@ -281,10 +283,11 @@ export const details = {
   errors: 'Read or clear bounded uncaught page errors.',
   set: 'Apply safe viewport, device, geolocation, offline, media, header or HTTP credential emulation.',
   handoff: 'Yield to the human without focusing Chrome. Only the user can return control.',
+  interrupt: 'Abort the in-flight command (wait/settle/etc.) and hand the tab to the person immediately, without focusing Chrome. Works while another command is busy or the tab is already handed off; returns {mode, interrupted, tabId} plus restoreToken, and the title gets the ⏸ 需人工 prefix until restored. The interrupted command fails with INTERRUPTED instead of finishing.',
   handoff_restore: 'Take back a handed-off tab. The token is single-use, bound to this session, tab, origin and snapshot, expires after 600 seconds and does not survive a daemon restart; snapshot again after restoring. Failures are HANDOFF_STALE with details.reason = expired, tab_closed, origin_changed, session_mismatch or blocked (tier-3 challenge stop). A tier-2 challenge restore resumes agent control immediately once the challenge is gone.',
   close: 'Close this agent-controlled tab and retain its bounded recording.'
 };
-const skillExcluded = new Set(['tap', 'drag', 'mouse', 'screenshot', 'pdf', 'set', 'secret_fill', 'close']);
+const skillExcluded = new Set(['tap', 'drag', 'mouse', 'screenshot', 'pdf', 'set', 'secret_fill', 'close', 'interrupt']);
 export const skillActions = new Set(Object.keys(inputs).filter(name => !skillExcluded.has(name)));
 export const selectorActions = new Set([
   'click', 'dblclick', 'type', 'fill', 'hover', 'focus', 'check', 'uncheck', 'select', 'scrollintoview'
