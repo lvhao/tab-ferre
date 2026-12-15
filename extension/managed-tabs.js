@@ -110,6 +110,18 @@ const pressesEnter = key => String(key || '').split('+').at(-1) === 'Enter';
 // nothing the next snapshot reads, so settling after them only adds latency.
 const settleActions = new Set(['click','tap','dblclick','type','fill','check','uncheck','select','drag','press','keyboard','navigate','back','forward','reload']);
 const settleDefaults = { quiet:500, timeout:8_000, grace:250 };
+// CDP events that can change what settle is waiting for. Console and diagnostic events are
+// deliberately absent: logging does not make a page unstable. Network starts only move the
+// quiet deadline (the settle timer is recomputed), terminal network events wake the loop.
+const settleWakeEvents = new Set([
+  'Page.frameAttached', 'Page.frameDetached', 'Page.frameNavigated',
+  'Page.frameStartedLoading', 'Page.frameStoppedLoading', 'Page.navigatedWithinDocument',
+  'Page.domContentEventFired', 'Page.loadEventFired',
+  'Page.javascriptDialogOpening', 'Page.javascriptDialogClosed',
+  'Network.loadingFinished', 'Network.loadingFailed'
+]);
+// Sentinel rejection used to cut a hung page-state poll short when a JavaScript dialog opens.
+const dialogOpened = Object.freeze({ dialog:true });
 // A navigation that commits and then stops without Page.frameStoppedLoading (cancelled, crashed
 // renderer) must not disable settling for the rest of the session; past this age it stops counting.
 const navigationPendingLimit = 60_000;
@@ -317,6 +329,11 @@ export class ManagedTabs {
         entry.inflight.delete(params.requestId);
         entry.lastNetworkAt = Date.now();
       }
+      if (method === 'Page.javascriptDialogOpening') {
+        for (const reject of [...(entry.dialogWaiters || [])]) reject(dialogOpened);
+        entry.dialogWaiters?.clear();
+      }
+      if (settleWakeEvents.has(method)) this.#wakeSettle(entry);
       if (method === 'Page.javascriptDialogOpening' &&
           ['alert', 'beforeunload'].includes(params.type)) {
         this.#chrome.debugger.sendCommand({ tabId }, 'Page.handleJavaScriptDialog', { accept:true }).catch(() => {});
@@ -463,6 +480,36 @@ export class ManagedTabs {
   #browser(entry) { return this.#commands.get(entry.id)?.chrome || this.#chrome; }
   #pause(entry, milliseconds) {
     return this.#commands.get(entry.id)?.pause(milliseconds) || sleep(milliseconds);
+  }
+  // Settle waits on the tab's own events instead of polling on a fixed cadence: any CDP event
+  // that can change readiness, navigation or network state wakes the loop at once. A bounded
+  // timer still wakes it when nothing is evented (a page whose document changes without CDP
+  // events, or a lost event), so missing events only cost latency, never correctness.
+  #wakeSettle(entry) {
+    if (!entry.settleWaiters?.size) return;
+    for (const resolve of [...entry.settleWaiters]) resolve();
+  }
+  #settleWait(entry, command, milliseconds) {
+    return new Promise(resolve => {
+      const waiters = entry.settleWaiters ||= new Set();
+      let done = false;
+      const signal = command?.signal;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        waiters.delete(finish);
+        signal?.removeEventListener('abort', finish);
+        resolve();
+      };
+      const timer = setTimeout(finish, Math.max(1, milliseconds));
+      timer?.unref?.();
+      waiters.add(finish);
+      if (signal) {
+        if (signal.aborted) finish();
+        else signal.addEventListener('abort', finish, { once:true });
+      }
+    });
   }
   async switchControl(message, sender) {
     await this.#ready;
@@ -1005,6 +1052,23 @@ export class ManagedTabs {
     try { return await work(); }
     finally { await this.#message(entry, 'input-end', { input }, true).catch(() => {}); }
   }
+  // A renderer blocked on a JavaScript dialog cannot answer the CDP or page message an
+  // action is waiting for; race the work against the dialog event so the action reports the
+  // dialog at once instead of running out the command deadline.
+  async #raceDialog(entry, work) {
+    if (entry.dialog) throw dialogOpened;
+    const waiters = entry.dialogWaiters ||= new Set();
+    let watcher;
+    const opened = new Promise((_, reject) => {
+      watcher = () => reject(dialogOpened);
+      waiters.add(watcher);
+    });
+    try { return await Promise.race([work(), opened]); }
+    finally { if (watcher) waiters.delete(watcher); }
+  }
+  #dialogOutcome(identity) {
+    return { settled:false, document: identity?.document ?? null, readyState:null, dialog:true };
+  }
   // Apply one keep-live mode to an already attached tab. This never attaches: idle applies
   // must not turn a plain throttled open into a debugger session. Strict applies surface
   // failures so keep_live can roll back; best-effort applies swallow them.
@@ -1366,8 +1430,9 @@ export class ManagedTabs {
     const poll = async () => {
       const left = deadline - Date.now();
       if (left <= 0) throw new TabError(codes.SETTLE_TIMEOUT, `Settle timed out after ${timeout}ms`);
-      let timer, abortHandler;
+      let timer, abortHandler, dialogWatcher;
       const signal = command?.signal;
+      const dialogWaiters = entry.dialogWaiters ||= new Set();
       try {
         const race = [this.#pageState(entry), new Promise((_, reject) => {
           timer = setTimeout(() => reject(new TabError(codes.SETTLE_TIMEOUT,
@@ -1379,10 +1444,18 @@ export class ManagedTabs {
           if (signal.aborted) abortHandler();
           else signal.addEventListener('abort', abortHandler, { once:true });
         }));
+        // A renderer blocked on a dialog cannot answer the page-state message; stop the poll
+        // when the dialog opens instead of waiting out the settle budget.
+        race.push(new Promise((_, reject) => {
+          dialogWatcher = () => reject(dialogOpened);
+          if (entry.dialog) dialogWatcher();
+          else dialogWaiters.add(dialogWatcher);
+        }));
         return await Promise.race(race);
       } finally {
         clearTimeout(timer);
         if (abortHandler) signal.removeEventListener('abort', abortHandler);
+        if (dialogWatcher) dialogWaiters.delete(dialogWatcher);
       }
     };
     let state = null;
@@ -1393,11 +1466,18 @@ export class ManagedTabs {
       throw new TabError(codes.SETTLE_TIMEOUT, `Settle timed out after ${timeout}ms`);
     };
     for (;;) {
+      if (command?.signal?.aborted) throw command.signal.reason;
+      // A page blocked on a JavaScript dialog is not stable; report it instead of hanging on a
+      // poll the renderer cannot answer.
+      if (entry.dialog) return { settled:false, document: state?.document || before,
+        readyState: state?.readyState ?? null, dialog:true };
       // Checked before polling too: a report that arrived just under the deadline must not turn
       // into a timeout only because the next read had no budget left.
       if (Date.now() >= deadline) return atDeadline();
       try { state = await poll(); }
       catch (error) {
+        if (error === dialogOpened) return { settled:false, document: state?.document || before,
+          readyState: state?.readyState ?? null, dialog:true };
         // The tab left its origin or vanished; waiting cannot make this action settle.
         if (error?.code === codes.ORIGIN_MISMATCH || error?.code === codes.NO_SUCH_TAB)
           return { settled:false, document: before, readyState:null };
@@ -1419,7 +1499,20 @@ export class ManagedTabs {
           return status(state, true);
       }
       if (now >= deadline) return atDeadline();
-      await this.#pause(entry, Math.min(100, Math.max(1, deadline - Date.now())));
+      // Sleep until the moment settle could next succeed (quiet/grace expiry) and wake early on
+      // any page event. A missing event falls back to a fresh page-state read, so a document
+      // that changes without CDP events only costs latency, never correctness.
+      const activityAt = Math.max(entry.navigationAt || 0, entry.lastNetworkAt || 0);
+      const complete = state?.document && state.readyState === 'complete';
+      const navigated = Boolean(state?.document) &&
+        (state.document !== before || (entry.navigationAt || 0) > started);
+      let delay = 250;
+      if (complete && !pendingNavigation(state) && !(entry.inflight?.size)) {
+        const quietLeft = Math.max(0, quiet - (now - activityAt));
+        const graceLeft = navigated ? 0 : Math.max(0, settleDefaults.grace - (now - started));
+        delay = Math.max(1, quietLeft, graceLeft);
+      }
+      await this.#settleWait(entry, command, Math.min(delay, Math.max(1, deadline - now)));
     }
   }
   async #find(entry, identity, args) {
@@ -1746,7 +1839,17 @@ export class ManagedTabs {
     if (action === 'extract') { const page = await this.#page(entry); this.#dispatch(id); return page.extract(identity, args); }
     if (action === 'get') { const page = await this.#page(entry); this.#dispatch(id); return page.get(identity, args); }
     if (action === 'is') { const page = await this.#page(entry); this.#dispatch(id); return page.is(identity, args); }
-    if (action === 'find') return this.#withInput(entry, () => { this.#dispatch(id); return this.#find(entry, identity, args); });
+    if (action === 'find') {
+      try {
+        return await this.#withInput(entry, () => {
+          this.#dispatch(id);
+          return this.#raceDialog(entry, () => this.#find(entry, identity, args));
+        });
+      } catch (error) {
+        if (error === dialogOpened) return this.#dialogOutcome(identity);
+        throw error;
+      }
+    }
     if (action === 'press') {
       await this.#page(entry);
       // Enter can submit a form or follow a focused link, which may start a download; record the
@@ -1754,23 +1857,56 @@ export class ManagedTabs {
       const cause = pressesEnter(args.key)
         ? this.#recordDownloadCause(entry, { url: await this.#tabUrl(entry) }) : null;
       try {
-        const result = await this.#withInput(entry, () => { this.#dispatch(id); return this.#inputs(entry).press(args.key, { natural: isHighRisk(entry.origin) }); });
+        const result = await this.#withInput(entry, () => {
+          this.#dispatch(id);
+          return this.#raceDialog(entry, () => this.#inputs(entry).press(args.key, { natural: isHighRisk(entry.origin) }));
+        });
         return args.settle === false ? result : { ...result, ...(await this.#settle(entry, identity.document, args)) };
       } catch (error) {
         if (cause) this.#dropDownloadCause(entry, cause);
+        if (error === dialogOpened) return this.#dialogOutcome(identity);
         throw error;
       }
     }
     if (action === 'keyboard') {
       await this.#page(entry);
-      const result = await this.#withInput(entry, () => { this.#dispatch(id); return this.#keyboard(entry, args); });
-      return args.settle === false ? result : { ...result, ...(await this.#settle(entry, identity.document, args)) };
+      try {
+        const result = await this.#withInput(entry, () => {
+          this.#dispatch(id);
+          return this.#raceDialog(entry, () => this.#keyboard(entry, args));
+        });
+        return args.settle === false ? result : { ...result, ...(await this.#settle(entry, identity.document, args)) };
+      } catch (error) {
+        if (error === dialogOpened) return this.#dialogOutcome(identity);
+        throw error;
+      }
     }
-    if (action === 'mouse') { await this.#page(entry); return this.#withInput(entry, () => { this.#dispatch(id); return this.#mouse(entry, args); }); }
+    if (action === 'mouse') {
+      await this.#page(entry);
+      try {
+        return await this.#withInput(entry, () => {
+          this.#dispatch(id);
+          return this.#raceDialog(entry, () => this.#mouse(entry, args));
+        });
+      } catch (error) {
+        if (error === dialogOpened) return this.#dialogOutcome(identity);
+        throw error;
+      }
+    }
     if (action === 'set') { this.#dispatch(id); return this.#set(entry, args); }
     if (action === 'pdf') { await this.#page(entry); this.#dispatch(id); return this.#pdf(entry, identity); }
     if (action === 'screenshot') { await this.#page(entry); this.#dispatch(id); return this.#capture(entry, identity, args); }
-    if (action === 'scroll') return this.#withInput(entry, () => { this.#dispatch(id); return this.#scroll(entry, args); });
+    if (action === 'scroll') {
+      try {
+        return await this.#withInput(entry, () => {
+          this.#dispatch(id);
+          return this.#raceDialog(entry, () => this.#scroll(entry, args));
+        });
+      } catch (error) {
+        if (error === dialogOpened) return this.#dialogOutcome(identity);
+        throw error;
+      }
+    }
     const page = await this.#page(entry);
     if (action === 'login') { this.#dispatch(id); return page.login(identity); }
     if (action === 'login_state') { this.#dispatch(id); return page.loginState(identity, args); }
@@ -1829,12 +1965,17 @@ export class ManagedTabs {
       cause = this.#recordDownloadCause(entry, { href, url: await this.#tabUrl(entry) });
     }
     try {
-      const result = action === 'click'
-        ? await this.#withInput(entry, () => { this.#dispatch(id); return this.#withoutControls(entry, identity, () => page.act(identity, action, args, { settle })); })
-        : await this.#withInput(entry, () => { this.#dispatch(id); return page.act(identity, action, args, { settle }); });
+      const act = () => this.#withInput(entry, () => {
+        this.#dispatch(id);
+        return this.#raceDialog(entry, () => action === 'click'
+          ? this.#withoutControls(entry, identity, () => page.act(identity, action, args, { settle }))
+          : page.act(identity, action, args, { settle }));
+      });
+      const result = await act();
       return settle ? { ...result, ...(await this.#settle(entry, identity.document, args)) } : result;
     } catch (error) {
       if (cause) this.#dropDownloadCause(entry, cause);
+      if (error === dialogOpened) return this.#dialogOutcome(identity);
       throw error;
     }
   }
