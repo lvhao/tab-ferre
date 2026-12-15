@@ -1014,8 +1014,10 @@ test('settle: a failed poll does not report the document the action left behind'
     return send(...params);
   };
   context.after(() => { host.chrome.tabs.update = navigate; host.chrome.tabs.sendMessage = send; });
+  // The navigation must start inside the grace window; after it the action may legitimately
+  // settle against the old document before the navigation begins.
   browserTab.dom.window.document.querySelector('button').onclick = () => {
-    setTimeout(() => { void host.chrome.tabs.update(browserTab.id, { url:'https://fixture.test/after' }); }, 300);
+    setTimeout(() => { void host.chrome.tabs.update(browserTab.id, { url:'https://fixture.test/after' }); }, 120);
   };
   const clicked = await tabs.execute('first','click',{ ref:buttonRef(snapshot), settleTimeout:3_000 });
   assert.equal(clicked.settled, true);
@@ -1062,6 +1064,85 @@ test('settle: a hung poll is bounded by settleTimeout instead of the command bud
     error => error.code === 'SETTLE_TIMEOUT');
   assert.ok(Date.now() - started < 1_000, `settle took ${Date.now() - started}ms`);
   browserTab.dom.window.document.querySelector('button').onclick = null;
+});
+
+test('settle: waits on page events instead of polling on a fixed cadence', async context => {
+  const { tabs,host,browserTab } = await fixture(context);
+  const snapshot = await tabs.execute('first','snapshot');
+  const send = host.chrome.tabs.sendMessage;
+  let polls = 0;
+  host.chrome.tabs.sendMessage = async (...params) => {
+    if (params[1]?.action === 'state') polls += 1;
+    return send(...params);
+  };
+  context.after(() => { host.chrome.tabs.sendMessage = send; });
+  // A request started before the action holds settle open; while it is in flight the loop must
+  // wait for the terminal network event instead of re-reading the page every 100ms.
+  host.chrome.debugger.onEvent.fire({ tabId:browserTab.id }, 'Network.requestWillBeSent', { requestId:'r1' });
+  let done = false;
+  const pending = tabs.execute('first','click',{ ref:buttonRef(snapshot), settleTimeout:3_000 })
+    .then(result => { done = true; return result; });
+  await new Promise(resolve => setTimeout(resolve, 320));
+  assert.equal(done, false);
+  assert.ok(polls <= 2, `settle polled ${polls} times while a request was in flight`);
+  const finished = Date.now();
+  host.chrome.debugger.onEvent.fire({ tabId:browserTab.id }, 'Network.loadingFinished', { requestId:'r1' });
+  const clicked = await pending;
+  assert.equal(clicked.settled, true);
+  assert.equal(clicked.document, snapshot.document);
+  // loadingFinished wakes the loop; settle then waits out the 500ms quiet window, not the timeout.
+  const elapsed = Date.now() - finished;
+  assert.ok(elapsed >= 450 && elapsed < 1_200, `settle finished ${elapsed}ms after loadingFinished`);
+});
+
+test('settle: console output during settle does not hold the page open', async context => {
+  const { tabs,host,browserTab } = await fixture(context);
+  const snapshot = await tabs.execute('first','snapshot');
+  const timer = setInterval(() => host.chrome.debugger.onEvent.fire(
+    { tabId:browserTab.id }, 'Runtime.consoleAPICalled', { type:'log', args:[{ value:'tick' }] }), 30);
+  context.after(() => clearInterval(timer));
+  const started = Date.now();
+  const clicked = await tabs.execute('first','click',{ ref:buttonRef(snapshot), settleTimeout:3_000 });
+  clearInterval(timer);
+  assert.equal(clicked.settled, true);
+  assert.ok(Date.now() - started < 1_000, `console events delayed settle to ${Date.now() - started}ms`);
+});
+
+test('settle: a JavaScript dialog reports the page as unstable instead of hanging', async context => {
+  const { tabs,host,browserTab } = await fixture(context);
+  const snapshot = await tabs.execute('first','snapshot');
+  browserTab.dom.window.document.querySelector('button').onclick = () => {
+    setTimeout(() => host.chrome.debugger.onEvent.fire({ tabId:browserTab.id },
+      'Page.javascriptDialogOpening', { type:'confirm', message:'Continue?' }), 20);
+  };
+  const started = Date.now();
+  const clicked = await tabs.execute('first','click',{ ref:buttonRef(snapshot), settleTimeout:3_000 });
+  assert.equal(clicked.settled, false);
+  assert.equal(clicked.dialog, true);
+  assert.ok(Date.now() - started < 1_000, `dialog settle took ${Date.now() - started}ms`);
+  host.chrome.debugger.onEvent.fire({ tabId:browserTab.id }, 'Page.javascriptDialogClosed', { result:false });
+  browserTab.dom.window.document.querySelector('button').onclick = null;
+});
+
+test('settle: a dialog that opens during a poll cuts the poll short', async context => {
+  const { tabs,host,browserTab } = await fixture(context);
+  const snapshot = await tabs.execute('first','snapshot');
+  const send = host.chrome.tabs.sendMessage;
+  let hang = true;
+  host.chrome.tabs.sendMessage = async (...params) => {
+    if (hang && params[1]?.action === 'state') return new Promise(() => {});
+    return send(...params);
+  };
+  context.after(() => { host.chrome.tabs.sendMessage = send; });
+  setTimeout(() => host.chrome.debugger.onEvent.fire({ tabId:browserTab.id },
+    'Page.javascriptDialogOpening', { type:'confirm', message:'Continue?' }), 40);
+  const started = Date.now();
+  const clicked = await tabs.execute('first','click',{ ref:buttonRef(snapshot), settleTimeout:3_000 });
+  assert.equal(clicked.settled, false);
+  assert.equal(clicked.dialog, true);
+  assert.ok(Date.now() - started < 1_000, `dialog settle took ${Date.now() - started}ms`);
+  host.chrome.debugger.onEvent.fire({ tabId:browserTab.id }, 'Page.javascriptDialogClosed', { result:false });
+  hang = false;
 });
 
 test('settle: settle:false returns as soon as the input is sent; navigate settles by default', async context => {
