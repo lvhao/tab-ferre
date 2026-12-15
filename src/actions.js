@@ -24,6 +24,9 @@ const settle = {
   settle: optionalBoolean,
   settleTimeout: optional(integer(100, 20000))
 };
+// High-risk targets (pay, delete, publish, submit) answer confirmation_required first;
+// the caller resends the same action with the one-time token it returned.
+const confirmToken = optional({ type: 'string', minLength: 1, maxLength: 100 });
 const stringArray = maxItems => ({
   type: 'array',
   minItems: 1,
@@ -88,7 +91,8 @@ export const inputs = {
     action: option(['click', 'fill', 'type', 'hover', 'focus', 'check', 'uncheck', 'text']),
     text: optional(text),
     exact: optionalBoolean,
-    name: optional({ type: 'string', maxLength: 240 })
+    name: optional({ type: 'string', maxLength: 240 }),
+    confirmToken
   },
   wait: {
     condition: option(['time', 'text', 'url', 'load', 'ref']),
@@ -102,10 +106,11 @@ export const inputs = {
     modifiers: optional({ type: 'string', maxLength: 100 }),
     new_tab: optionalBoolean,
     humanize: optionalBoolean,
+    confirmToken,
     ...settle
   },
-  tap: { ref, humanize: optionalBoolean, ...settle },
-  dblclick: { ref, humanize: optionalBoolean, ...settle },
+  tap: { ref, humanize: optionalBoolean, confirmToken, ...settle },
+  dblclick: { ref, humanize: optionalBoolean, confirmToken, ...settle },
   fill: { ref, text, humanize: optionalBoolean, ...settle },
   type: { ref, text, humanize: optionalBoolean, ...settle },
   secret_fill: {
@@ -249,9 +254,9 @@ export const details = {
   is: 'Check whether a current snapshot ref is visible, enabled or checked.',
   find: 'Find one current element by a safe semantic locator and perform an interaction or read its text.',
   wait: 'Wait for time, text, URL, page load or a current snapshot ref to become visible.',
-  click: 'Click a current snapshot ref, or create a managed child session for a same-origin link. High-risk sites approach with a human-like pointer path; pass humanize=false for a direct event.',
-  tap: 'Tap a current snapshot ref.',
-  dblclick: 'Double-click a current, unambiguous snapshot ref.',
+  click: 'Click a current snapshot ref, or create a managed child session for a same-origin link. High-risk sites approach with a human-like pointer path; pass humanize=false for a direct event. A pay/delete/publish/submit target returns status=confirmation_required with a single-use confirmationToken (90s) and dispatches nothing; resend the same action with confirmToken.',
+  tap: 'Tap a current snapshot ref. A pay/delete/publish/submit target returns confirmation_required with a single-use confirmationToken (90s) and dispatches nothing; resend with confirmToken.',
+  dblclick: 'Double-click a current, unambiguous snapshot ref. A pay/delete/publish/submit target returns confirmation_required with a single-use confirmationToken (90s) and dispatches nothing; resend with confirmToken.',
   fill: 'Fill a non-sensitive editable field by ref. Pass humanize=true to type with per-key events instead of setting the value; high-risk sites type by default.',
   type: 'Append text to a non-sensitive editable field by ref. Types with per-key events by default; pass humanize=false for the fastest value update.',
   secret_fill: 'Fill a password input from a grant in the local vault. The grant must match the session origin and be unexpired; the host resolves the secret and sends it once. The ref must be a current password input in the top frame. submit=true submits the surrounding form (requestSubmit, then a real button press) and reports submitted:true only when the page submitted; otherwise submitted:false with submit.code=SUBMIT_UNCONFIRMED. Values never appear in results, errors, logs or audit records.',

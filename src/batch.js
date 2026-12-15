@@ -113,6 +113,17 @@ function matchesLocator(node, { role, name, exact }) {
   return true;
 }
 
+// A confirmation gate is a stop signal, not a successful step: the token must reach the caller
+// so it can resend exactly that action, and nothing after it may be dispatched.
+function confirmationFailure(result, action, ref) {
+  if (result?.status !== 'confirmation_required') return null;
+  return {
+    action, ref: result.ref ?? ref, code: result.code || codes.NEEDS_CONFIRMATION,
+    message: 'High-risk action requires confirmation before dispatch',
+    confirmation: result
+  };
+}
+
 async function runForEach(call, session, args) {
   // for_each needs the whole node list to match items, and it runs right after an action, so
   // it must not inherit the post-action delta default.
@@ -132,7 +143,15 @@ async function runForEach(call, session, args) {
     for (const step of args.steps) {
       const stepArgs = step.injectRef ? { ...step.args, ref: node.ref } : step.args;
       try {
-        results.push({ action: step.action, ok: true, result: await call(step.action, session, stepArgs) });
+        const result = await call(step.action, session, stepArgs);
+        const confirmation = confirmationFailure(result, step.action, node.ref);
+        if (confirmation) {
+          return {
+            ok: false, matched: nodes.length, skipped: skip, completed: collected.length, items: collected,
+            failed: { itemIndex: position + 1, item, ...confirmation, error: confirmation.message }
+          };
+        }
+        results.push({ action: step.action, ok: true, result });
       } catch (error) {
         return {
           ok: false, matched: nodes.length, skipped: skip, completed: collected.length, items: collected,
@@ -172,7 +191,10 @@ export async function runSteps(call, session, steps, { snapshot = false } = {}) 
           failed: {
             index: index + 1, action: 'for_each',
             error: `Item ${outcome.failed.itemIndex} (${outcome.failed.action}): ${outcome.failed.error}`,
-            code: outcome.failed.code, for_each: outcome
+            code: outcome.failed.code, for_each: outcome,
+            ...(outcome.failed.ref ? { ref: outcome.failed.ref } : {}),
+            ...(outcome.failed.message ? { message: outcome.failed.message } : {}),
+            ...(outcome.failed.confirmation ? { confirmation: outcome.failed.confirmation } : {})
           }
         };
       }
@@ -180,7 +202,15 @@ export async function runSteps(call, session, steps, { snapshot = false } = {}) 
       continue;
     }
     try {
-      results.push({ action: step.action, ok: true, result: await call(step.action, session, step.args) });
+      const result = await call(step.action, session, step.args);
+      const confirmation = confirmationFailure(result, step.action, step.args?.ref);
+      if (confirmation) {
+        return {
+          ok: false, completed: results.length, results,
+          failed: { index: index + 1, ...confirmation, error: confirmation.message }
+        };
+      }
+      results.push({ action: step.action, ok: true, result });
     } catch (error) {
       return {
         ok: false, completed: results.length, results,

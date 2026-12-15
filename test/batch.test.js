@@ -48,6 +48,58 @@ test('batch execution stops at the first failure and keeps partial results', asy
   assert.equal(calls.length, 2);
 });
 
+test('batch execution stops on confirmation_required and exposes the token', async () => {
+  const calls = [];
+  const confirmation = {
+    status: 'confirmation_required', code: codes.NEEDS_CONFIRMATION,
+    action: 'click', ref: 'pay', target: '立即支付', confirmationToken: 'tok_1', expiresInMs: 90000
+  };
+  const call = async (action, session, args) => {
+    calls.push([action, args]);
+    return action === 'click' && args.ref === 'pay' ? confirmation : { ok: true };
+  };
+  const result = await runSteps(call, 'session-1', [
+    { action: 'read' },
+    { action: 'click', args: { ref: 'pay' } },
+    { action: 'press', args: { key: 'Tab' } }
+  ]);
+  assert.equal(result.ok, false);
+  assert.equal(result.completed, 1);
+  assert.equal(result.results.length, 1, 'the gated step is not recorded as successful');
+  assert.equal(result.failed.index, 2);
+  assert.equal(result.failed.action, 'click');
+  assert.equal(result.failed.ref, 'pay');
+  assert.equal(result.failed.code, codes.NEEDS_CONFIRMATION);
+  assert.ok(result.failed.message);
+  assert.equal(result.failed.confirmation, confirmation);
+  assert.equal(calls.length, 2, 'nothing after the gate is dispatched');
+});
+
+test('for_each stops at a gated item without dispatching later steps or items', async () => {
+  const calls = [];
+  const confirmation = {
+    status: 'confirmation_required', code: codes.NEEDS_CONFIRMATION,
+    action: 'click', ref: 'r2', target: 'Delete account', confirmationToken: 'tok_2'
+  };
+  const call = async (action, session, args) => {
+    if (action === 'snapshot') return { nodes: [{ ref: 'r1', role: 'button', name: 'One' }, { ref: 'r2', role: 'button', name: 'Delete account' }] };
+    calls.push([action, args]);
+    return action === 'click' && args.ref === 'r2' ? confirmation : { ok: true };
+  };
+  const result = await runSteps(call, 'session-1', [
+    { action: 'for_each', args: { role: 'button', limit: 2, steps: [{ action: 'click' }, { action: 'press', args: { key: 'Tab' } }] } }
+  ]);
+  assert.equal(result.ok, false);
+  assert.equal(result.failed.action, 'for_each');
+  assert.equal(result.failed.ref, 'r2');
+  assert.equal(result.failed.code, codes.NEEDS_CONFIRMATION);
+  assert.equal(result.failed.message, result.failed.for_each.failed.message);
+  assert.equal(result.failed.confirmation, confirmation);
+  assert.equal(result.failed.for_each.failed.itemIndex, 2);
+  assert.deepEqual(calls.filter(([action]) => action === 'click').map(([, args]) => args.ref), ['r1', 'r2']);
+  assert.equal(calls.filter(([action]) => action === 'press').length, 1, 'the gated item skips its later step');
+});
+
 test('a successful batch can finish with a fresh snapshot', async () => {
   const call = async action => action === 'snapshot' ? { nodes: [] } : { ok: true };
   const result = await runSteps(call, 'session-1', [{ action: 'read' }], { snapshot: true });
