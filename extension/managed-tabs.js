@@ -334,6 +334,9 @@ export class ManagedTabs {
   }
   async execute(id, action, args = {}) {
     await this.#ready;
+    // Interrupt must not queue behind the command it is meant to stop: it aborts the in-flight
+    // command and takes the tab to human control in the same call.
+    if (action === 'interrupt') return this.#interrupt(id);
     return this.#execute(id, action, args, async () => {
       if (!this.#connection.connected()) throw new TabError(codes.DAEMON_OFFLINE, 'Host is offline');
       try { return await this.#run(id, action, args); }
@@ -351,6 +354,29 @@ export class ManagedTabs {
           await this.#handoffChallenge(id, failure);
         throw failure;
       }
+    });
+  }
+  async #interrupt(id) {
+    const entry = this.#sessions.get(id);
+    if (!entry) throw new TabError(codes.NO_SUCH_TAB, 'No such managed tab');
+    const command = this.#commands.get(id);
+    let interrupted = false;
+    if (command) {
+      command.interrupt();
+      interrupted = true;
+    }
+    // The in-flight command unwinds at once and its queue slot frees; the handoff then runs
+    // behind it so no command can start between the abort and the mode change.
+    return this.#serial(id, async () => {
+      const current = this.#sessions.get(id);
+      if (!current) throw new TabError(codes.NO_SUCH_TAB, 'No such managed tab');
+      if (current.mode === 'human') return { mode:'human', interrupted, tabId: current.tab };
+      const handoff = new Command(this.#chrome, this.#timeouts.handoff, 'interrupt');
+      this.#commands.set(id, handoff);
+      try {
+        const result = await handoff.run(() => this.#setMode(current, 'human'));
+        return { ...result, interrupted, tabId: current.tab };
+      } finally { this.#commands.delete(id); }
     });
   }
   async #handoffChallenge(id, error) {
@@ -1340,17 +1366,24 @@ export class ManagedTabs {
     const poll = async () => {
       const left = deadline - Date.now();
       if (left <= 0) throw new TabError(codes.SETTLE_TIMEOUT, `Settle timed out after ${timeout}ms`);
-      let timer;
+      let timer, abortHandler;
+      const signal = command?.signal;
       try {
-        return await Promise.race([
-          this.#pageState(entry),
-          new Promise((_, reject) => {
-            timer = setTimeout(() => reject(new TabError(codes.SETTLE_TIMEOUT,
-              `Settle timed out after ${timeout}ms`)), left);
-            timer?.unref?.();
-          }),
-        ]);
-      } finally { clearTimeout(timer); }
+        const race = [this.#pageState(entry), new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new TabError(codes.SETTLE_TIMEOUT,
+            `Settle timed out after ${timeout}ms`)), left);
+          timer?.unref?.();
+        })];
+        if (signal) race.push(new Promise((_, reject) => {
+          abortHandler = () => reject(signal.reason);
+          if (signal.aborted) abortHandler();
+          else signal.addEventListener('abort', abortHandler, { once:true });
+        }));
+        return await Promise.race(race);
+      } finally {
+        clearTimeout(timer);
+        if (abortHandler) signal.removeEventListener('abort', abortHandler);
+      }
     };
     let state = null;
     // Only a complete document can be reported as settled:false; an interactive one still has
@@ -1368,7 +1401,7 @@ export class ManagedTabs {
         // The tab left its origin or vanished; waiting cannot make this action settle.
         if (error?.code === codes.ORIGIN_MISMATCH || error?.code === codes.NO_SUCH_TAB)
           return { settled:false, document: before, readyState:null };
-        if (error?.code === codes.SETTLE_TIMEOUT) throw error;
+        if (error?.code === codes.SETTLE_TIMEOUT || error?.code === codes.INTERRUPTED) throw error;
         // A failed poll proves nothing about the current document, and the previous state may
         // describe the document the action left; drop it rather than report its token as the one
         // the action landed on, and keep polling until a read succeeds or the deadline hits.
@@ -1386,7 +1419,7 @@ export class ManagedTabs {
           return status(state, true);
       }
       if (now >= deadline) return atDeadline();
-      await sleep(Math.min(100, Math.max(1, deadline - Date.now())));
+      await this.#pause(entry, Math.min(100, Math.max(1, deadline - Date.now())));
     }
   }
   async #find(entry, identity, args) {

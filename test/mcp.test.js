@@ -53,7 +53,7 @@ const args = {
   dialog: { session: id, action: 'status' },
   console: { session: id }, errors: { session: id },
   set: { session: id, setting: 'offline', value: 'true' },
-  handoff: { session: id }, handoff_restore: { session: id, restoreToken: 'token' }, close: { session: id },
+  handoff: { session: id }, interrupt: { session: id }, handoff_restore: { session: id, restoreToken: 'token' }, close: { session: id },
   skills: {}, run_skill: { session: id, skill: 'tab-ferre@1.0.0' },
   auth: { operation: 'status' }
 };
@@ -61,10 +61,10 @@ const args = {
 test('AC-4.1 the tool list meets the full and core byte budgets', () => {
   const full = JSON.stringify(toolList('full')).length;
   const core = JSON.stringify(toolList('core')).length;
-  // T5 adds two login tools (~750 bytes), T6 one restore tool (~230) and the dialog fix
-  // (~250); keep the ceiling close so list growth stays visible.
-  assert.ok(full <= 22500, `full tool list is ${full} bytes (limit 22500)`);
-  assert.ok(core <= 18000, `core tool list is ${core} bytes (limit 18000)`);
+  // T5 adds two login tools (~750 bytes), T6 one restore tool (~230), the dialog fix
+  // (~250) and interrupt (~300); keep the ceiling close so list growth stays visible.
+  assert.ok(full <= 22800, `full tool list is ${full} bytes (limit 22800)`);
+  assert.ok(core <= 18400, `core tool list is ${core} bytes (limit 18400)`);
 });
 
 test('AC-4.2 summaries stay short and details carry the long text', () => {
@@ -81,7 +81,7 @@ test('AC-4.3 help lists tools, returns full details and never contacts the host'
   const listing = await callTool(active, invoke, 'tab_ferre_help');
   const listed = JSON.parse(listing.content[0].text).tools;
   assert.equal(listed.length, allTools.length);
-  assert.equal(allTools.length, 58);
+  assert.equal(allTools.length, 59);
   assert.ok(listed.some(item => item.name === 'tab_ferre_help'));
   assert.deepEqual(listed.map(item => item.name), allTools.map(item => item.name));
   assert.ok(listed.every(item => typeof item.summary === 'string' && !('inputSchema' in item)));
@@ -171,13 +171,13 @@ test('the core profile keeps help and is a strict subset of full', () => {
   const full = toolList('full');
   assert.equal(core[0].name, 'tab_ferre_help');
   assert.equal(full[0].name, 'tab_ferre_help');
-  assert.equal(core.length, 45);
+  assert.equal(core.length, 46);
   assert.ok(core.some(item => item.name === 'tab_ferre_run'));
   assert.ok(core.some(item => item.name === 'tab_ferre_workflow'));
   assert.ok(core.some(item => item.name === 'tab_ferre_dialog'));
   assert.ok(!core.some(item => item.name === 'tab_ferre_pdf'));
   assert.ok(core.every(item => full.some(other => other.name === item.name)));
-  assert.deepEqual(Object.keys(inputs).length, 43);
+  assert.deepEqual(Object.keys(inputs).length, 44);
 });
 
 test('the core profile can accept and dismiss a dialog without the full profile', async () => {

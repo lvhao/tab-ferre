@@ -97,7 +97,7 @@ export function createSafety({ now = () => Date.now(), sleep = delay } = {}) {
   function assertNotStopped(owner, action) {
     // A handed-off tab can still be taken back with its restore token; closing and handing
     // off also stay available so the agent can finish cleanly.
-    if (!stops.has(owner) || ['handoff', 'handoff_restore', 'close'].includes(action)) return;
+    if (!stops.has(owner) || ['handoff', 'handoff_restore', 'close', 'interrupt'].includes(action)) return;
     throw stoppedFailure();
   }
 

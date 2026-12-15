@@ -2045,3 +2045,39 @@ test('AC-8 rapid human to agent switching interleaved with navigation ends unmar
     assert.equal(rawTitle(browserTab),'New doc');
   }
 });
+
+test('interrupt aborts an in-flight wait at once, marks the title and restores cleanly', async context => {
+  const { tabs,host,browserTab } = await fixture(context);
+  setTitle(browserTab,'Long wait');
+  const started = Date.now();
+  const waiting = tabs.execute('first','wait',{ condition:'time', value:'5000' });
+  await new Promise(resolve => setTimeout(resolve, 20));
+  const result = await tabs.execute('first','interrupt');
+  assert.deepEqual(result, { mode:'human', interrupted:true, tabId:browserTab.id });
+  await assert.rejects(waiting, error => error.code === 'INTERRUPTED');
+  assert.ok(Date.now() - started < 1000, 'interrupt must not wait out the command');
+  assert.deepEqual(await tabs.inventory(), [{ id:'first', mode:'human' }]);
+  await tabs.titlesSettled();
+  assert.equal(pageTitle(browserTab), TITLE_PREFIX + 'Long wait');
+  // Already human: a second interrupt is a no-op that reports the current control state.
+  const again = await tabs.execute('first','interrupt');
+  assert.deepEqual(again, { mode:'human', interrupted:false, tabId:browserTab.id });
+  await tabs.execute('first','resume',{ expectOrigin:'https://fixture.test' });
+  await tabs.titlesSettled();
+  assert.equal(pageTitle(browserTab), 'Long wait');
+});
+
+test('interrupt aborts a paused element action without waiting for it to finish', async context => {
+  const { tabs,host,browserTab } = await fixture(context);
+  const ref = field(await tabs.execute('first','snapshot'));
+  const held = browserTab.cdp.pauseAction('fill');
+  context.after(held.release);
+  const filling = tabs.execute('first','fill',{ ref, text:'Late' });
+  await held.entered;
+  const result = await tabs.execute('first','interrupt');
+  assert.equal(result.mode,'human');
+  assert.equal(result.interrupted,true);
+  await assert.rejects(filling, error => error.code === 'INTERRUPTED');
+  held.release();
+  await assert.rejects(tabs.execute('first','fill',{ ref, text:'After' }),/Human has control/);
+});

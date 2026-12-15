@@ -635,7 +635,7 @@ export function createWorkspace({
         });
         return { value, attempt };
       } catch (error) {
-        const retry = attempt <= automaticRetryLimit && undispatched(error) && now() < deadline;
+        const retry = attempt <= automaticRetryLimit && undispatched(error) && error.code !== codes.INTERRUPTED && now() < deadline;
         if (!retry) throw attempt > 1 ? withAttempt(error, attempt) : error;
         // Kept in the session log so a person can see the first attempt never acted.
         archive.log(session, action, 'retry');
@@ -1050,21 +1050,25 @@ export function createWorkspace({
         throw fail('Session is still opening; inspect it before retrying', 409, codes.DOCUMENT_LOADING);
       // A session that hit its rate limit twice stays parked until the window ends. This is a
       // short cooldown, not the 24h safety stop: the round keeps running and close stays open.
-      if (session.rateLimit?.lockedUntil > now() && !['close', 'handoff'].includes(action)) {
+      if (session.rateLimit?.lockedUntil > now() && !['close', 'handoff', 'interrupt'].includes(action)) {
         const limit = session.rateLimit.lockedUntil;
         const error = fail(`Rate-limit cooldown until ${iso(limit)}; wait before retrying`, 429, codes.RATE_LIMITED);
         error.details = { tier: 1, cooldownUntil: iso(limit), remainingMs: Math.max(0, limit - now()), retriesLeft: 0 };
         throw error;
       }
+      if (action === 'interrupt' && session.mode === 'human')
+        return { mode: 'human', interrupted: false, ...(existingRestore(session) || {}) };
       if (session.mode !== 'agent' && action !== 'handoff_restore' && action !== 'close') {
         if (action === 'handoff' && session.mode === 'human')
           return { mode: 'human', ...(existingRestore(session) || {}) };
         throw fail('The user has control; wait for them to click “交还 Agent” in the page dock, then take a fresh snapshot',
           409, codes.HUMAN_CONTROL);
       }
-      if (busy.has(id) && action !== 'handoff')
+      // interrupt is the person's escape hatch: it must reach the extension while another
+      // command is still busy, so it bypasses the busy gate and takes no exclusive slot.
+      if (busy.has(id) && action !== 'handoff' && action !== 'interrupt')
         throw fail('Session is busy; retry after observing it', 409, codes.TAB_BUSY);
-      const exclusive = action !== 'handoff';
+      const exclusive = action !== 'handoff' && action !== 'interrupt';
       if (exclusive) busy.add(id);
       // The legacy page-level credential path stays for one release; its use is recorded so
       // the migration off it is visible before v2 removes it.
@@ -1109,10 +1113,10 @@ export function createWorkspace({
           });
           result.newTab = summary(child);
         }
-        if (['handoff', 'close', 'handoff_restore'].includes(action) && result?.mode) session.mode = result.mode;
+        if (['handoff', 'close', 'handoff_restore', 'interrupt'].includes(action) && result?.mode) session.mode = result.mode;
         // A handoff result carries the restore capability back to the caller; the map keeps
         // only what redemption needs, and the token itself is never written to the archive.
-        if (action === 'handoff' && session.mode === 'human') {
+        if ((action === 'handoff' || action === 'interrupt') && session.mode === 'human') {
           const restore = issueRestore(session, result?.tabId);
           result = restore ? { ...result, ...restore } : result;
         }
@@ -1131,7 +1135,7 @@ export function createWorkspace({
           // --full asks for it explicitly. A delta whose base is no longer the current document
           // (navigation, reload) cannot be trusted, so it falls back to the full snapshot with
           // sinceStale.
-          const observed = ['snapshot', 'read', 'handoff', 'handoff_restore'].includes(session.lastAction);
+          const observed = ['snapshot', 'read', 'handoff', 'handoff_restore', 'interrupt'].includes(session.lastAction);
           const since = args.since ??
             (args.full || !previous || observed ? undefined : previous.snapshotId);
           if (since) {
