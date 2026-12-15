@@ -175,6 +175,58 @@ export function createWorkspace({
   // 30s TTL, while the host keeps the binding so a token can never outlive the grant it came
   // from or be reused after a failed call. Entries are removed in a finally block.
   const fillTokens = new Map(), fillTokenTtlMs = 30_000;
+  // High-risk targets (pay, delete, publish, submit) never dispatch on the first click:
+  // the host answers confirmation_required with a one-time token bound to this session,
+  // action, ref and target name. Tokens live only in host memory for 90s and are consumed
+  // on the confirming call. Only click-like actions carry the gate; the token rides on the
+  // result because error details are redacted before they reach a client.
+  const confirmTokens = new Map(), confirmTtlMs = 90_000;
+  const confirmActions = new Set(['click', 'tap', 'dblclick']);
+  const confirmRoles = new Set(['button', 'link', 'menuitem', 'menuitemcheckbox', 'menuitemradio', 'tab', 'checkbox', 'radio', 'switch', 'option']);
+  const highRiskTarget = /支付|付款|提交订单|下单|购买|结算|删除|注销|清空|发布|提交|转账|提现|充值|退订|解绑|\b(?:pay|payment|checkout|purchase|buy|delete|publish|submit|transfer|withdraw|deposit|unsubscribe)\b|\bplace order\b/i;
+  const highRiskName = value => {
+    const name = String(value || '').normalize('NFKC').trim();
+    return name && highRiskTarget.test(name) ? name : null;
+  };
+  function confirmationGate(session, action, args) {
+    const findClick = action === 'find' && args?.action === 'click';
+    if (!confirmActions.has(action) && !findClick) return null;
+    const { confirmToken, ...rest } = args || {};
+    let target = null, role = null, bind = '';
+    if (findClick) {
+      target = highRiskName(rest.name || rest.value);
+      if (!target) return { args: rest };
+      role = rest.by === 'role' ? rest.value : null;
+      bind = `find|${rest.by}|${rest.value}|${rest.name || ''}`;
+    } else {
+      const node = session.ax?.nodes?.find(item => item.ref === rest.ref);
+      if (!node || !confirmRoles.has(node.role)) return { args: rest };
+      target = highRiskName(node.name);
+      if (!target) return { args: rest };
+      role = node.role;
+      bind = `${action}|${rest.ref}`;
+    }
+    const at = now();
+    for (const [token, entry] of confirmTokens)
+      if (entry.expiresAt <= at) confirmTokens.delete(token);
+    const pending = confirmToken ? confirmTokens.get(confirmToken) : null;
+    if (pending && pending.sessionId === session.id && pending.owner === session.owner &&
+        pending.bind === bind && pending.target === target) {
+      confirmTokens.delete(confirmToken);
+      return { args: rest };
+    }
+    const token = randomUUID();
+    confirmTokens.set(token, {
+      sessionId: session.id, owner: session.owner, bind, target, expiresAt: at + confirmTtlMs
+    });
+    return {
+      result: {
+        status: 'confirmation_required', code: codes.NEEDS_CONFIRMATION, action,
+        ...(rest.ref ? { ref: rest.ref } : {}), ...(role ? { role } : {}),
+        target, reason: 'high-risk', confirmationToken: token, expiresInMs: confirmTtlMs
+      }
+    };
+  }
   // Restore tokens are minted at handoff and redeemed once by handoff_restore. The signing key
   // is process-random, so a restart invalidates every outstanding token; the map keeps the
   // single-use binding to the tab and snapshot that was handed over.
@@ -1068,6 +1120,9 @@ export function createWorkspace({
       // command is still busy, so it bypasses the busy gate and takes no exclusive slot.
       if (busy.has(id) && action !== 'handoff' && action !== 'interrupt')
         throw fail('Session is busy; retry after observing it', 409, codes.TAB_BUSY);
+      const gate = confirmationGate(session, action, args);
+      if (gate?.result) return gate.result;
+      if (gate) args = gate.args;
       const exclusive = action !== 'handoff' && action !== 'interrupt';
       if (exclusive) busy.add(id);
       // The legacy page-level credential path stays for one release; its use is recorded so

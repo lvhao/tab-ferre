@@ -1021,3 +1021,88 @@ test('closing a session removes an empty download directory but keeps files', as
   await workspace.perform({ owner }, kept.id, 'close', {});
   assert.equal(existsSync(join(keptDir, 'mine.txt')), true, 'a non-empty directory is user data');
 });
+
+// High-risk targets (pay, delete, publish, submit) are gated: the first click-like call
+// returns confirmation_required with a token and dispatches nothing; the retry with the token
+// executes once. Normal controls and non-actionable text never hit the gate.
+test('high-risk clicks require confirmation before dispatching', async () => {
+  const { workspace, bridge, now } = fixture();
+  const opened = await workspace.open(owner, { url: 'https://fixture.test/one', name: '轮次', new_round: true }, now());
+  bridge.snapshot([
+    { ref: 'pay', role: 'button', name: '立即支付', depth: 0 },
+    { ref: 'del', role: 'button', name: '删除', depth: 0 },
+    { ref: 'pub', role: 'button', name: '发布笔记', depth: 0 },
+    { ref: 'submit', role: 'button', name: '提交订单', depth: 0 },
+    { ref: 'search', role: 'button', name: '搜索', depth: 0 },
+    { ref: 'cancel', role: 'link', name: '取消', depth: 0 },
+    { ref: 'text', role: 'text', name: '删除', depth: 0 }
+  ]);
+  await workspace.perform({ owner }, opened.id, 'snapshot', {});
+  for (const [action, ref] of [['click', 'pay'], ['tap', 'del'], ['dblclick', 'pub'], ['click', 'submit']]) {
+    const before = bridge.calls.length;
+    const gate = await workspace.perform({ owner }, opened.id, action, { ref });
+    assert.equal(gate.status, 'confirmation_required');
+    assert.equal(gate.code, 'NEEDS_CONFIRMATION');
+    assert.equal(gate.action, action);
+    assert.equal(gate.ref, ref);
+    assert.ok(gate.confirmationToken);
+    assert.equal(bridge.calls.length, before, `no ${action} dispatched before confirmation`);
+    const done = await workspace.perform({ owner }, opened.id, action, { ref, confirmToken: gate.confirmationToken });
+    assert.equal(done.ok, true);
+    const call = bridge.calls.at(-1);
+    assert.equal(call.action, action);
+    assert.equal(call.args.ref, ref);
+    assert.equal('confirmToken' in call.args, false, 'the token is not forwarded to the page');
+  }
+  const before = bridge.calls.length;
+  await workspace.perform({ owner }, opened.id, 'click', { ref: 'search' });
+  await workspace.perform({ owner }, opened.id, 'click', { ref: 'cancel' });
+  await workspace.perform({ owner }, opened.id, 'click', { ref: 'text' });
+  assert.equal(bridge.calls.length, before + 3, 'ordinary clicks and non-actionable text are not gated');
+});
+
+test('confirmation tokens are single use, bound to the target and expire', async () => {
+  const { workspace, bridge, now, advance } = fixture();
+  const opened = await workspace.open(owner, { url: 'https://fixture.test/one', name: '轮次', new_round: true }, now());
+  bridge.snapshot([
+    { ref: 'pay', role: 'button', name: '立即支付', depth: 0 },
+    { ref: 'del', role: 'button', name: '删除', depth: 0 }
+  ]);
+  await workspace.perform({ owner }, opened.id, 'snapshot', {});
+  const gate = await workspace.perform({ owner }, opened.id, 'click', { ref: 'pay' });
+  const wrong = await workspace.perform({ owner }, opened.id, 'click', { ref: 'del', confirmToken: gate.confirmationToken });
+  assert.equal(wrong.status, 'confirmation_required');
+  assert.notEqual(wrong.confirmationToken, gate.confirmationToken);
+  advance(90_001);
+  const expired = await workspace.perform({ owner }, opened.id, 'click', { ref: 'pay', confirmToken: gate.confirmationToken });
+  assert.equal(expired.status, 'confirmation_required');
+  assert.equal(bridge.calls.filter(call => call.action === 'click').length, 0);
+  const done = await workspace.perform({ owner }, opened.id, 'click', { ref: 'pay', confirmToken: expired.confirmationToken });
+  assert.equal(done.ok, true);
+  const replay = await workspace.perform({ owner }, opened.id, 'click', { ref: 'pay', confirmToken: expired.confirmationToken });
+  assert.equal(replay.status, 'confirmation_required');
+  assert.equal(bridge.calls.filter(call => call.action === 'click').length, 1);
+});
+
+test('find with action click is gated on high-risk locators too', async () => {
+  const { workspace, bridge, now } = fixture();
+  const opened = await workspace.open(owner, { url: 'https://fixture.test/one', name: '轮次', new_round: true }, now());
+  const before = bridge.calls.length;
+  const gate = await workspace.perform({ owner }, opened.id, 'find', {
+    by: 'role', value: 'button', name: '立即支付', action: 'click'
+  });
+  assert.equal(gate.status, 'confirmation_required');
+  assert.equal(gate.target, '立即支付');
+  assert.equal(bridge.calls.length, before, 'find click does not dispatch before confirmation');
+  const done = await workspace.perform({ owner }, opened.id, 'find', {
+    by: 'role', value: 'button', name: '立即支付', action: 'click', confirmToken: gate.confirmationToken
+  });
+  assert.equal(done.ok, true);
+  assert.equal(bridge.calls.at(-1).action, 'find');
+  assert.equal('confirmToken' in bridge.calls.at(-1).args, false);
+  const normal = await workspace.perform({ owner }, opened.id, 'find', {
+    by: 'role', value: 'button', name: '搜索', action: 'click'
+  });
+  assert.equal(normal.ok, true);
+  assert.equal(bridge.calls.at(-1).action, 'find');
+});
