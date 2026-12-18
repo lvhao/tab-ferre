@@ -168,6 +168,13 @@ export const inputs = {
     path: optional({ type: 'string', minLength: 1, maxLength: 200 }),
     timeout: optional(integer(1000, 120000))
   },
+  upload: {
+    ref: optionalRef,
+    selector: optional({ type: 'string', minLength: 1, maxLength: 2048 }),
+    // The 10-file cap is enforced after path checks so an over-limit call is FILE_TOO_LARGE,
+    // not a schema rejection; the schema only bounds each string and requires one file.
+    files: { type: 'array', minItems: 1, items: { type: 'string', minLength: 1, maxLength: 1024 } }
+  },
   dialog: {
     action: option(['accept', 'dismiss', 'status']),
     text: optional({ type: 'string', maxLength: 2048 })
@@ -236,6 +243,7 @@ export const descriptions = {
   screenshot: 'Capture a viewport or full-page JPEG/PNG, optionally with numbered refs. Use only when the user asks to see the page or visual state cannot be read from the snapshot.',
   pdf: 'Render the current page as PDF base64 data.',
   download: 'Download the file behind a same-origin link ref into the session sandbox. path is an optional file name (no directories); timeout is 1000-120000 ms, default 30000.',
+  upload: 'Set the files of an <input type=file> (ref or selector). Files must live under TAB_FERRE_UPLOAD_DIR: 50MB each, 10 files, 200MB total.',
   dialog: 'Inspect, accept or dismiss a pending JavaScript dialog.',
   console: 'Read or clear bounded page console messages.',
   errors: 'Read or clear bounded uncaught page errors.',
@@ -283,6 +291,7 @@ export const details = {
   screenshot: 'Capture a viewport or full-page JPEG/PNG, optionally with numbered refs. Use only when the user asks to see the page or when visual state cannot be read from the snapshot; not for routine verification.',
   pdf: 'Render the current page as PDF base64 data.',
   download: 'Download the file behind a same-origin link ref into ~/.tab-ferre/downloads/<session>/. The returned path is inside that directory; path is an optional plain file name, never a directory or absolute path. The extension must have the downloads permission; the tool returns UNAVAILABLE when TAB_FERRE_FILES is not 1. timeout is the whole download budget in ms (1000-120000, default 30000).',
+  upload: 'Set the files of an <input type=file>, addressed by snapshot ref or CSS selector. Only file inputs are accepted, and a hidden input works (DOM.setFileInputFiles needs no visibility). Each path must resolve under TAB_FERRE_UPLOAD_DIR: relative names are joined to it, absolute paths and symlinks that land outside are refused with FILE_PATH_DENIED. Limits are 50MB per file, 10 files and 200MB in total (413 FILE_TOO_LARGE); a missing file is 404 FILE_NOT_FOUND, a non-file input 400 NOT_FILE_INPUT and several files on an input without multiple 400 MULTIPLE_NOT_ALLOWED. The tool returns UNAVAILABLE when TAB_FERRE_FILES is not 1; no directory upload, drag-and-drop or cross-origin files.',
   dialog: 'Inspect, accept or dismiss a pending JavaScript dialog.',
   console: 'Read or clear bounded page console messages.',
   errors: 'Read or clear bounded uncaught page errors.',
@@ -427,6 +436,10 @@ export function validateAction(action, args) {
       if (!Number.isInteger(milliseconds) || milliseconds < 0 || milliseconds > 10000)
         throw fail('wait time requires value 0-10000');
     } else if (args.condition !== 'load') requireValue('value', `wait ${args.condition} requires value`);
+  }
+  if (action === 'upload') {
+    if (args.ref && args.selector) throw fail('upload accepts ref or selector, not both');
+    if (!args.ref && !args.selector) throw fail('upload requires ref or selector');
   }
   if (action === 'select' && args.value === undefined && !args.values) throw fail('select requires value or values');
   if (action === 'scroll' && args.dy === undefined && args.dx === undefined) throw fail('scroll requires dy or dx');

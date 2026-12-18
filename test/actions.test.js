@@ -133,3 +133,25 @@ test('download rejects missing, extra and out-of-range arguments', () => {
   assert.throws(() => validateAction('download', { ref: 'r1', path: 'x'.repeat(201) }),
     error => error.code === 'INVALID_REQUEST');
 });
+
+test('upload takes a ref or a selector plus one to many file paths', () => {
+  assert.deepEqual(validateAction('upload', { ref: 'r1', files: ['cv.pdf'] }), { ref: 'r1', files: ['cv.pdf'] });
+  assert.deepEqual(validateAction('upload', { selector: 'input[type=file]', files: ['a', 'b'] }),
+    { selector: 'input[type=file]', files: ['a', 'b'] });
+  assert.deepEqual(schema(inputs.upload).required, ['files']);
+  assert.equal(schema(inputs.upload).properties.files.minItems, 1);
+});
+
+test('upload rejects a missing target, both targets and malformed file lists', () => {
+  assert.throws(() => validateAction('upload', { files: ['a'] }), /ref or selector/);
+  assert.throws(() => validateAction('upload', { ref: 'r1', selector: '#f', files: ['a'] }),
+    /ref or selector/);
+  assert.throws(() => validateAction('upload', { ref: 'r1', files: [] }),
+    error => error.code === 'INVALID_REQUEST');
+  assert.throws(() => validateAction('upload', { ref: 'r1', files: [''] }),
+    error => error.code === 'INVALID_REQUEST');
+  assert.throws(() => validateAction('upload', { ref: 'r1', files: [1] }),
+    error => error.code === 'INVALID_REQUEST');
+  assert.throws(() => validateAction('upload', { ref: 'r1', files: ['a'], extra: true }),
+    error => error.code === 'INVALID_REQUEST');
+});

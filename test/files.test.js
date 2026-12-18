@@ -231,18 +231,25 @@ test('AC-F1: moveInto reports missing and non-file sources', () => withScratch('
     error => error.code === 'INVALID_REQUEST' && error.status === 400);
 }));
 
-test('AC-F12: resolveUploads returns real paths for files inside the root', () => withScratch('files-upload', root => {
+test('AC-F12: resolveUploads returns real paths and sizes for files inside the root', () => withScratch('files-upload', root => {
   const files = join(root, 'session');
   const nested = join(files, 'nested');
   mkdirSync(nested, { recursive: true });
   writeFileSync(join(files, 'one.txt'), 'one');
-  writeFileSync(join(nested, 'two.txt'), 'two');
-  const resolved = resolveUploads(files, [join(files, 'one.txt'), join(nested, 'two.txt')]);
-  assert.deepEqual(resolved, [realpathSync(join(files, 'one.txt')), realpathSync(join(nested, 'two.txt'))]);
+  writeFileSync(join(nested, 'two.txt'), 'two!');
+  assert.deepEqual(resolveUploads(files, [join(files, 'one.txt'), join(nested, 'two.txt')]), [
+    { path: realpathSync(join(files, 'one.txt')), bytes: 3 },
+    { path: realpathSync(join(nested, 'two.txt')), bytes: 4 }
+  ]);
+  // A relative name is joined to the root, which is how MCP arguments usually arrive.
+  assert.deepEqual(resolveUploads(files, ['one.txt', 'nested/two.txt']), [
+    { path: realpathSync(join(files, 'one.txt')), bytes: 3 },
+    { path: realpathSync(join(nested, 'two.txt')), bytes: 4 }
+  ]);
   // A symlink inside the root that resolves inside is allowed.
   const link = join(files, 'link.txt');
   symlinkSync(join(files, 'one.txt'), link);
-  assert.deepEqual(resolveUploads(files, [link]), [realpathSync(join(files, 'one.txt'))]);
+  assert.deepEqual(resolveUploads(files, [link]), [{ path: realpathSync(join(files, 'one.txt')), bytes: 3 }]);
 }));
 
 test('AC-F12: resolveUploads rejects escapes, non-files and the root itself', () => withScratch('files-upload-bad', root => {
@@ -256,9 +263,11 @@ test('AC-F12: resolveUploads rejects escapes, non-files and the root itself', ()
   symlinkSync(outside, escape);
   symlinkSync(outside, join(files, 'link-out.txt'));
 
-  for (const candidate of ['../outside.txt', outside, escape, join(files, 'link-out.txt'), 'relative.txt']) {
+  // Every form that lands outside the root is FILE_PATH_DENIED: `..`, an absolute path
+  // elsewhere and a symlink that points out.
+  for (const candidate of ['../outside.txt', outside, escape, join(files, 'link-out.txt')]) {
     assert.throws(() => resolveUploads(files, [candidate]),
-      error => error.code === 'PATH_DENIED' && error.status === 403, candidate);
+      error => error.code === 'FILE_PATH_DENIED' && error.status === 403, candidate);
   }
   assert.throws(() => resolveUploads(files, [files]), error => error.code === 'INVALID_REQUEST');
   assert.throws(() => resolveUploads(files, [join(files, 'folder')]), error => error.code === 'INVALID_REQUEST');
@@ -269,7 +278,7 @@ test('AC-F12: resolveUploads rejects escapes, non-files and the root itself', ()
     error => error.code === 'FILE_NOT_FOUND');
 }));
 
-test('AC-F12: resolveUploads enforces the file count and size limits', () => withScratch('files-upload-limits', root => {
+test('AC-F12: resolveUploads enforces the count, per-file and total limits', () => withScratch('files-upload-limits', root => {
   const files = join(root, 'session');
   mkdirSync(files);
   const names = [];
@@ -278,22 +287,37 @@ test('AC-F12: resolveUploads enforces the file count and size limits', () => wit
     writeFileSync(path, 'x');
     names.push(path);
   }
+  // The hard count cap is 10 files per call.
   assert.throws(() => resolveUploads(files, names, { maxCount: 20 }),
-    error => error.code === 'INVALID_REQUEST', 'the hard count cap is 10');
+    error => error.code === 'FILE_TOO_LARGE' && error.status === 413, 'the hard count cap is 10');
+  assert.equal(resolveUploads(files, names.slice(0, 10)).length, 10);
 
   writeFileSync(join(files, 'small.txt'), '12345678901');
   assert.throws(() => resolveUploads(files, [join(files, 'small.txt')], { maxBytes: 10 }),
     error => error.code === 'FILE_TOO_LARGE' && error.status === 413);
 
-  // The hard size cap is 200MB: asking for 300MB still rejects 200MB+1, and accepts 200MB.
+  // The hard total cap is 200MB, and the per-file cap is 50MB.
   const exact = join(files, 'exact.bin');
   const tooBig = join(files, 'too-big.bin');
   writeFileSync(exact, '');
   writeFileSync(tooBig, '');
   truncateSync(exact, 200 * 1024 * 1024);
   truncateSync(tooBig, 200 * 1024 * 1024 + 1);
-  assert.deepEqual(resolveUploads(files, [exact], { maxBytes: 300 * 1024 * 1024 }), [realpathSync(exact)]);
+  assert.deepEqual(resolveUploads(files, [exact], { maxBytes: 300 * 1024 * 1024 }),
+    [{ path: realpathSync(exact), bytes: 200 * 1024 * 1024 }]);
   assert.throws(() => resolveUploads(files, [tooBig], { maxBytes: 300 * 1024 * 1024 }),
+    error => error.code === 'FILE_TOO_LARGE');
+
+  const one = join(files, 'one.bin');
+  const two = join(files, 'two.bin');
+  writeFileSync(one, '');
+  writeFileSync(two, '');
+  truncateSync(one, 50 * 1024 * 1024);
+  truncateSync(two, 50 * 1024 * 1024);
+  assert.throws(() => resolveUploads(files, [one, two], { maxTotalBytes: 60 * 1024 * 1024 }),
+    error => error.code === 'FILE_TOO_LARGE', 'the total cap counts every file in the call');
+  // A single file over the 50MB default is refused before the total is considered.
+  assert.throws(() => resolveUploads(files, [one], { maxBytes: 40 * 1024 * 1024 }),
     error => error.code === 'FILE_TOO_LARGE');
 }));
 

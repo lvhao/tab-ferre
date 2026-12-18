@@ -99,6 +99,7 @@ Full command reference: [docs/reference.md](docs/reference.md).
 
 - **Good fit:** research, reading pages, filling forms, collecting information.
 - **Not a fit:** headless bulk scraping, bypassing site risk controls, or pure CI.
+- **File tools are opt-in:** `tab_ferre_download` and `tab_ferre_upload` stay off until the host runs with `TAB_FERRE_FILES=1`. Uploads read only from `TAB_FERRE_UPLOAD_DIR` (no `..`, absolute paths elsewhere or symlinks out), at most 50MB per file, 10 files and 200MB per call.
 - High-risk sites use human-like input by default, but sign-in, CAPTCHAs and sliders still need you; no bypassing site controls.
 - Runs in your everyday Chrome; incognito is not supported.
 - `~/.tab-ferre/keys.json` is equivalent to the CLI identity — keep it private. Action logs omit fill values, but titles and page text may contain sensitive information.

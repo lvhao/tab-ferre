@@ -239,12 +239,20 @@ export function moveInto(source, dir, name = basename(source), { mode = 0o600, o
   throw fail(`No free file name after ${nameAttempts} attempts`, 409, 'CONFLICT');
 }
 
-// Validate upload paths against the session's download directory. Root and candidates are both
-// realpath'd first, so a symlink inside the root cannot point the extension at an outside file.
-export function resolveUploads(root, files, { maxBytes = uploadBytesDefault, maxCount = uploadFilesMax } = {}) {
+// Validate upload candidates against one configured directory. Every candidate is realpath'd
+// before the comparison, so `..`, an absolute path elsewhere and a symlink that points out all
+// resolve outside the root and are refused. Relative names are joined to the root first, which
+// keeps the common case (`report.pdf`) short in MCP arguments.
+export function resolveUploads(root, files, {
+  maxBytes = uploadBytesDefault,
+  maxTotalBytes = uploadBytesMax,
+  maxCount = uploadFilesMax
+} = {}) {
   const countLimit = Math.min(Math.max(1, Math.floor(Number(maxCount) || uploadFilesMax)), uploadFilesMax);
-  if (!Array.isArray(files) || files.length === 0 || files.length > countLimit)
+  if (!Array.isArray(files) || files.length === 0)
     throw fail(`Upload requires 1-${countLimit} files`, 400, 'INVALID_REQUEST');
+  if (files.length > countLimit)
+    throw fail(`Upload accepts at most ${countLimit} files`, 413, 'FILE_TOO_LARGE');
   if (typeof root !== 'string' || !root) throw fail('Invalid upload root', 500, 'INTERNAL_ERROR');
   let rootReal;
   try { rootReal = realpathSync(root); }
@@ -254,33 +262,38 @@ export function resolveUploads(root, files, { maxBytes = uploadBytesDefault, max
     throw error;
   }
   if (!statSync(rootReal).isDirectory()) throw fail('Upload root is not a directory', 400, 'INVALID_REQUEST');
-  const requested = Number(maxBytes);
-  const limit = Math.min(
-    Number.isFinite(requested) && requested > 0 ? Math.floor(requested) : uploadBytesDefault,
-    uploadBytesMax
-  );
-  const paths = [];
+  const limit = boundedBytes(maxBytes, uploadBytesDefault, uploadBytesMax);
+  const totalLimit = boundedBytes(maxTotalBytes, uploadBytesMax, uploadBytesMax);
+  const resolved = [];
+  let total = 0;
   for (const value of files) {
     if (typeof value !== 'string' || !value || value.includes('\0'))
       throw fail('Invalid upload path', 400, 'INVALID_REQUEST');
-    if (!isAbsolute(value)) throw fail('Upload path is outside the session directory', 403, 'PATH_DENIED');
+    const candidate = isAbsolute(value) ? value : join(rootReal, value);
     let real;
-    try { real = realpathSync(value); }
+    try { real = realpathSync(candidate); }
     catch (error) {
       if (error.code === 'ENOENT' || error.code === 'ENOTDIR')
         throw fail('Upload file not found', 404, 'FILE_NOT_FOUND');
       throw error;
     }
     const rel = relative(rootReal, real);
-    if (rel === '') throw fail('Upload path must be a file inside the session directory', 400, 'INVALID_REQUEST');
+    if (rel === '') throw fail('Upload path must be a file inside the upload directory', 400, 'INVALID_REQUEST');
     if (rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel))
-      throw fail('Upload path is outside the session directory', 403, 'PATH_DENIED');
+      throw fail('Upload path is outside the upload directory', 403, 'FILE_PATH_DENIED');
     const info = statSync(real);
     if (!info.isFile()) throw fail('Upload path is not a file', 400, 'INVALID_REQUEST');
     if (info.size > limit) throw fail('Upload file exceeds the size limit', 413, 'FILE_TOO_LARGE');
-    paths.push(real);
+    total += info.size;
+    if (total > totalLimit) throw fail('Upload exceeds the total size limit', 413, 'FILE_TOO_LARGE');
+    resolved.push({ path: real, bytes: info.size });
   }
-  return paths;
+  return resolved;
+}
+
+function boundedBytes(value, fallback, maximum) {
+  const requested = Number(value);
+  return Math.min(Number.isFinite(requested) && requested > 0 ? Math.floor(requested) : fallback, maximum);
 }
 
 // Remove whole session directories older than the TTL. Files directly in downloads/ and files

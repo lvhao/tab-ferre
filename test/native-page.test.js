@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { JSDOM } from 'jsdom';
 import { NativePage } from '../extension/native-page.js';
 import { runSteps } from '../src/batch.js';
@@ -864,4 +867,73 @@ test('a raced resolve miss counts every handle toward MAX_OBJECTS', async contex
   assert.equal(count(f.cdp,'Runtime.releaseObjectGroup'),1);
   assert.equal(count(f.cdp,'DOM.resolveNode'),1);
   assert.equal(count(f.cdp,'Runtime.releaseObject'),0);
+});
+
+// --- upload -------------------------------------------------------------------
+function uploadFixture(context, html) {
+  const f = fixture(context, html);
+  const dir = mkdtempSync(join(tmpdir(), 'tab-ferre-native-upload-'));
+  context.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = (name, bytes) => {
+    const path = join(dir, name);
+    writeFileSync(path, bytes);
+    return path;
+  };
+  return { ...f, file };
+}
+const uploadCall = f => f.cdp.calls.filter(call => call.method === 'DOM.setFileInputFiles');
+
+test('AC-U2: upload sets a visible file input, fires change and reports the name and size', async context => {
+  const f = uploadFixture(context, '<label>CV<input type="file"></label>');
+  const input = f.win.document.querySelector('input');
+  const events = [];
+  input.addEventListener('input', () => events.push('input'));
+  input.addEventListener('change', () => events.push('change'));
+  const path = f.file('cv.pdf', 'resume');
+  const snapNodes = (await f.page.snapshot(f.identity())).nodes;
+  const ref = snapNodes.find(node => node.name === 'CV' && node.ref).ref;
+  assert.deepEqual(await f.page.upload(f.identity(), { ref, files: [path] }), { files: 1 });
+  assert.deepEqual(events, ['input', 'change']);
+  assert.equal(input.files.length, 1);
+  assert.equal(input.files[0].name, 'cv.pdf');
+  assert.equal(input.files[0].size, 6);
+  assert.deepEqual(uploadCall(f).map(call => call.args.files), [[path]]);
+  assert.equal(uploadCall(f)[0].args.backendNodeId, f.cdp.backend(input));
+});
+
+test('AC-U3: upload reaches a hidden file input by selector', async context => {
+  const f = uploadFixture(context, '<input type="file" id="hidden" style="display:none"><button>Go</button>');
+  const input = f.win.document.querySelector('#hidden');
+  const path = f.file('scan.png', 'png');
+  // A hidden input is not in the snapshot, so it can only be addressed by selector.
+  const snap = await f.page.snapshot(f.identity());
+  assert.ok(!snap.nodes.some(node => node.name === 'scan.png'));
+  assert.deepEqual(await f.page.upload(f.identity(), { selector: '#hidden', files: [path] }), { files: 1 });
+  assert.equal(input.files.length, 1);
+  assert.equal(input.files[0].name, 'scan.png');
+  assert.equal(uploadCall(f).length, 1);
+});
+
+test('AC-U4: upload refuses a non-file input and multiple files without the multiple attribute', async context => {
+  const f = uploadFixture(context,
+    '<label>Name<input></label><label>One<input type="file"></label><label>Many<input type="file" multiple></label>');
+  const snap = await f.page.snapshot(f.identity());
+  const ref = name => snap.nodes.find(node => node.name === name && node.ref).ref;
+  const one = f.file('one.txt', '1');
+  const two = f.file('two.txt', '22');
+  const three = f.file('three.txt', '333');
+
+  await assert.rejects(f.page.upload(f.identity(), { ref: ref('Name'), files: [one] }),
+    error => error.code === 'NOT_FILE_INPUT');
+  await assert.rejects(f.page.upload(f.identity(), { ref: ref('One'), files: [one, two] }),
+    error => error.code === 'MULTIPLE_NOT_ALLOWED');
+  await assert.rejects(f.page.upload(f.identity(), { selector: '#missing', files: [one] }),
+    error => error.code === 'INVALID_SELECTOR');
+  assert.equal(uploadCall(f).length, 0, 'a refused upload never reaches setFileInputFiles');
+
+  assert.deepEqual(await f.page.upload(f.identity(), { ref: ref('Many'), files: [one, two, three] }),
+    { files: 3 });
+  const many = f.win.document.querySelectorAll('input[type=file]')[1];
+  assert.equal(many.files.length, 3);
+  assert.deepEqual([...many.files].map(file => file.name), ['one.txt', 'two.txt', 'three.txt']);
 });

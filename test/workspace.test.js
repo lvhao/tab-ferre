@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, truncateSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -21,7 +21,7 @@ function memoryArchive() {
   };
 }
 function fakeBridge({
-  navUrl, clickResult, dialogResult, downloadResult, downloadError, statuses = [],
+  navUrl, clickResult, dialogResult, downloadResult, downloadError, uploadResult, uploadError, statuses = [],
   statusFn = null, statusError = null, statusGate = null
 } = {}) {
   const calls = [], snapshots = [];
@@ -45,6 +45,10 @@ function fakeBridge({
       if (action === 'download') {
         if (downloadError) throw downloadError;
         return downloadResult ?? { downloadId: nextDownloadId++ };
+      }
+      if (action === 'upload') {
+        if (uploadError) throw uploadError;
+        return uploadResult ?? { files: args.files.length };
       }
       if (action === 'download_status') {
         if (statusGate) await statusGate();
@@ -1136,4 +1140,122 @@ test('find with a high-risk locator value is gated even without a name', async (
   });
   assert.equal(done.ok, true);
   assert.equal(bridge.calls.at(-1).args.value, '立即支付');
+});
+
+// --- T4 upload orchestration ---------------------------------------------------
+function uploadHome(t) {
+  const home = mkdtempSync(join(tmpdir(), 'tab-ferre-upload-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const dir = join(home, 'uploads');
+  mkdirSync(dir, { recursive: true });
+  return { home, dir };
+}
+function uploadFile(dir, name, bytes = 'payload') {
+  const path = join(dir, name);
+  writeFileSync(path, bytes);
+  return path;
+}
+
+test('AC-U1: upload stays unavailable until the file gate and the upload directory are set', async t => {
+  const { home, dir } = uploadHome(t);
+  const source = uploadFile(dir, 'cv.pdf');
+  const closed = fixture({}, { home });
+  const session = await openSession(closed.workspace, closed.now);
+  await assert.rejects(
+    closed.workspace.perform({ owner }, session.id, 'upload', { ref: 'r1', files: [source] }),
+    error => error.code === 'UNAVAILABLE' && error.status === 503);
+  assert.equal(closed.bridge.calls.filter(call => call.action === 'upload').length, 0);
+
+  const noDir = fixture({ TAB_FERRE_FILES: '1' }, { home });
+  const second = await openSession(noDir.workspace, noDir.now);
+  await assert.rejects(
+    noDir.workspace.perform({ owner }, second.id, 'upload', { ref: 'r1', files: [source] }),
+    error => error.code === 'UNAVAILABLE' && error.status === 503);
+  assert.equal(noDir.bridge.calls.filter(call => call.action === 'upload').length, 0);
+
+  // The directory alone is not the gate: without TAB_FERRE_FILES=1 the upload stays off and
+  // never reaches the extension, even though the path would pass the directory check.
+  const noGate = fixture({ TAB_FERRE_UPLOAD_DIR: dir }, { home });
+  const third = await openSession(noGate.workspace, noGate.now);
+  await assert.rejects(
+    noGate.workspace.perform({ owner }, third.id, 'upload', { ref: 'r1', files: [source] }),
+    error => error.code === 'UNAVAILABLE' && error.status === 503);
+  assert.equal(noGate.bridge.calls.filter(call => call.action === 'upload').length, 0);
+});
+
+test('AC-U2: an upload sends the resolved absolute paths and reports files and bytes', async t => {
+  const { home, dir } = uploadHome(t);
+  const first = uploadFile(dir, 'cv.pdf', 'resume');
+  const nested = join(dir, 'nested');
+  mkdirSync(nested);
+  const second = uploadFile(nested, 'photo.png', 'png!');
+  const { workspace, bridge, archive, now } = fixture({ TAB_FERRE_FILES: '1', TAB_FERRE_UPLOAD_DIR: dir }, { home });
+  const opened = await openSession(workspace, now);
+  const result = await workspace.perform({ owner }, opened.id, 'upload',
+    { ref: 'r1', files: [first, 'nested/photo.png'] });
+  assert.deepEqual(result, { files: 2, bytes: 10 });
+  const call = bridge.calls.find(item => item.action === 'upload');
+  assert.deepEqual(call.args, { ref: 'r1', files: [realpathSync(first), realpathSync(second)] });
+
+  // AC-U8: one audit record carries the target, counts and code, never a path or content.
+  const logs = archive.get(opened.id).logs.filter(entry => entry.action === 'upload');
+  assert.equal(logs.length, 1);
+  assert.deepEqual(logs[0].details, { target: 'r1', files: 2, bytes: 10, code: 'ok' });
+  assert.equal(JSON.stringify(logs[0]).includes(dir), false);
+  assert.equal(JSON.stringify(logs[0]).includes('resume'), false);
+});
+
+test('AC-U5/U6/U7: a rejected upload never reaches the extension and logs its code', async t => {
+  const { home, dir } = uploadHome(t);
+  const source = uploadFile(dir, 'cv.pdf');
+  const outside = join(home, 'outside.txt');
+  writeFileSync(outside, 'outside');
+  const { workspace, bridge, archive, now } = fixture({ TAB_FERRE_FILES: '1', TAB_FERRE_UPLOAD_DIR: dir }, { home });
+  const opened = await openSession(workspace, now);
+  const attempt = async (args, code, status) => {
+    await assert.rejects(workspace.perform({ owner }, opened.id, 'upload', args),
+      error => error.code === code && error.status === status);
+    assert.equal(bridge.calls.filter(call => call.action === 'upload').length, 0);
+  };
+  await attempt({ ref: 'r1', files: ['../outside.txt'] }, 'FILE_PATH_DENIED', 403);
+  await attempt({ ref: 'r1', files: [outside] }, 'FILE_PATH_DENIED', 403);
+  await attempt({ ref: 'r1', files: [join(dir, 'missing.pdf')] }, 'FILE_NOT_FOUND', 404);
+
+  const big = join(dir, 'big.bin');
+  writeFileSync(big, '');
+  truncateSync(big, 50 * 1024 * 1024 + 1);
+  await attempt({ ref: 'r1', files: [big] }, 'FILE_TOO_LARGE', 413);
+
+  const many = [];
+  for (let index = 0; index < 11; index++) many.push(uploadFile(dir, `many-${index}.txt`, 'x'));
+  await attempt({ ref: 'r1', files: many }, 'FILE_TOO_LARGE', 413);
+
+  const logs = archive.get(opened.id).logs.filter(entry => entry.action === 'upload');
+  assert.equal(logs.length, 5);
+  assert.ok(logs.every(entry => entry.outcome === 'failed' && typeof entry.details.code === 'string'));
+  assert.equal(JSON.stringify(logs).includes(dir), false);
+  assert.ok(source);
+});
+
+test('AC-U3/U4: a selector target is passed through for a hidden or multiple input', async t => {
+  const { home, dir } = uploadHome(t);
+  const files = [uploadFile(dir, 'a.txt', 'a'), uploadFile(dir, 'b.txt', 'b'), uploadFile(dir, 'c.txt', 'c')];
+  const { workspace, bridge, now } = fixture({ TAB_FERRE_FILES: '1', TAB_FERRE_UPLOAD_DIR: dir }, { home });
+  const opened = await openSession(workspace, now);
+  const result = await workspace.perform({ owner }, opened.id, 'upload',
+    { selector: 'input[type=file]', files });
+  assert.deepEqual(result, { files: 3, bytes: 3 });
+  assert.deepEqual(bridge.calls.find(item => item.action === 'upload').args,
+    { selector: 'input[type=file]', files: files.map(file => realpathSync(file)) });
+});
+
+test('an extension without the upload action reports how to update it', async t => {
+  const { home, dir } = uploadHome(t);
+  const source = uploadFile(dir, 'cv.pdf');
+  const unknown = Object.assign(new Error('Unknown action'), { code: 'UNKNOWN_ACTION' });
+  const { workspace, now } = fixture({ TAB_FERRE_FILES: '1', TAB_FERRE_UPLOAD_DIR: dir }, { home, uploadError: unknown });
+  const opened = await openSession(workspace, now);
+  await assert.rejects(workspace.perform({ owner }, opened.id, 'upload', { ref: 'r1', files: [source] }),
+    error => error.code === 'UNAVAILABLE' && error.status === 503 &&
+      /updated TabFerre extension/.test(error.message));
 });

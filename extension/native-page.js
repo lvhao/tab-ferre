@@ -2291,6 +2291,48 @@ export class NativePage {
   async get(identity, request, kind, options = {}) {
     return this.inspect(identity, request, kind, options);
   }
+  // Only the browser can populate a real FileList, so files are set through CDP instead of a
+  // synthetic event. The host has already validated every path; this method proves the target
+  // is a file input and then lets the page's own input/change handlers run.
+  async upload(identity, request = {}) {
+    const files = Array.isArray(request.files) ? request.files : [];
+    if (!files.length) throw new TabError(codes.INVALID_REQUEST, 'upload requires files');
+    if (files.some(value => typeof value !== 'string' || !value))
+      throw new TabError(codes.INVALID_REQUEST, 'upload requires absolute file paths');
+    await this.#prepare(identity);
+    let backend;
+    if (request.ref) {
+      const entry = await this.#entry(identity, request.ref, { allowDisabled:true, allowIgnored:true });
+      backend = entry.backend;
+    } else if (request.selector) {
+      // Selectors resolve in the top document, the same scope a snapshot selector uses; a
+      // frame's input is addressed by its ref.
+      this.#selectedFrame = this.#topFrame;
+      const { root } = await this.#send('DOM.getDocument', { depth:-1 });
+      const found = await this.#send('DOM.querySelector', { nodeId:root?.nodeId, selector:String(request.selector) });
+      if (!found?.nodeId) throw new TabError(codes.INVALID_SELECTOR, 'No element matches selector');
+      const { node } = await this.#send('DOM.describeNode', { nodeId:found.nodeId });
+      backend = node?.backendNodeId;
+    } else {
+      throw new TabError(codes.INVALID_REQUEST, 'upload requires ref or selector');
+    }
+    if (!Number.isInteger(backend)) throw new TabError(codes.STALE_REF, 'Element is no longer attached');
+    const { node } = await this.#send('DOM.describeNode', { backendNodeId:backend });
+    const attributes = Array.isArray(node?.attributes) ? node.attributes : [];
+    const attribute = name => {
+      for (let index = 0; index < attributes.length; index += 2)
+        if (attributes[index] === name) return attributes[index + 1];
+      return undefined;
+    };
+    if (String(node?.nodeName || '').toLowerCase() !== 'input' ||
+        String(attribute('type') ?? 'text').toLowerCase() !== 'file')
+      throw new TabError(codes.NOT_FILE_INPUT, 'Target is not an <input type=file>');
+    if (files.length > 1 && attribute('multiple') === undefined)
+      throw new TabError(codes.MULTIPLE_NOT_ALLOWED, 'The file input does not accept multiple files');
+    await this.#send('DOM.setFileInputFiles', { files:[...files], backendNodeId:backend });
+    await this.#verify(identity);
+    return { files:files.length };
+  }
   async is(identity, request = {}) {
     await this.#prepare(identity);
     const probe = await this.#probe(identity, request.ref);

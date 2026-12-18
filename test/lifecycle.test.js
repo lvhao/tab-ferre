@@ -27,6 +27,7 @@ test('file tools stay off until enabled and cap download limits', () => {
   assert.equal(lifecyclePolicy({ TAB_FERRE_FILES: '0' }).filesEnabled, false);
   assert.equal(off.downloadBytes, 200 * 1024 * 1024);
   assert.equal(off.uploadBytes, 50 * 1024 * 1024);
+  assert.equal(off.uploadDir, null);
   assert.equal(off.downloadTtlMs, 7 * 24 * 60 * 60 * 1000);
   assert.equal(lifecyclePolicy({ TAB_FERRE_DOWNLOAD_BYTES: '4096' }).downloadBytes, 4096);
   assert.equal(lifecyclePolicy({ TAB_FERRE_DOWNLOAD_BYTES: '999999999999' }).downloadBytes, 1024 * 1024 * 1024);

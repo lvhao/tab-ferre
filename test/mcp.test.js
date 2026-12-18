@@ -50,6 +50,7 @@ const args = {
   keep_live: { session: id, enabled: true },
   screenshot: { session: id }, pdf: { session: id },
   download: { session: id, ref: 'r1' },
+  upload: { session: id, ref: 'r1', files: ['a.txt'] },
   dialog: { session: id, action: 'status' },
   console: { session: id }, errors: { session: id },
   set: { session: id, setting: 'offline', value: 'true' },
@@ -62,8 +63,9 @@ test('AC-4.1 the tool list meets the full and core byte budgets', () => {
   const full = JSON.stringify(toolList('full')).length;
   const core = JSON.stringify(toolList('core')).length;
   // T5 adds two login tools (~750 bytes), T6 one restore tool (~230), the dialog fix
-  // (~250) and interrupt (~300); keep the ceiling close so list growth stays visible.
-  assert.ok(full <= 22800, `full tool list is ${full} bytes (limit 22800)`);
+  // (~250), interrupt (~300), keep-live one wake-capable tool and upload one tool with a short schema
+  // (~1.1KB); keep the ceiling close so list growth stays visible.
+  assert.ok(full <= 23300, `full tool list is ${full} bytes (limit 23300)`);
   assert.ok(core <= 18400, `core tool list is ${core} bytes (limit 18400)`);
 });
 
@@ -81,7 +83,7 @@ test('AC-4.3 help lists tools, returns full details and never contacts the host'
   const listing = await callTool(active, invoke, 'tab_ferre_help');
   const listed = JSON.parse(listing.content[0].text).tools;
   assert.equal(listed.length, allTools.length);
-  assert.equal(allTools.length, 59);
+  assert.equal(allTools.length, 60);
   assert.ok(listed.some(item => item.name === 'tab_ferre_help'));
   assert.deepEqual(listed.map(item => item.name), allTools.map(item => item.name));
   assert.ok(listed.every(item => typeof item.summary === 'string' && !('inputSchema' in item)));
@@ -177,7 +179,7 @@ test('the core profile keeps help and is a strict subset of full', () => {
   assert.ok(core.some(item => item.name === 'tab_ferre_dialog'));
   assert.ok(!core.some(item => item.name === 'tab_ferre_pdf'));
   assert.ok(core.every(item => full.some(other => other.name === item.name)));
-  assert.deepEqual(Object.keys(inputs).length, 44);
+  assert.deepEqual(Object.keys(inputs).length, 45);
 });
 
 test('the core profile can accept and dismiss a dialog without the full profile', async () => {
