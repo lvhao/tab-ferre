@@ -585,6 +585,39 @@ test('input, locator, inspection and wait actions route through the native page 
   assert.equal((await tabs.execute('first','find',{ by:'role',value:'button',name:'Read',action:'click' })).ok,true);
 });
 
+test('dialog: open dialogs skip wake CDP for status/accept/dismiss; other actions still wake', async context => {
+  const { tabs,host,browserTab } = await fixture(context);
+  const sendCommand = host.chrome.debugger.sendCommand;
+  const wakeCalls = [];
+  let blockWake = true;
+  host.chrome.debugger.sendCommand = async (...params) => {
+    const [, method] = params;
+    if (method === 'Page.setWebLifecycleState' || method === 'Emulation.setFocusEmulationEnabled') {
+      wakeCalls.push(method);
+      if (blockWake) return new Promise(() => {});
+    }
+    return sendCommand(...params);
+  };
+  context.after(() => { host.chrome.debugger.sendCommand = sendCommand; });
+  const openDialog = () => host.chrome.debugger.onEvent.fire(
+    { tabId:browserTab.id }, 'Page.javascriptDialogOpening', { type:'confirm', message:'Continue?' });
+  // A renderer blocked on a dialog cannot answer wake CDP; all three dialog sub-actions
+  // must return at once instead of running out their deadline.
+  openDialog();
+  const started = Date.now();
+  assert.equal((await tabs.execute('first','dialog',{ action:'status' })).dialog.message, 'Continue?');
+  assert.equal((await tabs.execute('first','dialog',{ action:'accept' })).accepted, true);
+  openDialog();
+  assert.equal((await tabs.execute('first','dialog',{ action:'dismiss' })).accepted, false);
+  assert.ok(Date.now() - started < 500, `dialog actions took ${Date.now() - started}ms`);
+  assert.deepEqual(wakeCalls, [], 'dialog actions must not issue wake CDP while a dialog is open');
+  // Every other page-touching action keeps waking the tab as before.
+  blockWake = false;
+  const before = wakeCalls.length;
+  assert.equal(typeof (await tabs.execute('first','read')).text, 'string');
+  assert.ok(wakeCalls.length > before, 'non-dialog actions still issue wake CDP');
+});
+
 test('capture, PDF, emulation, dialogs and diagnostics use bounded browser APIs', async context => {
   const { tabs,host,browserTab } = await fixture(context);
   const originalGet = NativePage.prototype.get;
