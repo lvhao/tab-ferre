@@ -454,7 +454,9 @@ export class ManagedTabs {
   // command's own deadline, and the finally block restores the idle mode afterwards.
   async #enterWake(entry, action, args) {
     if (!WAKE_ACTIONS.has(action)) return;
-    if (action === 'dialog' && args?.action === 'status') return;
+    // A renderer blocked on a dialog cannot answer wake CDP; the dialog must be handled
+    // first, and status is a pure read of the dialog state.
+    if (action === 'dialog' && (args?.action === 'status' || entry.dialog)) return;
     if (entry.mode !== 'agent') return;
     // Validate the tab and origin before attaching so a command against a moved/deleted tab
     // never touches the wrong document with wake CDP.
